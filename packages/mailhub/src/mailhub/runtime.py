@@ -57,14 +57,6 @@ def create_durable_app(runtime_settings: MailHubSettings | None = None) -> FastA
         raise RuntimeError("mailhub_host_identity_endpoint_required")
     if settings.object_store_endpoint is None:
         raise RuntimeError("mailhub_object_store_endpoint_required")
-    if settings.approval_endpoint is None:
-        raise RuntimeError("mailhub_approval_endpoint_required")
-    if settings.host_action_endpoint is None:
-        raise RuntimeError("mailhub_host_action_endpoint_required")
-    if settings.knowledge_endpoint is None:
-        raise RuntimeError("mailhub_knowledge_endpoint_required")
-    if settings.ai_execution_endpoint is None:
-        raise RuntimeError("mailhub_ai_execution_endpoint_required")
     if settings.telemetry_endpoint is None:
         raise RuntimeError("mailhub_telemetry_endpoint_required")
     if settings.event_publisher_endpoint is None:
@@ -91,7 +83,8 @@ def create_durable_app(runtime_settings: MailHubSettings | None = None) -> FastA
             push_enabled=settings.microsoft_graph_push_enabled,
         )
     if settings.imap_enabled:
-        if not settings.imap_host or not settings.smtp_host:
+        send_enabled = settings.outbound_enabled and settings.smtp_send_enabled
+        if not settings.imap_host or (send_enabled and not settings.smtp_host):
             raise RuntimeError("mailhub_imap_hosts_required")
         connectors[ProviderName.IMAP_SMTP] = ImapSmtpConnector(
             imap_host=settings.imap_host,
@@ -99,7 +92,7 @@ def create_durable_app(runtime_settings: MailHubSettings | None = None) -> FastA
             imap_port=settings.imap_port,
             smtp_port=settings.smtp_port,
             folder=settings.imap_folder,
-            send_enabled=settings.outbound_enabled and settings.smtp_send_enabled,
+            send_enabled=send_enabled,
             max_send_bytes=settings.smtp_max_send_bytes,
         )
 
@@ -135,9 +128,10 @@ def create_durable_app(runtime_settings: MailHubSettings | None = None) -> FastA
         credential_broker=credential_broker,
         credential_refresh=credential_broker,
         credential_revocation=credential_broker,
-        approval_port=HttpApprovalAdapter(
-            base_url=settings.approval_endpoint,
-            headers=headers,
+        approval_port=(
+            HttpApprovalAdapter(base_url=settings.approval_endpoint, headers=headers)
+            if settings.approval_endpoint
+            else None
         ),
         outbound_reconciliation_port=(
             HttpOutboundReconciliationAdapter(
@@ -147,30 +141,34 @@ def create_durable_app(runtime_settings: MailHubSettings | None = None) -> FastA
             if settings.outbound_reconciliation_endpoint
             else None
         ),
-        host_action_port=HttpHostActionAdapter(
-            base_url=settings.host_action_endpoint,
-            headers=headers,
+        host_action_port=(
+            HttpHostActionAdapter(base_url=settings.host_action_endpoint, headers=headers)
+            if settings.host_action_endpoint
+            else None
         ),
         host_identity=HttpHostIdentityAdapter(
             base_url=settings.host_identity_endpoint,
             headers=headers,
         ),
-        knowledge_sink=HttpKnowledgeSink(
-            base_url=settings.knowledge_endpoint,
-            headers=headers,
+        knowledge_sink=(
+            HttpKnowledgeSink(base_url=settings.knowledge_endpoint, headers=headers)
+            if settings.knowledge_endpoint
+            else None
         ),
-        knowledge_lifecycle=HttpKnowledgeLifecycleAdapter(
-            base_url=settings.knowledge_endpoint,
-            headers=headers,
+        knowledge_lifecycle=(
+            HttpKnowledgeLifecycleAdapter(base_url=settings.knowledge_endpoint, headers=headers)
+            if settings.knowledge_endpoint
+            else None
         ),
         agent_memory=(
             HttpAgentMemoryAdapter(base_url=settings.agent_memory_endpoint, headers=headers)
             if settings.agent_memory_endpoint
             else None
         ),
-        knowledge_safety=HttpKnowledgeSafetyAdapter(
-            base_url=settings.knowledge_endpoint,
-            headers=headers,
+        knowledge_safety=(
+            HttpKnowledgeSafetyAdapter(base_url=settings.knowledge_endpoint, headers=headers)
+            if settings.knowledge_endpoint
+            else None
         ),
         kill_switch=(
             HttpKillSwitchAdapter(base_url=settings.kill_switch_endpoint, headers=headers)
@@ -181,9 +179,10 @@ def create_durable_app(runtime_settings: MailHubSettings | None = None) -> FastA
             base_url=settings.object_store_endpoint,
             headers=headers,
         ),
-        ai_execution=HttpAiExecutionAdapter(
-            base_url=settings.ai_execution_endpoint,
-            headers=headers,
+        ai_execution=(
+            HttpAiExecutionAdapter(base_url=settings.ai_execution_endpoint, headers=headers)
+            if settings.ai_execution_endpoint
+            else None
         ),
         telemetry=HttpTelemetryAdapter(
             base_url=settings.telemetry_endpoint,

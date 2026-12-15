@@ -586,7 +586,12 @@ class MailHubClient:
         return await self.request("GET", f"/v1/mail/messages?limit={min(max(limit, 1), 200)}")
 
     async def search_messages(
-        self, query: str, *, limit: int = 50, mode: str = "metadata"
+        self,
+        query: str,
+        *,
+        limit: int = 50,
+        mode: str = "metadata",
+        connection_id: UUID | str | None = None,
     ) -> dict[str, Any]:
         normalized = query.strip()
         if not normalized or len(normalized) > 200:
@@ -598,6 +603,7 @@ class MailHubClient:
             (
                 f"/v1/mail/search?q={quote(normalized, safe='')}"
                 f"&limit={min(max(limit, 1), 200)}&mode={mode}"
+                + (f"&connection_id={quote(str(connection_id), safe='')}" if connection_id else "")
             ),
         )
 
@@ -666,7 +672,8 @@ class MailHubClient:
         if not 1 <= limit <= 200:
             raise ValueError("mailhub_candidate_limit_invalid")
         query = "?" + urlencode({"limit": limit, **({"status": status} if status else {})})
-        return await self.request(f"/v1/mail/candidates/{quote(candidate_type, safe='')}" + query)
+        path = f"/v1/mail/candidates/{quote(candidate_type, safe='')}" + query
+        return await self.request("GET", path)
 
     async def get_candidate(self, candidate_id: UUID | str) -> dict[str, Any]:
         return await self.request("GET", f"/v1/mail/candidates/{quote(str(candidate_id), safe='')}")

@@ -106,3 +106,50 @@ def test_durable_runtime_fails_closed_outside_production_like_mode() -> None:
 def test_durable_runtime_fails_closed_when_oauth_host_boundary_is_incomplete() -> None:
     with pytest.raises(RuntimeError, match="mailhub_oauth_host_boundary_not_ready"):
         create_durable_app(_production_settings(gmail_enabled=True))
+
+
+def test_durable_inbound_only_requires_no_execution_or_smtp_endpoints() -> None:
+    settings = _production_settings(
+        imap_enabled=True,
+        imap_host="imap.example.test",
+        smtp_host=None,
+        approval_endpoint=None,
+        host_action_endpoint=None,
+        ai_execution_endpoint=None,
+        knowledge_endpoint=None,
+    )
+    app = create_durable_app(settings)
+    service = app.state.mail_service
+    assert service.approval_port is service.host_action_port is None
+    assert service.ai_execution is service.knowledge_sink is None
+    assert not service.connectors[ProviderName.IMAP_SMTP].capabilities.supports_send
+    assert service.object_store and service.credential_broker and service.host_identity
+    asyncio.run(app.state.mail_repository.dispose())
+
+
+def test_durable_runtime_keeps_execution_gates_when_enabled() -> None:
+    with pytest.raises(RuntimeError, match="mailhub_imap_hosts_required"):
+        create_durable_app(
+            _production_settings(
+                imap_enabled=True,
+                imap_host="imap.example.test",
+                smtp_host=None,
+                outbound_enabled=True,
+                smtp_send_enabled=True,
+                kill_switch_endpoint="https://host.test",
+            )
+        )
+    settings = _production_settings(
+        outbound_enabled=True,
+        approval_endpoint=None,
+        rule_automation_enabled=True,
+        host_action_endpoint=None,
+        ai_mode="host",
+        ai_execution_endpoint=None,
+    )
+    assert {
+        "approval_endpoint",
+        "host_action_endpoint",
+        "ai_execution_endpoint",
+        "kill_switch_endpoint",
+    } <= set(settings.validate_for_runtime().missing)

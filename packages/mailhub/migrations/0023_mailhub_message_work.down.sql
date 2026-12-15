@@ -1,0 +1,9 @@
+DROP INDEX mail_messages_source_idx;
+DROP INDEX mail_messages_legacy_observed_idx;
+DROP INDEX mail_messages_observed_queue_idx;
+DROP INDEX mail_messages_analysis_queue_idx;
+ALTER TABLE mail_messages
+    DROP COLUMN observed_due_at,
+    DROP COLUMN observed_pending,
+    DROP COLUMN analysis_due_at,
+    DROP COLUMN analysis_status;

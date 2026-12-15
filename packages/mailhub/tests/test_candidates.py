@@ -278,6 +278,30 @@ async def test_project_candidate_apply_forwards_bounded_host_action_contract() -
         approved=True,
         expected_revision=candidate.revision,
     )
+
+    class ConflictingHost(RecordingHostActionAdapter):
+        async def execute(
+            self, *, action: AgentActionRequest, approval_ref: str
+        ) -> Mapping[str, object]:
+            self.executions.append((action, approval_ref))
+            return {"status": "failed", "error_code": "revision_conflict"}
+
+    conflicting = ConflictingHost()
+    service.host_action_port = conflicting
+    failed = await service.apply_candidate(
+        tenant_id="tenant-project",
+        subject_id="owner-project",
+        candidate_id=approved.candidate_id,
+        approval_ref="project-approval",
+    )
+    assert failed["error_code"] == "revision_conflict"
+    assert (
+        await repository.get_candidate(
+            tenant_id="tenant-project", candidate_id=approved.candidate_id
+        )
+        == approved
+    )
+    service.host_action_port = host
     result = await service.apply_candidate(
         tenant_id="tenant-project",
         subject_id="owner-project",
@@ -288,6 +312,7 @@ async def test_project_candidate_apply_forwards_bounded_host_action_contract() -
     assert result["status"] == "applied"
     assert len(host.executions) == 1
     action = host.executions[0][0]
+    assert action.action_id == conflicting.executions[0][0].action_id
     assert action.parameters["candidate_id"] == str(candidate.candidate_id)
     assert action.parameters["candidate_revision"] == approved.revision
     payload = action.parameters["candidate_payload"]

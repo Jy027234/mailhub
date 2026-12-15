@@ -48,7 +48,7 @@
 | `MAIL-DIST-003` | Python SDK 为源码客户端（`docs/compatibility/mailhub-v1.md` 自述 pre-dist） | 发布 `mailhub` wheel/sdist 与 SDK 分发物 | 可 `pip install` 的产物 + 完整性哈希 |
 | `MAIL-DIST-004` | UI 包未发布 | 发布 UI 包与 standalone shell | 可 `npm install` 的产物 + 版本记录 |
 | `MAIL-DIST-009` | 无 N/N-1 兼容矩阵 | 数据库升级/回滚、蓝绿、feature flags、协议版本握手 | N/N-1 升级与回滚演练记录 |
-| `MAIL-ADOPT-001` | 无 CHANGELOG、无版本策略、无发布流水线 | 版本语义、变更日志、发布流水线（构建→门禁→SBOM→签名→清单） | 一条命令产出可复现发布包 + `release-manifest.json` |
+| `MAIL-ADOPT-001` | 已有本地构建、门禁、SBOM、完整性清单和受审批约束的内部 registry 发布脚本；未实际发布 | 签名、真实发布与安装验收、版本语义和变更日志 | 可复现发布包、发布记录及安装证据 |
 
 ### 3.2 命名与许可解耦（"能合法用"）
 
@@ -57,7 +57,7 @@
 | `MAIL-ADOPT-002` | ✅ **已完成（2026-08-19）**：npm 作用域统一为 `@fyjtech`（`@fyjtech/mailhub-ui`、`@fyjtech/mailhub-client`）；Python 分发名 `mailhub` 中性 | 剩余：非许可类宿主专属 prose（`.env.example`、`docs/host-adapter-sdk.md`、`examples/second_host`、`src/mailhub/hosts/http.py`）按需中性化 | 对外产物无 `caplatform` 命名（已达成）；prose 中性化清单完成 |
 | `MAIL-ADOPT-003` | **暂缓（owner 决定 2026-08-19：先不做许可管理）**：整包仍为 CAPlatform 专有（`UNLICENSED`），已从发布阻断项降为 deferral 记录 | 面向其他产品的许可模式（商业授权/双许可） | 决策记录 + 对外许可文件 |
 
-> 命名与许可是**发布硬前置**：未决前不得向任何共享 registry 发布（`MAIL-ADOPT-001` 的构建产物可先落地但不发布）。
+> npm 作用域已确定；公共 registry 的作用域尚未认领，发布脚本仅允许部署方明确配置的内部 HTTPS registry。许可管理按 owner 决定暂缓，记录在 manifest 的 `publish_deferrals`。
 
 ### 3.3 宿主接入套件（"能接得动"）
 
@@ -114,7 +114,7 @@
 
 | 序 | 事项 | 为什么在这个位置 | 阻断级别 |
 | --- | --- | --- | --- |
-| 1 | `MAIL-ADOPT-002/003` 中性命名 + 许可决策 | 不改这个，任何发布都无处落地 | 阻断 |
+| 1 | `MAIL-ADOPT-002/003` 命名与许可记录 | 命名已落地，许可管理暂缓；公共 npm 作用域仍待认领 | 内部发布不阻断 |
 | 2 | `MAIL-ADOPT-001` + `MAIL-DIST-001/003/004` 发布流水线与产物 | "能被装上"的唯一路径 | 阻断 |
 | 3 | `MAIL-ADOPT-004/005/006` 参考宿主 + conformance kit + quickstart | 决定别的产品"接得动"还是"接不动" | 阻断 |
 | 4 | `MAIL-ADOPT-010` + `MAIL-UX-010` UI i18n + WCAG | 嵌入型产品的前置 | 高 |
@@ -138,9 +138,26 @@
 - [x] 一条命令产出 `dist/release/<version>/`：Python wheel/sdist、TypeScript SDK `dist`、UI `dist`、SBOM、完整性哈希
 - [x] 产出 `release-manifest.json`（版本、git commit、每个产物 SHA-256、SBOM 引用、兼容矩阵/provenance 引用、`publishable` 与阻断原因）
 - [x] 流水线内嵌门禁：`--gates full` 依次执行 pytest、ruff format/check、mypy、import-boundary、secret scan、OpenAPI 导出、迁移合同、provenance、license gate
-- [x] 发布动作与构建动作分离：manifest 未 `publishable` 时 `publish_release.py` 以退出码 2 拒绝并逐条列出原因；缺 `--approved-by`/`--target` 一律拒绝
+- [x] 发布动作与构建动作分离：`publish_release.py` 核验 full gates、完整产物清单和 SHA-256；审批人须提供所审 manifest 的 SHA-256，Python/npm 使用独立的内部 HTTPS registry URL。校验失败以退出码 2 拒绝；逐项上传失败以退出码 3 报告已成功的步骤，需人工核对后再处理。
+- [x] 发布来源和版本核验：构建清单只有在 Git 提交可验证、工作区干净、manifest 版本与 Python/UI/SDK 包版本一致时才标记 `publishable`；发布端再次拒绝缺失提交或脏工作区清单。
 - [x] 门禁对流水线自身生效：首次 `--gates full` 运行即拦下新脚本的 ruff 格式/E501 问题并已修复
 - [ ] 在干净环境中复现同一份产物（可重复构建）
+
+发布部署先由运维在受控运行环境中配置精确目标 URL：`MAILHUB_PUBLISH_PYTHON_REPOSITORY_URL` 和
+`MAILHUB_PUBLISH_NPM_REGISTRY_URL`。命令行 URL 必须与对应环境值完全一致；缺失配置或任意不同的 URL
+均拒绝。以下为预览示例（URL 须换为已配置的实际内部仓库，认证由 Twine/npm 的既有安全配置提供）：
+
+```sh
+python scripts/publish_release.py --manifest dist/release/0.1.0/release-manifest.json \
+  --approved-by RELEASE_OWNER --approval-manifest-sha256 REVIEWED_MANIFEST_SHA256 \
+  --python-repository-url https://packages.internal.example/python/ \
+  --npm-registry-url https://packages.internal.example/npm/
+```
+
+审核预览及清单摘要后，追加 `--execute` 才会顺序调用 Twine 与 npm。`--approved-by` 是审计记录，
+不能代替部署方权限控制或真正的发布审批。脚本不自动重试；如果中途失败，先检查仓库中的实际版本，
+避免重复发布。脚本拒绝已知公共 PyPI/npm 主机；部署方仍须核实允许 URL 的归属。此处只说明命令，
+未执行外部发布。
 
 ### 流水线立即发现并修复的缺陷
 
@@ -210,4 +227,4 @@ note: no external review has been signed; this pack only records what a reviewer
 - 不把 CAPlatform 回接工作混入本清单；两者独立记账。
 - 不为通过门禁而删除既有 connector（Gmail/Graph 保留代码，仅摘出国内发布阻断门，见 `provider-compatibility.yaml`）。
 - 不把 Sandbox/fixture 结果当作任何 `MAIL-ADOPT-*` 项的验收证据。
-- 不在命名/许可决策前向任何共享 registry 发布产物。
+- 公共 npm 作用域认领及发布审批前不向公共 registry 发布产物；内部 registry 仍须满足脚本的审批和完整性门禁。

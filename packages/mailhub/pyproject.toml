@@ -36,6 +36,9 @@ dev = [
 postgres = [
   "asyncpg>=0.30,<1",
 ]
+screening = [
+  "pypdf>=5,<7",
+]
 observability = [
   "opentelemetry-api>=1.25,<2",
 ]

@@ -28,7 +28,9 @@ from sqlalchemy import (
     MetaData,
     Table,
     and_,
+    case,
     delete,
+    exists,
     func,
     insert,
     select,
@@ -73,7 +75,15 @@ from mailhub.domain import (
     transition_sync_job,
     utc_now,
 )
+from mailhub.message_work import new_source_proposals
 from mailhub.observability import redact_event
+from mailhub.ports import (
+    MessageWork,
+    MessageWorkKind,
+    MessageWorkOutcome,
+    ThreadPageCandidate,
+    ThreadPageMessage,
+)
 from mailhub.rules import (
     MailRule,
     RuleCondition,
@@ -158,6 +168,10 @@ messages = _table(
     Column("content_sha256", CHAR(64), nullable=False),
     Column("labels", ARRAY(TEXT), nullable=False),
     Column("attachment_count", INTEGER, nullable=False),
+    Column("analysis_status", TEXT, nullable=False),
+    Column("analysis_due_at", UTC_DATETIME),
+    Column("observed_pending", BOOLEAN),
+    Column("observed_due_at", UTC_DATETIME),
     Column("is_read", BOOLEAN, nullable=False),
     Column("provider_metadata", JSONB, nullable=False),
     Column("revision", BIGINT, nullable=False),
@@ -412,6 +426,18 @@ sender_leases = _table(
 )
 
 
+def _message_scope(tenant_id: str, subject_id: str, connection_id: UUID) -> Any:
+    return and_(
+        messages.c.tenant_id == tenant_id,
+        messages.c.connection_id == connection_id,
+        exists().where(
+            connections.c.connection_id == messages.c.connection_id,
+            connections.c.tenant_id == tenant_id,
+            connections.c.subject_id == subject_id,
+        ),
+    )
+
+
 class SqlAlchemyMailRepository:
     """Transactional PostgreSQL repository; credentials/body bytes never enter it."""
 
@@ -538,11 +564,15 @@ class SqlAlchemyMailRepository:
         return thread
 
     async def save_message(
-        self, message: MailMessageProjection
+        self, message: MailMessageProjection, *, observe: bool = False
     ) -> tuple[MailMessageProjection, bool]:
         if message.body_text is not None and message.body_object_ref is None:
             raise RepositoryConflictError("message_object_ref_required")
         values = _message_values(message)
+        queued_at = utc_now()
+        values["analysis_due_at"] = min(message.received_at, queued_at)
+        values["observed_pending"] = observe
+        values["observed_due_at"] = queued_at if observe else None
         statement = (
             pg_insert(messages)
             .values(**values)
@@ -573,6 +603,112 @@ class SqlAlchemyMailRepository:
         if row is None:
             raise RepositoryConflictError("message_not_saved")
         return _message_from_row(row), created
+
+    async def claim_message_work(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        connection_id: UUID,
+        kind: MessageWorkKind,
+        as_of: datetime,
+        lease_seconds: int,
+    ) -> MessageWork | None:
+        _validate_worker_lease_seconds(lease_seconds)
+        scope = _message_scope(tenant_id, subject_id, connection_id)
+        async with self._begin(tenant_id=tenant_id, subject_id=subject_id) as conn:
+            if kind == "analysis":
+                pending = messages.c.analysis_status.in_(("pending", "retry"))
+                due = messages.c.analysis_due_at
+            else:
+                # Resolve legacy rows under the owner's RLS context. The old
+                # service emitted a failure audit but no success receipt.
+                failed = select(audits.c.target_ref).where(
+                    audits.c.tenant_id == tenant_id,
+                    audits.c.subject_id == subject_id,
+                    audits.c.event_type == "mail.event.publish_failed",
+                    audits.c.metadata["published_event_type"].astext == "mail.message.observed",
+                )
+                await conn.execute(
+                    update(messages)
+                    .where(scope, messages.c.observed_pending.is_(None))
+                    .values(observed_pending=sql_cast(messages.c.message_id, TEXT).in_(failed))
+                )
+                pending = messages.c.observed_pending.is_(True)
+                due = messages.c.observed_due_at
+            row = (
+                (
+                    await conn.execute(
+                        select(messages)
+                        .where(scope, pending, due.is_(None) | (due < as_of))
+                        .order_by(
+                            due.asc().nulls_first(), messages.c.received_at, messages.c.message_id
+                        )
+                        .limit(1)
+                        .with_for_update(skip_locked=True)
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if row is None:
+                return None
+            message = _message_from_row(row)
+            lease = utc_now() + timedelta(seconds=lease_seconds)
+            await conn.execute(
+                update(messages)
+                .where(scope, messages.c.message_id == message.message_id)
+                .values({due: lease})
+            )
+            return MessageWork(message, subject_id, kind, lease)
+
+    async def finish_message_work(self, work: MessageWork, *, outcome: MessageWorkOutcome) -> None:
+        message = work.message
+        scope = _message_scope(message.tenant_id, work.subject_id, message.connection_id)
+        next_due = utc_now() if outcome == "retry" else None
+        values: dict[str, object]
+        if work.kind == "analysis":
+            due = messages.c.analysis_due_at
+            values = {"analysis_status": outcome, "analysis_due_at": next_due}
+        else:
+            due = messages.c.observed_due_at
+            values = {"observed_pending": outcome == "retry", "observed_due_at": next_due}
+        async with self._begin(tenant_id=message.tenant_id, subject_id=work.subject_id) as conn:
+            result = await conn.execute(
+                update(messages)
+                .where(scope, messages.c.message_id == message.message_id, due == work.lease_until)
+                .values(**values)
+            )
+            if result.rowcount != 1:
+                raise RepositoryConflictError("message_work_lease_fenced")
+
+    async def message_work_summary(
+        self, *, tenant_id: str, subject_id: str, connection_id: UUID
+    ) -> Mapping[str, object]:
+        status = messages.c.analysis_status
+        pending = status.in_(("pending", "retry"))
+        async with self._connect(tenant_id=tenant_id, subject_id=subject_id) as conn:
+            row = (
+                (
+                    await conn.execute(
+                        select(
+                            func.count().filter(pending).label("analysis_pending_count"),
+                            func.count().filter(status == "retry").label("analysis_retry_count"),
+                            func.count().filter(status == "review").label("analysis_review_count"),
+                            func.min(messages.c.received_at).filter(pending).label("oldest"),
+                            func.count()
+                            .filter(messages.c.observed_pending.is_(True))
+                            .label("observed_pending_count"),
+                        ).where(_message_scope(tenant_id, subject_id, connection_id))
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            summary = dict(row)
+            oldest = summary.pop("oldest")
+            summary["analysis_oldest_pending_at"] = oldest.isoformat() if oldest else None
+            return summary
 
     async def delete_message_by_provider_ref(
         self,
@@ -823,31 +959,49 @@ class SqlAlchemyMailRepository:
             )
 
     async def search_messages(
-        self, *, tenant_id: str, subject_id: str, query: str, limit: int
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        query: str,
+        limit: int,
+        connection_id: UUID | None = None,
     ) -> tuple[MailMessageProjection, ...]:
         _check_limit(limit)
         if not query.strip():
             raise ValueError("search_query_invalid")
-        pattern = f"%{query.strip()}%"
+        escaped = query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        label_rows = (
+            func.unnest(messages.c.labels)
+            .table_valued("label")
+            .render_derived(name="mailhub_label")
+        )
+        label_match = exists(
+            select(1).select_from(label_rows).where(label_rows.c.label.ilike(pattern, escape="\\"))
+        )
+        query_filter = and_(
+            messages.c.tenant_id == tenant_id,
+            connections.c.tenant_id == tenant_id,
+            connections.c.subject_id == subject_id,
+            (
+                messages.c.subject.ilike(pattern, escape="\\")
+                | messages.c.sender_address.ilike(pattern, escape="\\")
+                | sql_cast(messages.c.recipient_addresses, TEXT).ilike(pattern, escape="\\")
+                | sql_cast(messages.c.cc_addresses, TEXT).ilike(pattern, escape="\\")
+                | sql_cast(messages.c.bcc_addresses, TEXT).ilike(pattern, escape="\\")
+                | sql_cast(messages.c.reply_to_addresses, TEXT).ilike(pattern, escape="\\")
+                | messages.c.provider_message_ref.ilike(pattern, escape="\\")
+                | label_match
+            ),
+        )
+        if connection_id is not None:
+            query_filter = and_(query_filter, messages.c.connection_id == connection_id)
         async with self._connect(tenant_id=tenant_id, subject_id=subject_id) as conn:
             result = await conn.execute(
                 select(messages)
                 .join(connections, connections.c.connection_id == messages.c.connection_id)
-                .where(
-                    and_(
-                        messages.c.tenant_id == tenant_id,
-                        connections.c.subject_id == subject_id,
-                        (
-                            messages.c.subject.ilike(pattern)
-                            | messages.c.sender_address.ilike(pattern)
-                            | sql_cast(messages.c.recipient_addresses, TEXT).ilike(pattern)
-                            | sql_cast(messages.c.cc_addresses, TEXT).ilike(pattern)
-                            | sql_cast(messages.c.bcc_addresses, TEXT).ilike(pattern)
-                            | sql_cast(messages.c.reply_to_addresses, TEXT).ilike(pattern)
-                            | messages.c.provider_message_ref.ilike(pattern)
-                        ),
-                    )
-                )
+                .where(query_filter)
                 .order_by(messages.c.received_at.desc())
                 .limit(limit)
             )
@@ -868,6 +1022,142 @@ class SqlAlchemyMailRepository:
                 .limit(limit)
             )
             return tuple(_thread_from_row(row) for row in result.mappings())
+
+    async def list_threads_after(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        connection_id: UUID | None,
+        after: tuple[datetime, UUID] | None,
+        limit: int,
+    ) -> tuple[MailThread, ...]:
+        _check_limit(limit)
+        query = (
+            select(threads)
+            .join(connections, connections.c.connection_id == threads.c.connection_id)
+            .where(
+                and_(
+                    threads.c.tenant_id == tenant_id,
+                    connections.c.tenant_id == tenant_id,
+                    connections.c.subject_id == subject_id,
+                )
+            )
+            .order_by(threads.c.latest_at.desc(), threads.c.thread_id.desc())
+            .limit(limit)
+        )
+        if connection_id is not None:
+            query = query.where(threads.c.connection_id == connection_id)
+        if after is not None:
+            query = query.where(
+                (threads.c.latest_at < after[0])
+                | ((threads.c.latest_at == after[0]) & (threads.c.thread_id < after[1]))
+            )
+        async with self._connect(tenant_id=tenant_id, subject_id=subject_id) as conn:
+            result = await conn.execute(query)
+            return tuple(_thread_from_row(row) for row in result.mappings())
+
+    async def list_thread_page_context(
+        self, *, tenant_id: str, subject_id: str, thread_ids: tuple[UUID, ...]
+    ) -> tuple[tuple[ThreadPageMessage, ...], tuple[ThreadPageCandidate, ...]]:
+        if not thread_ids:
+            return (), ()
+        message_query = (
+            select(
+                messages.c.thread_id,
+                messages.c.message_id,
+                messages.c.labels,
+                messages.c.is_read,
+                messages.c.attachment_count,
+            )
+            .join(
+                threads,
+                (threads.c.thread_id == messages.c.thread_id)
+                & (threads.c.connection_id == messages.c.connection_id),
+            )
+            .join(connections, connections.c.connection_id == threads.c.connection_id)
+            .where(
+                and_(
+                    messages.c.tenant_id == tenant_id,
+                    threads.c.tenant_id == tenant_id,
+                    connections.c.tenant_id == tenant_id,
+                    connections.c.subject_id == subject_id,
+                    messages.c.thread_id.in_(thread_ids),
+                )
+            )
+        )
+        async with self._connect(tenant_id=tenant_id, subject_id=subject_id) as conn:
+            result = await conn.execute(message_query)
+            page_messages = tuple(
+                ThreadPageMessage(
+                    thread_id=row["thread_id"],
+                    message_id=row["message_id"],
+                    labels=tuple(row["labels"]),
+                    is_read=row["is_read"],
+                    attachment_count=row["attachment_count"],
+                )
+                for row in result.mappings()
+            )
+            if not page_messages:
+                return page_messages, ()
+            payload = candidates.c.payload
+
+            def hint_value(source: Any, key: str | int) -> Any:
+                value = source[key]
+                return case(
+                    (
+                        func.jsonb_typeof(value) == "string",
+                        func.nullif(func.left(func.btrim(value.astext), 200), ""),
+                    ),
+                    else_=None,
+                )
+
+            project_hint = func.coalesce(
+                hint_value(payload, "project_hint"),
+                hint_value(payload, "project_ref"),
+                hint_value(payload, "project_id"),
+                hint_value(payload["project_refs"], 0),
+                hint_value(payload["target"], "project_hint"),
+                hint_value(payload["target"], "project_ref"),
+                hint_value(payload["target"], "project_id"),
+                hint_value(payload["target"]["project_refs"], 0),
+            ).label("project_hint")
+            candidate_result = await conn.execute(
+                select(
+                    candidates.c.candidate_id,
+                    candidates.c.message_id,
+                    candidates.c.created_at,
+                    project_hint,
+                )
+                .join(messages, messages.c.message_id == candidates.c.message_id)
+                .join(
+                    threads,
+                    (threads.c.thread_id == messages.c.thread_id)
+                    & (threads.c.connection_id == messages.c.connection_id),
+                )
+                .join(connections, connections.c.connection_id == threads.c.connection_id)
+                .where(
+                    and_(
+                        candidates.c.tenant_id == tenant_id,
+                        candidates.c.subject_id == subject_id,
+                        messages.c.tenant_id == tenant_id,
+                        messages.c.thread_id.in_(thread_ids),
+                        threads.c.tenant_id == tenant_id,
+                        connections.c.tenant_id == tenant_id,
+                        connections.c.subject_id == subject_id,
+                    )
+                )
+                .order_by(candidates.c.created_at.desc(), candidates.c.candidate_id.desc())
+            )
+            return page_messages, tuple(
+                ThreadPageCandidate(
+                    candidate_id=row["candidate_id"],
+                    message_id=row["message_id"],
+                    created_at=row["created_at"],
+                    project_hint=row["project_hint"],
+                )
+                for row in candidate_result.mappings()
+            )
 
     async def get_thread(self, *, tenant_id: str, thread_id: UUID) -> MailThread | None:
         async with self._connect(tenant_id=tenant_id) as conn:
@@ -1240,6 +1530,57 @@ class SqlAlchemyMailRepository:
                 .limit(limit)
             )
             return tuple(_draft_from_row(row) for row in result.mappings())
+
+    async def save_analysis_candidates(
+        self,
+        message: MailMessageProjection,
+        *,
+        subject_id: str,
+        proposals: tuple[MailActionCandidate, ...],
+    ) -> tuple[MailActionCandidate, ...]:
+        scope = _message_scope(message.tenant_id, subject_id, message.connection_id)
+        source = messages.c.message_id == message.message_id
+        if (message.internet_message_id or "").strip():
+            source = and_(
+                messages.c.internet_message_id == message.internet_message_id,
+                messages.c.content_sha256 == message.content_sha256,
+                messages.c.sender_address == message.sender_address,
+                messages.c.subject == message.subject,
+                messages.c.attachment_count == message.attachment_count,
+            )
+        async with self._begin(tenant_id=message.tenant_id, subject_id=subject_id) as conn:
+            # Lock matching deliveries in stable order before reading proposals.
+            # Concurrent analyses of distinct provider copies then share a winner.
+            source_ids = (
+                (
+                    await conn.execute(
+                        select(messages.c.message_id)
+                        .where(scope, source)
+                        .order_by(messages.c.message_id)
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if message.message_id not in source_ids:
+                raise RepositoryConflictError("candidate_source_not_found")
+            rows = (
+                await conn.execute(
+                    select(candidates).where(
+                        candidates.c.tenant_id == message.tenant_id,
+                        candidates.c.subject_id == subject_id,
+                        candidates.c.message_id.in_(source_ids),
+                    )
+                )
+            ).mappings()
+            existing = tuple(_candidate_from_row(row) for row in rows)
+            inserted = new_source_proposals(message, subject_id, proposals, existing)
+            if inserted:
+                await conn.execute(
+                    insert(candidates), [_candidate_values(item) for item in inserted]
+                )
+            return inserted
 
     async def save_candidate(self, candidate: MailActionCandidate) -> MailActionCandidate:
         values = _candidate_values(candidate)

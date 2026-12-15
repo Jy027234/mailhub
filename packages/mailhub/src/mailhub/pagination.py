@@ -5,8 +5,27 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from uuid import UUID
+
+
+def candidate_project_hint(payload: Mapping[str, object]) -> str | None:
+    """Read a bounded display hint without copying the candidate payload."""
+
+    for source in (payload, payload.get("target")):
+        if not isinstance(source, Mapping):
+            continue
+        for key in ("project_hint", "project_ref", "project_id"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:200]
+        refs = source.get("project_refs")
+        if isinstance(refs, (list, tuple)) and refs:
+            first = refs[0]
+            if isinstance(first, str) and first.strip():
+                return first.strip()[:200]
+    return None
 
 
 def thread_page_scope_digest(

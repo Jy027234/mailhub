@@ -6025,6 +6025,23 @@
             }
           },
           {
+            "in": "query",
+            "name": "connection_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Connection Id"
+            }
+          },
+          {
             "in": "header",
             "name": "X-MailHub-Tenant",
             "required": false,

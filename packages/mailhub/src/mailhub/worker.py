@@ -57,7 +57,7 @@ class MailWorker:
         connection_id: UUID,
         limit: int = 50,
         message_limit: int = 50,
-        replay_key: str = "default",
+        replay_key: str | None = None,
     ) -> MailAutonomyRunResult:
         """Run one proposal-only autonomous mail cycle.
 

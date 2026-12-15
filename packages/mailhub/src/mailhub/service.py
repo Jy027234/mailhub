@@ -69,6 +69,7 @@ from mailhub.intelligence import (
     merge_ai_result,
 )
 from mailhub.memory import ApprovedKnowledgeReference
+from mailhub.mime import message_evidence
 from mailhub.notifications import (
     ProviderLifecycleEvent,
     classify_provider_lifecycle,
@@ -102,6 +103,8 @@ from mailhub.ports import (
     ProviderSendRequest,
     ProviderSubscriptionPort,
     ProviderSyncFilter,
+    ThreadPageCandidate,
+    ThreadPageMessage,
 )
 from mailhub.quota import QuotaLease, QuotaLimits, QuotaPort
 from mailhub.rules import (
@@ -2055,9 +2058,11 @@ class MailService:
                 connection_id=connection_id,
                 provider_thread_ref=item.provider_thread_ref,
                 normalized_subject=item.subject.strip().lower(),
-                participant_addresses=participants,
+                # The thread row must exist before the message for the FK, but
+                # the message can still fail to persist. Count only saved rows.
+                participant_addresses=(),
                 latest_at=item.received_at,
-                message_count=1,
+                message_count=0,
             )
             # PostgreSQL enforces the message -> thread foreign key.  New
             # threads are created before provider content is persisted; an
@@ -2065,6 +2070,15 @@ class MailService:
             if current_thread is None:
                 await self.repository.save_thread(thread)
             body_text = item.body_text
+            content_sha256 = item.content_sha256
+            provider_metadata = dict(item.provider_metadata)
+            issues = list(item.parse_issues)
+            if body_text is not None and item.attachments:
+                body_text = message_evidence(body_text, item.attachments, issues)
+                content_sha256 = digest_text(body_text)
+            if issues:
+                provider_metadata["parse_issues"] = ",".join(issues)[:2000]
+                provider_metadata["parse_status"] = "needs_review"
             body_object_ref = item.body_object_ref
             if body_text is not None and self.object_store is not None:
                 body_object_ref = await self.object_store.put_text(
@@ -2072,7 +2086,7 @@ class MailService:
                     subject_id=subject_id,
                     purpose="mail_message",
                     content=body_text,
-                    content_sha256=item.content_sha256,
+                    content_sha256=content_sha256,
                     expires_at=utc_now() + self.message_content_ttl,
                 )
                 body_text = None
@@ -2093,11 +2107,11 @@ class MailService:
                     received_at=item.received_at,
                     body_text=body_text,
                     body_object_ref=body_object_ref,
-                    content_sha256=item.content_sha256,
+                    content_sha256=content_sha256,
                     labels=item.labels,
                     attachment_count=item.attachment_count,
                     is_read=item.is_read,
-                    provider_metadata=item.provider_metadata,
+                    provider_metadata=provider_metadata,
                     cc_addresses=ensure_addresses(item.cc_addresses) if item.cc_addresses else (),
                     bcc_addresses=ensure_addresses(item.bcc_addresses)
                     if item.bcc_addresses
@@ -2108,7 +2122,9 @@ class MailService:
                 )
                 # Existing threads can be updated after the insert, and only a
                 # newly-created provider message advances the aggregate count.
-                _, created = await self.repository.save_message(message)
+                _, created = await self.repository.save_message(
+                    message, observe=self.event_publisher is not None
+                )
             except Exception:
                 if (
                     self.object_store is not None
@@ -2121,39 +2137,23 @@ class MailService:
                         object_ref=body_object_ref,
                     )
                 raise
-            if current_thread is not None and created:
+            if created:
+                base_thread = current_thread or thread
                 merged_participants = tuple(
-                    dict.fromkeys((*current_thread.participant_addresses, *participants))
+                    dict.fromkeys((*base_thread.participant_addresses, *participants))
                 )
                 await self.repository.save_thread(
                     replace(
-                        current_thread,
+                        base_thread,
                         normalized_subject=thread.normalized_subject,
                         participant_addresses=merged_participants,
-                        latest_at=max(current_thread.latest_at, item.received_at),
-                        message_count=current_thread.message_count + 1,
-                        revision=current_thread.revision + 1,
+                        latest_at=max(base_thread.latest_at, item.received_at),
+                        message_count=base_thread.message_count + 1,
+                        revision=base_thread.revision + 1,
                     )
                 )
             saved += int(created)
             duplicates += int(not created)
-            if created:
-                await self._publish_event(
-                    MailHubEventType.MESSAGE_OBSERVED,
-                    tenant_id=tenant_id,
-                    subject_id=subject_id,
-                    target_ref=str(message.message_id),
-                    idempotency_key=f"message:{message.message_id}:observed",
-                    data={
-                        "connection_id": str(connection_id),
-                        "thread_id": str(thread_id),
-                        "provider_message_ref": message.provider_message_ref,
-                        "content_sha256": message.content_sha256,
-                        "received_at": message.received_at.isoformat(),
-                        "attachment_count": message.attachment_count,
-                    },
-                    occurred_at=message.received_at,
-                )
             if (
                 not created
                 and self.object_store is not None
@@ -2164,6 +2164,42 @@ class MailService:
                     tenant_id=tenant_id,
                     subject_id=subject_id,
                     object_ref=body_object_ref,
+                )
+        if self.event_publisher is not None:
+            # Retry independently of the provider cursor, including empty pages.
+            as_of = utc_now()
+            for _ in range(limit):
+                if cancel_check is not None and await cancel_check():
+                    raise SyncCancelledError()
+                work = await self.repository.claim_message_work(
+                    tenant_id=tenant_id,
+                    subject_id=subject_id,
+                    connection_id=connection_id,
+                    kind="observed",
+                    as_of=as_of,
+                    lease_seconds=int(self.worker_lease_ttl.total_seconds()),
+                )
+                if work is None:
+                    break
+                message = work.message
+                published = await self._publish_event(
+                    MailHubEventType.MESSAGE_OBSERVED,
+                    tenant_id=tenant_id,
+                    subject_id=subject_id,
+                    target_ref=str(message.message_id),
+                    idempotency_key=f"message:{message.message_id}:observed",
+                    data={
+                        "connection_id": str(connection_id),
+                        "thread_id": str(message.thread_id),
+                        "provider_message_ref": message.provider_message_ref,
+                        "content_sha256": message.content_sha256,
+                        "received_at": message.received_at.isoformat(),
+                        "attachment_count": message.attachment_count,
+                    },
+                    occurred_at=message.received_at,
+                )
+                await self.repository.finish_message_work(
+                    work, outcome="completed" if published else "retry"
                 )
         deleted = 0
         for provider_message_ref in page.deleted_message_refs:
@@ -2711,12 +2747,14 @@ class MailService:
             from mailhub.autonomy import MailAutonomyCoordinator
 
             result = await MailAutonomyCoordinator(self).run_claimed(claimed)
+            error_code = cast(str | None, result.get("error_code"))
             completed = await self.repository.complete_autonomy_run(
                 tenant_id=tenant_id,
                 run_id=run_id,
                 worker_id=worker_id,
                 fencing_token=claimed.fencing_token,
-                status=AutonomyRunStatus.COMPLETED,
+                status=AutonomyRunStatus.FAILED if error_code else AutonomyRunStatus.COMPLETED,
+                error_code=error_code,
                 message_ids=cast(tuple[UUID, ...], result["message_ids"]),
                 analyzed_message_ids=cast(tuple[UUID, ...], result["analyzed_message_ids"]),
                 candidate_ids=cast(tuple[UUID, ...], result["candidate_ids"]),
@@ -2725,10 +2763,11 @@ class MailService:
             )
             await self.repository.append_audit(
                 self._audit(
-                    "mail.agent.autonomy.completed",
+                    f"mail.agent.autonomy.{completed.status.value}",
                     tenant_id=tenant_id,
                     subject_id=subject_id,
                     target_ref=str(run_id),
+                    error_code=error_code,
                     mode=completed.mode,
                     message_count=len(completed.message_ids),
                     analyzed_count=len(completed.analyzed_message_ids),
@@ -2886,11 +2925,12 @@ class MailService:
         existing_candidates = await self.repository.list_candidates(
             tenant_id=tenant_id, subject_id=subject_id, status=None, limit=200
         )
-        new_candidates = _assign_candidate_revisions(
-            _deduplicate_candidates(candidates, existing_candidates), existing_candidates
-        )
+        new_candidates: tuple[MailActionCandidate, ...] = ()
+        if proposals := _deduplicate_candidates(candidates, existing_candidates):
+            new_candidates = await self.repository.save_analysis_candidates(
+                message, subject_id=subject_id, proposals=proposals
+            )
         for candidate in new_candidates:
-            await self.repository.save_candidate(candidate)
             candidate_event_type = {
                 CandidateType.PROJECT: MailHubEventType.CANDIDATE_PROJECT_PROPOSED,
                 CandidateType.TASK: MailHubEventType.CANDIDATE_TASK_PROPOSED,
@@ -3291,14 +3331,7 @@ class MailService:
         project: bool = False,
         candidate: bool = False,
     ) -> MailThreadPage:
-        """Return a stable, bounded, metadata-only unified inbox page.
-
-        The initial implementation deliberately composes existing scoped
-        repository reads so the in-memory and PostgreSQL adapters share the
-        exact filter semantics.  The result is still bounded to the current
-        thread listing contract; a production query plan may replace this
-        composition without changing the HTTP cursor contract.
-        """
+        """Return a stable, metadata-only unified inbox page."""
 
         if not 1 <= limit <= 200:
             raise ValueError("limit_invalid")
@@ -3325,96 +3358,94 @@ class MailService:
         }
         if not connections:
             return MailThreadPage(items=(), next_cursor=None, has_more=False)
-        raw_threads = await self.repository.list_threads(
-            tenant_id=tenant_id, subject_id=subject_id, limit=200
-        )
-        raw_threads = tuple(item for item in raw_threads if item.connection_id in connections)
-        messages: list[MailMessageProjection] = []
-        for mailbox_id in connections:
-            messages.extend(
-                await self.repository.list_messages_for_connection(
-                    tenant_id=tenant_id,
-                    subject_id=subject_id,
-                    connection_id=mailbox_id,
-                    limit=10_000,
-                )
-            )
-        by_thread: dict[UUID, list[MailMessageProjection]] = {}
-        for message in messages:
-            by_thread.setdefault(message.thread_id, []).append(message)
-        candidates = await self.repository.list_candidates(
-            tenant_id=tenant_id, subject_id=subject_id, status=None, limit=200
-        )
-        by_message: dict[UUID, list[MailActionCandidate]] = {}
-        for item in candidates:
-            by_message.setdefault(item.message_id, []).append(item)
-
         summaries: list[MailThreadSummary] = []
-        for thread in raw_threads:
-            mailbox = connections.get(thread.connection_id)
-            if mailbox is None:
-                continue
-            thread_messages = by_thread.get(thread.thread_id, [])
-            thread_candidates = [
-                item
-                for message in thread_messages
-                for item in by_message.get(message.message_id, [])
-            ]
-            labels = tuple(
-                sorted({label for message in thread_messages for label in message.labels})
+        scan_after = after
+        while len(summaries) <= limit:
+            raw_threads = await self.repository.list_threads_after(
+                tenant_id=tenant_id,
+                subject_id=subject_id,
+                connection_id=connection_id,
+                after=scan_after,
+                limit=200,
             )
-            important_value = any(
-                label.casefold() in {"important", "starred", "priority", "flagged"}
-                for label in labels
+            if not raw_threads:
+                break
+            messages, candidates = await self.repository.list_thread_page_context(
+                tenant_id=tenant_id,
+                subject_id=subject_id,
+                thread_ids=tuple(thread.thread_id for thread in raw_threads),
             )
-            attachment_value = any(
-                message.attachment_count > 0
-                or any(
-                    label.casefold() in {"attachment", "has_attachment"} for label in message.labels
-                )
-                for message in thread_messages
-            )
-            project_hint = _thread_project_hint(thread_candidates)
-            if project_hint is None and any(
-                label.casefold() in {"project", "rfq", "audit"} for label in labels
-            ):
-                project_hint = "project_hint"
-            summary = MailThreadSummary(
-                thread_id=thread.thread_id,
-                tenant_id=thread.tenant_id,
-                connection_id=thread.connection_id,
-                provider=mailbox.provider,
-                account_email=mailbox.email_address,
-                normalized_subject=thread.normalized_subject,
-                participant_addresses=thread.participant_addresses,
-                latest_at=thread.latest_at,
-                message_count=thread.message_count,
-                revision=thread.revision,
-                labels=labels,
-                unread=any(not message.is_read for message in thread_messages),
-                important=important_value,
-                has_attachment=attachment_value,
-                project_hint=project_hint,
-                candidate_count=len(thread_candidates),
-            )
-            if unread and not summary.unread:
-                continue
-            if important and not summary.important:
-                continue
-            if has_attachment and not summary.has_attachment:
-                continue
-            if project and summary.project_hint is None:
-                continue
-            if candidate and summary.candidate_count == 0:
-                continue
-            if after is not None and not (
-                summary.latest_at < after[0]
-                or (summary.latest_at == after[0] and str(summary.thread_id) < str(after[1]))
-            ):
-                continue
-            summaries.append(summary)
+            by_thread: dict[UUID, list[ThreadPageMessage]] = {}
+            message_threads: dict[UUID, UUID] = {}
+            for message in messages:
+                by_thread.setdefault(message.thread_id, []).append(message)
+                message_threads[message.message_id] = message.thread_id
+            by_candidate_thread: dict[UUID, list[ThreadPageCandidate]] = {}
+            for item in candidates:
+                thread_id = message_threads.get(item.message_id)
+                if thread_id is not None:
+                    by_candidate_thread.setdefault(thread_id, []).append(item)
 
-        summaries.sort(key=lambda item: (item.latest_at, str(item.thread_id)), reverse=True)
+            for thread in raw_threads:
+                mailbox = connections.get(thread.connection_id)
+                if mailbox is None:
+                    continue
+                thread_messages = by_thread.get(thread.thread_id, [])
+                thread_candidates = by_candidate_thread.get(thread.thread_id, [])
+                labels = tuple(
+                    sorted({label for message in thread_messages for label in message.labels})
+                )
+                important_value = any(
+                    label.casefold() in {"important", "starred", "priority", "flagged"}
+                    for label in labels
+                )
+                attachment_value = any(
+                    message.attachment_count > 0
+                    or any(
+                        label.casefold() in {"attachment", "has_attachment"}
+                        for label in message.labels
+                    )
+                    for message in thread_messages
+                )
+                project_hint = _thread_project_hint(thread_candidates)
+                if project_hint is None and any(
+                    label.casefold() in {"project", "rfq", "audit"} for label in labels
+                ):
+                    project_hint = "project_hint"
+                summary = MailThreadSummary(
+                    thread_id=thread.thread_id,
+                    tenant_id=thread.tenant_id,
+                    connection_id=thread.connection_id,
+                    provider=mailbox.provider,
+                    account_email=mailbox.email_address,
+                    normalized_subject=thread.normalized_subject,
+                    participant_addresses=thread.participant_addresses,
+                    latest_at=thread.latest_at,
+                    message_count=thread.message_count,
+                    revision=thread.revision,
+                    labels=labels,
+                    unread=any(not message.is_read for message in thread_messages),
+                    important=important_value,
+                    has_attachment=attachment_value,
+                    project_hint=project_hint,
+                    candidate_count=len(thread_candidates),
+                )
+                if unread and not summary.unread:
+                    continue
+                if important and not summary.important:
+                    continue
+                if has_attachment and not summary.has_attachment:
+                    continue
+                if project and summary.project_hint is None:
+                    continue
+                if candidate and summary.candidate_count == 0:
+                    continue
+                summaries.append(summary)
+                if len(summaries) > limit:
+                    break
+            if len(summaries) > limit or len(raw_threads) < 200:
+                break
+            scan_after = (raw_threads[-1].latest_at, raw_threads[-1].thread_id)
         has_more = len(summaries) > limit
         items = tuple(summaries[:limit])
         next_cursor = (
@@ -3469,10 +3500,20 @@ class MailService:
         return sanitize_text(hydrated.body_text or "")
 
     async def search_messages(
-        self, *, tenant_id: str, subject_id: str, query: str, limit: int = 50
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        query: str,
+        limit: int = 50,
+        connection_id: UUID | None = None,
     ) -> tuple[MailMessageProjection, ...]:
         return await self.repository.search_messages(
-            tenant_id=tenant_id, subject_id=subject_id, query=query, limit=limit
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            query=query,
+            limit=limit,
+            connection_id=connection_id,
         )
 
     async def create_policy(self, policy: MailAgentPolicy) -> MailAgentPolicy:
@@ -3898,13 +3939,16 @@ class MailService:
                     updated_at=utc_now(),
                 )
             else:
-                safe_result = (
-                    redact_event(result) if isinstance(result, Mapping) else {"status": "applied"}
-                )
+                outcome = _action_outcome(result, action.action_id)
+                safe_result = redact_event(result) if isinstance(result, Mapping) else {}
                 execution = replace(
                     execution,
-                    status=RuleExecutionStatus.EXECUTED,
-                    reason="host_action_applied",
+                    status=outcome,
+                    reason={
+                        RuleExecutionStatus.EXECUTED: "host_action_applied",
+                        RuleExecutionStatus.FAILED: "host_action_failed",
+                        RuleExecutionStatus.OUTCOME_UNKNOWN: "host_action_outcome_unknown",
+                    }[outcome],
                     result={**decision_result, "host_result": dict(safe_result)},
                     revision=execution.revision + 1,
                     updated_at=utc_now(),
@@ -5054,6 +5098,34 @@ class MailService:
             if self.host_action_port is None:
                 raise ProviderFailureError("host_action_port_unconfigured")
             result = await self.host_action_port.execute(action=action, approval_ref=approval_ref)
+        confirmed = (
+            isinstance(result, Mapping)
+            and str(result.get("status", "")).lower()
+            in {"approved", "published", "awaiting_host_review", "submitted"}
+            and not result.get("error_code")
+            if candidate.candidate_type is CandidateType.KNOWLEDGE
+            else _action_outcome(result, action.action_id) is RuleExecutionStatus.EXECUTED
+        )
+        if not confirmed:
+            # Retain the approved revision and the same action ID for host reconciliation.
+            # Never cache an unconfirmed outcome as a successful application.
+            evidence = _candidate_application_evidence(result)
+            await self.repository.append_audit(
+                self._audit(
+                    "mail.candidate.application_unconfirmed",
+                    tenant_id=tenant_id,
+                    subject_id=subject_id,
+                    target_ref=str(candidate_id),
+                    action_id=str(action.action_id),
+                    status=evidence.get("status") or "unknown",
+                    error_code=evidence.get("error_code"),
+                )
+            )
+            if not isinstance(result, Mapping) or not result.get("status"):
+                raise ProviderFailureError("host_action_outcome_unknown")
+            if str(result["status"]).lower() in {"applied", "executed", "success", "succeeded"}:
+                raise ProviderFailureError("host_action_receipt_invalid")
+            return result
         application_evidence = _candidate_application_evidence(result)
         if memory_result is not None:
             application_evidence["memory"] = _candidate_application_evidence(memory_result)
@@ -5207,7 +5279,7 @@ class MailService:
         idempotency_key: str,
         data: Mapping[str, object] | None = None,
         occurred_at: datetime | None = None,
-    ) -> None:
+    ) -> bool:
         """Publish a stable, metadata-only lifecycle event when configured.
 
         The event bus is a host-owned integration boundary.  Core state and its
@@ -5217,7 +5289,7 @@ class MailService:
         """
 
         if self.event_publisher is None:
-            return
+            return False
         normalized_target = target_ref.strip()
         raw_key = idempotency_key.strip()
         if not normalized_target or not raw_key:
@@ -5240,6 +5312,7 @@ class MailService:
         )
         try:
             await self.event_publisher.publish(payload)
+            return True
         except Exception:
             with suppress(Exception):
                 await self.repository.append_audit(
@@ -5262,6 +5335,7 @@ class MailService:
                     "idempotency_key": event_key,
                 },
             )
+            return False
 
     async def _check_kill_switch(
         self,
@@ -5389,49 +5463,13 @@ class MailService:
             return
 
 
-def _thread_project_hint(candidates: list[MailActionCandidate]) -> str | None:
+def _thread_project_hint(candidates: list[ThreadPageCandidate]) -> str | None:
     """Extract only a bounded project hint from candidate metadata."""
 
     for candidate in candidates:
-        for source in (candidate.payload, candidate.payload.get("target")):
-            if not isinstance(source, Mapping):
-                continue
-            for key in ("project_hint", "project_ref", "project_id"):
-                value = source.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()[:200]
-            refs = source.get("project_refs")
-            if isinstance(refs, (list, tuple)) and refs:
-                first = refs[0]
-                if isinstance(first, str) and first.strip():
-                    return first.strip()[:200]
+        if candidate.project_hint is not None:
+            return candidate.project_hint
     return None
-
-
-def _assign_candidate_revisions(
-    candidates: tuple[MailActionCandidate, ...], existing: tuple[MailActionCandidate, ...]
-) -> tuple[MailActionCandidate, ...]:
-    """Give re-analyzed candidates fresh revisions per (message, type).
-
-    The candidate table enforces a unique (tenant, message, type, revision)
-    key, so a second analysis of the same message (e.g. a changed model
-    output) must not re-use revision 1.  Revisions continue after the
-    highest existing revision for the same message and type.
-    """
-
-    next_revision: dict[tuple[UUID, CandidateType], int] = {}
-    for item in existing:
-        key = (item.message_id, item.candidate_type)
-        next_revision[key] = max(next_revision.get(key, 0), item.revision)
-    result: list[MailActionCandidate] = []
-    for candidate in candidates:
-        key = (candidate.message_id, candidate.candidate_type)
-        revision = next_revision.get(key, 0) + 1
-        next_revision[key] = revision
-        result.append(
-            replace(candidate, revision=revision) if candidate.revision != revision else candidate
-        )
-    return tuple(result)
 
 
 def _candidates_from_result(
@@ -5618,11 +5656,27 @@ def _bounded_candidate_value(value: object, *, depth: int = 0) -> object:
     return str(value)[:200]
 
 
+def _action_outcome(result: object, action_id: UUID) -> RuleExecutionStatus:
+    if not isinstance(result, Mapping) or (
+        "action_id" in result and result["action_id"] != str(action_id)
+    ):
+        return RuleExecutionStatus.OUTCOME_UNKNOWN
+    status = str(result.get("status", "")).lower()
+    if status in {"failed", "rejected", "conflict", "denied"} or result.get("error_code"):
+        return RuleExecutionStatus.FAILED
+    if status in {"applied", "executed", "success", "succeeded"} and any(
+        isinstance(ref, str) and ref.strip()
+        for ref in (result.get("action_id"), result.get("execution_id"), result.get("result_ref"))
+    ):
+        return RuleExecutionStatus.EXECUTED
+    return RuleExecutionStatus.OUTCOME_UNKNOWN
+
+
 def _candidate_application_evidence(result: object) -> dict[str, object]:
     """Persist only bounded, non-content evidence for an applied candidate."""
 
     if not isinstance(result, Mapping):
-        return {"status": "applied"}
+        return {"status": "unknown"}
     allowed = {
         "status",
         "execution_id",
@@ -5640,7 +5694,7 @@ def _candidate_application_evidence(result: object) -> dict[str, object]:
             if isinstance(value, str) and len(value) > 512:
                 value = value[:512]
             evidence[key] = value
-    evidence.setdefault("status", "applied")
+    evidence.setdefault("status", "unknown")
     return evidence
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import UUID
 
 from mailhub.domain import (
@@ -77,6 +77,30 @@ class ProviderMessage:
     cc_addresses: tuple[str, ...] = ()
     bcc_addresses: tuple[str, ...] = ()
     reply_to_addresses: tuple[str, ...] = ()
+    # Extracted evidence travels with the body, never inside provider metadata.
+    attachments: tuple[Mapping[str, str], ...] = ()
+    parse_issues: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadPageMessage:
+    """Body-free facts needed to filter and summarize an inbox thread."""
+
+    thread_id: UUID
+    message_id: UUID
+    labels: tuple[str, ...]
+    is_read: bool
+    attachment_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadPageCandidate:
+    """Candidate facts used for count and optional project hint only."""
+
+    candidate_id: UUID
+    message_id: UUID
+    created_at: datetime
+    project_hint: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -591,6 +615,18 @@ class WebhookReceiptStorePort(Protocol):
     ) -> Mapping[str, object] | None: ...
 
 
+MessageWorkKind = Literal["analysis", "observed"]
+MessageWorkOutcome = Literal["completed", "retry", "review"]
+
+
+@dataclass(frozen=True, slots=True)
+class MessageWork:
+    message: MailMessageProjection
+    subject_id: str
+    kind: MessageWorkKind
+    lease_until: datetime
+
+
 class MailRepository(AuditPort, Protocol):
     async def save_connection(self, connection: MailboxConnection) -> MailboxConnection: ...
 
@@ -601,8 +637,35 @@ class MailRepository(AuditPort, Protocol):
     async def save_thread(self, thread: MailThread) -> MailThread: ...
 
     async def save_message(
-        self, message: MailMessageProjection
+        self, message: MailMessageProjection, *, observe: bool = False
     ) -> tuple[MailMessageProjection, bool]: ...
+
+    async def claim_message_work(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        connection_id: UUID,
+        kind: MessageWorkKind,
+        as_of: datetime,
+        lease_seconds: int,
+    ) -> MessageWork | None: ...
+
+    async def finish_message_work(
+        self, work: MessageWork, *, outcome: MessageWorkOutcome
+    ) -> None: ...
+
+    async def message_work_summary(
+        self, *, tenant_id: str, subject_id: str, connection_id: UUID
+    ) -> Mapping[str, object]: ...
+
+    async def save_analysis_candidates(
+        self,
+        message: MailMessageProjection,
+        *,
+        subject_id: str,
+        proposals: tuple[MailActionCandidate, ...],
+    ) -> tuple[MailActionCandidate, ...]: ...
 
     async def delete_message_by_provider_ref(
         self,
@@ -662,12 +725,32 @@ class MailRepository(AuditPort, Protocol):
     ) -> ConnectionCleanupRefs: ...
 
     async def search_messages(
-        self, *, tenant_id: str, subject_id: str, query: str, limit: int
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        query: str,
+        limit: int,
+        connection_id: UUID | None = None,
     ) -> tuple[MailMessageProjection, ...]: ...
 
     async def list_threads(
         self, *, tenant_id: str, subject_id: str, limit: int
     ) -> tuple[MailThread, ...]: ...
+
+    async def list_threads_after(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        connection_id: UUID | None,
+        after: tuple[datetime, UUID] | None,
+        limit: int,
+    ) -> tuple[MailThread, ...]: ...
+
+    async def list_thread_page_context(
+        self, *, tenant_id: str, subject_id: str, thread_ids: tuple[UUID, ...]
+    ) -> tuple[tuple[ThreadPageMessage, ...], tuple[ThreadPageCandidate, ...]]: ...
 
     async def get_thread(self, *, tenant_id: str, thread_id: UUID) -> MailThread | None: ...
 

@@ -102,6 +102,20 @@ class RepeatedThreadConnector:
         return {"status": "ok"}
 
 
+class FailOnceMessageRepository(InMemoryMailRepository):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_next_message = True
+
+    async def save_message(
+        self, message: MailMessageProjection, *, observe: bool = False
+    ) -> tuple[MailMessageProjection, bool]:
+        if self.fail_next_message:
+            self.fail_next_message = False
+            raise RuntimeError("simulated_message_store_failure")
+        return await super().save_message(message, observe=observe)
+
+
 class ReauthorizationConnector(RepeatedThreadConnector):
     def __init__(
         self,
@@ -1346,6 +1360,60 @@ async def test_sync_merges_thread_participants_and_count_without_replay_inflatio
         "user@example.test",
         "second@example.test",
     )
+
+
+@pytest.mark.asyncio
+async def test_sync_retry_after_message_store_failure_does_not_double_count_thread() -> None:
+    repository = FailOnceMessageRepository()
+    body = "message stored on retry"
+    connector = RepeatedThreadConnector(
+        (
+            ProviderMessage(
+                provider_message_ref="retry-message",
+                provider_thread_ref="retry-thread",
+                internet_message_id=None,
+                sender_address="sender@example.test",
+                recipient_addresses=("owner@example.test",),
+                subject="Retry thread",
+                received_at=datetime(2026, 1, 1, tzinfo=UTC),
+                body_text=body,
+                body_object_ref=None,
+                content_sha256=digest_text(body),
+            ),
+        )
+    )
+    service = MailService(repository, connectors={ProviderName.SANDBOX: connector})
+    connection = await service.create_connection(
+        tenant_id="tenant-retry-thread",
+        subject_id="owner-retry-thread",
+        provider=ProviderName.SANDBOX,
+        email_address="owner@example.test",
+        credential_ref="fixture",
+    )
+
+    with pytest.raises(RuntimeError, match="simulated_message_store_failure"):
+        await service.sync_connection(
+            tenant_id=connection.tenant_id,
+            subject_id=connection.subject_id,
+            connection_id=connection.connection_id,
+        )
+    thread = (
+        await service.list_threads(tenant_id=connection.tenant_id, subject_id=connection.subject_id)
+    )[0]
+    assert thread.message_count == 0
+    assert thread.participant_addresses == ()
+
+    result = await service.sync_connection(
+        tenant_id=connection.tenant_id,
+        subject_id=connection.subject_id,
+        connection_id=connection.connection_id,
+    )
+    assert result["saved_count"] == 1
+    thread = (
+        await service.list_threads(tenant_id=connection.tenant_id, subject_id=connection.subject_id)
+    )[0]
+    assert thread.message_count == 1
+    assert thread.participant_addresses == ("sender@example.test", "owner@example.test")
 
 
 @pytest.mark.asyncio

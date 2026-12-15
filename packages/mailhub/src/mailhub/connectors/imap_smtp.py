@@ -8,23 +8,30 @@ Provider DTOs to the application layer.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import imaplib
+import json
 import random
 import re
 import smtplib
+import ssl
 from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email import policy
 from email.header import decode_header, make_header
-from email.message import EmailMessage, Message
+from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import getaddresses, parsedate_to_datetime
 from uuid import uuid4
 
+from mailhub.connectors.endpoints import smtp_endpoint
+from mailhub.connectors.imap_inventory import ImapInventoryError, connect_imap
 from mailhub.domain import MailboxConnection, ProviderName, outbound_internet_message_id
 from mailhub.errors import OutcomeUnknownError, ProviderFailureError, ValidationError
+from mailhub.mime import MAX_MESSAGE_BYTES, extract_parsed_message
 from mailhub.ports import (
     ProviderCapabilities,
     ProviderConnector,
@@ -35,9 +42,6 @@ from mailhub.ports import (
     ProviderSyncPage,
 )
 
-_MAX_BODY_CHARS = 200_000
-_MAX_MESSAGE_BYTES = 25 * 1024 * 1024
-
 
 class ImapSmtpConnector(ProviderConnector):
     """Provider adapter for common TLS IMAP plus SMTP accounts."""
@@ -46,7 +50,7 @@ class ImapSmtpConnector(ProviderConnector):
         self,
         *,
         imap_host: str,
-        smtp_host: str,
+        smtp_host: str | None = None,
         imap_port: int = 993,
         smtp_port: int = 465,
         folder: str = "INBOX",
@@ -70,7 +74,9 @@ class ImapSmtpConnector(ProviderConnector):
         if not 64 * 1024 <= max_send_bytes <= 64 * 1024 * 1024:
             raise ValueError("max_send_bytes_invalid")
         self.imap_host = _host(imap_host, "imap_host")
-        self.smtp_host = _host(smtp_host, "smtp_host")
+        self.smtp_host = _host(smtp_host, "smtp_host") if smtp_host else None
+        if send_enabled and not self.smtp_host:
+            raise ValueError("smtp_host_invalid")
         self.imap_port = imap_port
         self.smtp_port = smtp_port
         self.folder = _text(folder, "folder", 200)
@@ -179,11 +185,6 @@ class ImapSmtpConnector(ProviderConnector):
         mailbox_address: str,
         sync_filter: ProviderSyncFilter | None = None,
     ) -> ProviderSyncPage:
-        username = _credential(credential, "username")
-        password = credential.get("password")
-        access_token = credential.get("access_token")
-        if not password and not access_token:
-            raise ProviderFailureError("imap_credential_missing")
         active_filter = sync_filter or ProviderSyncFilter(folder_ref=self.folder)
         if active_filter.label_refs:
             # IMAP keyword semantics are not portable across providers.  Do
@@ -192,12 +193,7 @@ class ImapSmtpConnector(ProviderConnector):
             raise ProviderFailureError("imap_label_filter_unsupported")
         client: imaplib.IMAP4_SSL | None = None
         try:
-            client = imaplib.IMAP4_SSL(self.imap_host, self.imap_port, timeout=self.timeout_seconds)
-            if access_token:
-                auth_string = f"user={username}\x01auth=Bearer {access_token}\x01\x01"
-                client.authenticate("XOAUTH2", lambda _: auth_string.encode("utf-8"))
-            else:
-                client.login(username, password or "")
+            client = connect_imap(self.imap_host, self.imap_port, credential, self.timeout_seconds)
             capability_names = _capability_names(client)
             # CONDSTORE must be negotiated *before* SELECT: a server only adds
             # HIGHESTMODSEQ to the SELECT response once the extension is in
@@ -209,12 +205,19 @@ class ImapSmtpConnector(ProviderConnector):
                 raise ProviderFailureError("imap_select_failed")
             uid_validity = _uid_validity(client, select_data)
             highest_modseq = _highest_modseq(client) if condstore else None
-            saved_validity, last_uid, saved_modseq = _parse_cursor(cursor)
-            if saved_validity is not None and saved_validity != uid_validity:
-                last_uid = None
-                saved_modseq = None
+            saved_cursor = _parse_cursor_state(cursor)
+            reset_required = bool(cursor and saved_cursor.uid_validity != uid_validity)
+            if reset_required:
+                saved_cursor = _ImapCursor()
+            last_uid = saved_cursor.uid
+            saved_modseq = saved_cursor.modseq
             criteria: list[str] = []
-            if saved_modseq is not None and highest_modseq is not None:
+            if saved_cursor.phase == "baseline":
+                criteria.append(f"UID {(last_uid or 0) + 1}:*")
+            elif saved_cursor.phase == "changes":
+                assert saved_modseq is not None
+                criteria.extend((f"MODSEQ {saved_modseq + 1}", f"UID {(last_uid or 0) + 1}:*"))
+            elif saved_modseq is not None and highest_modseq is not None:
                 criteria.append(f"MODSEQ {saved_modseq + 1}")
             elif last_uid is None:
                 criteria.append("ALL")
@@ -227,17 +230,24 @@ class ImapSmtpConnector(ProviderConnector):
             search_status, search_data = client.uid("search", "", *criteria)
             if search_status != "OK":
                 raise ProviderFailureError("imap_search_failed")
-            uids = [item for item in (search_data[0] or b"").split() if item.isdigit()][-limit:]
+            found_uids = sorted(
+                {int(item) for item in (search_data[0] or b"").split() if item.isdigit()}
+            )
+            # IMAP ranges are bidirectional. If N > the last existing UID,
+            # UID N:* can still return that last message. MODSEQ-only searches
+            # intentionally include older messages whose flags have changed.
+            if last_uid is not None and any(key.startswith("UID ") for key in criteria):
+                found_uids = [uid for uid in found_uids if uid > last_uid]
+            if saved_cursor.phase == "baseline" and saved_cursor.bound_uid is not None:
+                found_uids = [uid for uid in found_uids if uid <= saved_cursor.bound_uid]
+            uids = found_uids[:limit]
             messages: list[ProviderMessage] = []
-            highest_uid = last_uid or 0
-            for raw_uid in uids:
-                uid = int(raw_uid)
-                highest_uid = max(highest_uid, uid)
-                fetch_status, fetch_data = client.uid("fetch", str(uid), "(RFC822)")
+            for uid in uids:
+                fetch_status, fetch_data = client.uid("fetch", str(uid), "(UID BODY.PEEK[])")
                 if fetch_status != "OK":
                     raise ProviderFailureError("imap_fetch_failed")
                 raw_message = _extract_rfc822(fetch_data)
-                if len(raw_message) > _MAX_MESSAGE_BYTES:
+                if len(raw_message) > MAX_MESSAGE_BYTES:
                     # Never advance the cursor past an unfetched message: a
                     # silent skip would drop it from every future incremental
                     # pass.  Fail the batch so an operator can widen the bound
@@ -252,18 +262,22 @@ class ImapSmtpConnector(ProviderConnector):
                         fallback_recipient=mailbox_address,
                     )
                 )
-            next_cursor = f"{uid_validity}:{highest_uid}"
-            if highest_modseq is not None:
-                next_cursor = f"{next_cursor}:{max(highest_modseq, saved_modseq or 0)}"
+            next_cursor = _next_sync_cursor(
+                uid_validity=uid_validity,
+                previous=saved_cursor,
+                found_uids=found_uids,
+                page_uids=uids,
+                highest_modseq=highest_modseq,
+            )
             return ProviderSyncPage(
                 messages=tuple(messages),
                 next_cursor=next_cursor,
                 provider_cursor_kind="imap_uidvalidity_uid",
                 provider_request_id=f"imap-sync-{uuid4()}",
-                reset_required=bool(cursor and not _same_uidvalidity(cursor, uid_validity)),
+                reset_required=reset_required,
             )
-        except ProviderFailureError:
-            raise
+        except ImapInventoryError as exc:
+            raise ProviderFailureError(exc.code) from exc
         except (imaplib.IMAP4.error, OSError, TimeoutError) as exc:
             raise ProviderFailureError("imap_provider_unavailable") from exc
         finally:
@@ -298,8 +312,12 @@ class ImapSmtpConnector(ProviderConnector):
         # is deliberately non-retryable so the outbox cannot loop on it.
         if len(message.as_bytes()) > self.max_send_bytes:
             raise ValidationError("smtp_message_too_large")
+        try:
+            host, port = smtp_endpoint(username, self.smtp_host or "", self.smtp_port)
+        except ValueError as exc:
+            raise ProviderFailureError(str(exc)) from exc
         with smtplib.SMTP_SSL(
-            self.smtp_host, self.smtp_port, timeout=self.timeout_seconds
+            host, port, timeout=self.timeout_seconds, context=ssl.create_default_context()
         ) as client:
             client.login(username, password)
             client.send_message(message)
@@ -345,7 +363,9 @@ def _parse_message(
     )
     if not sender or not recipients:
         raise ProviderFailureError("imap_message_address_missing")
-    body = _plain_body(parsed)
+    extracted = extract_parsed_message(parsed, preserve_plain=True)
+    body = extracted["body_text"] or "[body_not_readable]"
+    attachments = tuple(extracted["attachments"])
     message_id = parsed.get("Message-ID")
     references = (
         parsed.get("References")
@@ -367,14 +387,9 @@ def _parse_message(
         body_object_ref=None,
         content_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(),
         folder_ref=folder,
-        attachment_count=min(
-            100,
-            sum(
-                1
-                for part in parsed.walk()
-                if part.get_filename() or part.get_content_disposition() == "attachment"
-            ),
-        ),
+        attachment_count=min(100, len(attachments)),
+        attachments=attachments,
+        parse_issues=tuple(extracted["issues"]),
         cc_addresses=tuple(address.lower() for address in cc_addresses),
         bcc_addresses=tuple(address.lower() for address in bcc_addresses),
         reply_to_addresses=tuple(address.lower() for address in reply_to_addresses),
@@ -385,26 +400,6 @@ def _imap_date(value: datetime) -> str:
     """Format a UTC date for the portable IMAP SINCE/BEFORE criteria."""
 
     return value.astimezone(UTC).strftime("%d-%b-%Y")
-
-
-def _plain_body(message: Message) -> str:
-    parts = message.walk() if message.is_multipart() else (message,)
-    for part in parts:
-        if (
-            part.get_content_type() != "text/plain"
-            or part.get_content_disposition() == "attachment"
-        ):
-            continue
-        payload = part.get_payload(decode=True)
-        if isinstance(payload, bytes):
-            charset = part.get_content_charset() or "utf-8"
-            try:
-                return payload.decode(charset, "replace")[:_MAX_BODY_CHARS]
-            except (LookupError, UnicodeError):
-                continue
-        if isinstance(payload, str):
-            return payload[:_MAX_BODY_CHARS]
-    return "[body_not_readable]"
 
 
 def _extract_rfc822(fetch_data: list[object]) -> bytes:
@@ -472,10 +467,65 @@ def _same_uidvalidity(cursor: str | None, uid_validity: str) -> bool:
 
 
 def _parse_cursor(cursor: str | None) -> tuple[str | None, int | None, int | None]:
+    parsed = _parse_cursor_state(cursor)
+    return parsed.uid_validity, parsed.uid, parsed.modseq
+
+
+@dataclass(frozen=True, slots=True)
+class _ImapCursor:
+    uid_validity: str | None = None
+    uid: int | None = None
+    modseq: int | None = None
+    phase: str | None = None
+    bound_uid: int | None = None
+    target_modseq: int | None = None
+
+
+def _parse_cursor_state(cursor: str | None) -> _ImapCursor:
     if not cursor:
-        return None, None, None
+        return _ImapCursor()
+    if len(cursor) > 4096:
+        raise ProviderFailureError("imap_cursor_invalid")
+    if cursor.startswith("imap1."):
+        encoded = cursor.removeprefix("imap1.")
+        try:
+            payload = base64.b64decode(
+                encoded + "=" * (-len(encoded) % 4),
+                altchars=b"-_",
+                validate=True,
+            )
+            value = json.loads(payload)
+            if not isinstance(value, dict) or set(value) != {"v", "u", "m", "p", "b", "t"}:
+                raise ValueError
+            validity = value["v"]
+            uid = value["u"]
+            modseq = value["m"]
+            phase = value["p"]
+            bound_uid = value["b"]
+            target_modseq = value["t"]
+            if not isinstance(validity, str) or not validity.isdigit():
+                raise ValueError
+            if uid is not None and (type(uid) is not int or uid < 0):
+                raise ValueError
+            if modseq is not None and (type(modseq) is not int or modseq < 0):
+                raise ValueError
+            if phase not in {"baseline", "changes"}:
+                raise ValueError
+            if bound_uid is not None and (type(bound_uid) is not int or bound_uid < 0):
+                raise ValueError
+            if target_modseq is not None and (type(target_modseq) is not int or target_modseq < 0):
+                raise ValueError
+            if (phase == "baseline" and bound_uid is None) or (
+                phase == "changes"
+                and (modseq is None or target_modseq is None or bound_uid is None)
+            ):
+                raise ValueError
+            return _ImapCursor(validity, uid, modseq, phase, bound_uid, target_modseq)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            raise ProviderFailureError("imap_cursor_invalid") from None
+
     parts = cursor.split(":")
-    if len(parts) not in {2, 3}:
+    if len(parts) not in {2, 3} or not parts[0].isdigit():
         raise ProviderFailureError("imap_cursor_invalid")
     try:
         uid = int(parts[1])
@@ -484,7 +534,122 @@ def _parse_cursor(cursor: str | None) -> tuple[str | None, int | None, int | Non
         raise ProviderFailureError("imap_cursor_invalid") from None
     if uid < 0 or (modseq is not None and modseq < 0):
         raise ProviderFailureError("imap_cursor_invalid")
-    return parts[0], uid, modseq
+    return _ImapCursor(parts[0], uid, modseq)
+
+
+def _next_sync_cursor(
+    *,
+    uid_validity: str,
+    previous: _ImapCursor,
+    found_uids: list[int],
+    page_uids: list[int],
+    highest_modseq: int | None,
+) -> str:
+    last_uid = max(previous.uid or 0, max(page_uids, default=0))
+
+    if previous.phase == "baseline":
+        assert previous.bound_uid is not None
+        if len(found_uids) > len(page_uids):
+            return _encode_cursor(
+                uid_validity,
+                last_uid,
+                previous.modseq,
+                phase="baseline",
+                bound_uid=previous.bound_uid,
+                target_modseq=previous.target_modseq,
+            )
+        return _encode_cursor(
+            uid_validity,
+            max(last_uid, previous.bound_uid),
+            previous.target_modseq,
+        )
+
+    if previous.phase == "changes":
+        assert (
+            previous.modseq is not None
+            and previous.target_modseq is not None
+            and previous.bound_uid is not None
+        )
+        if len(found_uids) > len(page_uids):
+            return _encode_cursor(
+                uid_validity,
+                last_uid,
+                previous.modseq,
+                phase="changes",
+                bound_uid=previous.bound_uid,
+                target_modseq=previous.target_modseq,
+            )
+        return _encode_cursor(
+            uid_validity,
+            max(previous.bound_uid, last_uid, max(found_uids, default=0)),
+            previous.target_modseq,
+        )
+
+    if previous.uid is None:
+        if len(found_uids) > len(page_uids) and found_uids:
+            return _encode_cursor(
+                uid_validity,
+                last_uid,
+                None,
+                phase="baseline",
+                bound_uid=max(found_uids),
+                target_modseq=highest_modseq,
+            )
+        return _encode_cursor(
+            uid_validity,
+            max(last_uid, max(found_uids, default=0)),
+            highest_modseq,
+        )
+
+    if previous.modseq is not None and highest_modseq is not None:
+        target_modseq = max(previous.modseq, highest_modseq)
+        if len(found_uids) > len(page_uids):
+            return _encode_cursor(
+                uid_validity,
+                max(page_uids, default=0),
+                previous.modseq,
+                phase="changes",
+                bound_uid=previous.uid or 0,
+                target_modseq=target_modseq,
+            )
+        return _encode_cursor(
+            uid_validity,
+            max(last_uid, max(found_uids, default=0)),
+            target_modseq,
+        )
+
+    return _encode_cursor(
+        uid_validity,
+        max(last_uid, max(found_uids, default=0)),
+        previous.modseq,
+    )
+
+
+def _encode_cursor(
+    uid_validity: str,
+    uid: int,
+    modseq: int | None,
+    *,
+    phase: str | None = None,
+    bound_uid: int | None = None,
+    target_modseq: int | None = None,
+) -> str:
+    if phase is None:
+        cursor = f"{uid_validity}:{uid}"
+        return f"{cursor}:{modseq}" if modseq is not None else cursor
+    payload = json.dumps(
+        {
+            "v": uid_validity,
+            "u": uid,
+            "m": modseq,
+            "p": phase,
+            "b": bound_uid,
+            "t": target_modseq,
+        },
+        separators=(",", ":"),
+    ).encode("ascii")
+    encoded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    return f"imap1.{encoded}"
 
 
 def _capability_names(client: imaplib.IMAP4_SSL) -> frozenset[str]:
@@ -594,6 +759,6 @@ def _host(value: str, field_name: str) -> str:
 
 
 def _text(value: str, field_name: str, maximum: int) -> str:
-    if not value or len(value) > maximum or any(ord(char) < 32 for char in value):
+    if not value.strip() or len(value) > maximum or any(ord(char) < 32 for char in value):
         raise ValueError(f"{field_name}_invalid")
     return value.strip()

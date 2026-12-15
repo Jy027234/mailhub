@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import os
 import re
 from collections.abc import Mapping
 from contextlib import suppress
@@ -329,14 +328,15 @@ def create_app(
             )
         if oauth_service is None and oauth_callback_port is None:
             oauth_service, oauth_callback_port = _build_default_oauth(settings)
-        imap_host = os.environ.get("MAILHUB_IMAP_HOST")
-        smtp_host = os.environ.get("MAILHUB_SMTP_HOST")
-        if imap_host and smtp_host:
+        if settings.imap_host:
             connectors[ProviderName.IMAP_SMTP] = ImapSmtpConnector(
-                imap_host=imap_host,
-                smtp_host=smtp_host,
-                send_enabled=os.environ.get("MAILHUB_SMTP_SEND_ENABLED", "false").casefold()
-                in {"1", "true", "yes", "on"},
+                imap_host=settings.imap_host,
+                smtp_host=settings.smtp_host,
+                imap_port=settings.imap_port,
+                smtp_port=settings.smtp_port,
+                folder=settings.imap_folder,
+                send_enabled=settings.smtp_send_enabled,
+                max_send_bytes=settings.smtp_max_send_bytes,
             )
         credential_broker = (
             HttpCredentialBrokerAdapter(
@@ -616,7 +616,8 @@ def create_app(
         if default_graph:
             report = settings.validate_for_runtime()
             readiness_missing = list(report.missing)
-            real_provider_enabled = settings.gmail_enabled or settings.microsoft_graph_enabled
+            oauth_enabled = settings.gmail_enabled or settings.microsoft_graph_enabled
+            real_provider_enabled = oauth_enabled or bool(settings.imap_host)
             if real_provider_enabled:
                 # The development graph is intentionally in-memory and cannot
                 # be presented as a real Provider runtime.  A controlled M2/M3
@@ -624,7 +625,7 @@ def create_app(
                 # store and OAuth callback boundary; otherwise surface a
                 # durable degraded signal instead of the generic sandbox one.
                 readiness_missing.append("real_provider_requires_injected_runtime")
-                if oauth_service is None or oauth_callback_port is None:
+                if oauth_enabled and (oauth_service is None or oauth_callback_port is None):
                     readiness_missing.append("oauth_host_boundary")
                 for field_name in (
                     "credential_broker_endpoint",
@@ -1913,6 +1914,7 @@ def create_app(
         q: str = Query(min_length=1, max_length=200),
         limit: int = Query(default=50, ge=1, le=200),
         mode: str = Query(default="metadata", pattern="^(metadata|provider)$"),
+        connection_id: UUID | None = None,
         context: Context = Depends(request_context),
     ) -> dict[str, object]:
         if mode == "provider":
@@ -1932,6 +1934,7 @@ def create_app(
             subject_id=context.subject_id,
             query=q,
             limit=limit,
+            connection_id=connection_id,
         )
         return {
             "data": [_message_summary(message) for message in messages],

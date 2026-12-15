@@ -382,11 +382,12 @@ export class MailHubClient {
   listThreads(limit = 50): Promise<MailHubThreadPage> {
     return this.listThreadPage({ limit });
   }
-  searchMessages(query: string, limit = 50, mode: MailHubSearchMode = "metadata"): Promise<MailHubSearchResponse> {
+  searchMessages(query: string, limit = 50, mode: MailHubSearchMode = "metadata", connectionId?: string): Promise<MailHubSearchResponse> {
     const normalized = query.trim();
     if (!normalized || normalized.length > 200) throw new Error("mailhub_search_query_invalid");
     const bounded = Math.min(Math.max(limit, 1), 200);
     const params = new URLSearchParams({ q: normalized, limit: String(bounded), mode });
+    if (connectionId) params.set("connection_id", connectionId);
     return this.request<MailHubSearchResponse>(`/v1/mail/search?${params.toString()}`);
   }
   createDraft(input: DraftCreateInput, idempotencyKey: string): Promise<unknown> {

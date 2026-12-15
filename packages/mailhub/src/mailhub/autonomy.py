@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID
 
-from mailhub.domain import AutonomyRunStatus, MailAutonomyRun
-from mailhub.errors import PolicyDeniedError
+from mailhub.domain import AutonomyRunStatus, MailAutonomyRun, utc_now
+from mailhub.errors import AuthorizationError, KillSwitchError, MailHubError, PolicyDeniedError
 from mailhub.service import MailService
 
 
@@ -55,7 +55,7 @@ class MailAutonomyCoordinator:
         connection_id: UUID,
         limit: int = 50,
         message_limit: int = 50,
-        replay_key: str = "default",
+        replay_key: str | None = None,
     ) -> MailAutonomyRunResult:
         run = await self.service.enqueue_autonomy_run(
             tenant_id=tenant_id,
@@ -83,36 +83,66 @@ class MailAutonomyCoordinator:
             connection_id=run.connection_id,
             limit=run.requested_limit,
         )
-        messages = await self.service.repository.list_messages_for_connection(
-            tenant_id=run.tenant_id,
-            subject_id=run.subject_id,
-            connection_id=run.connection_id,
-            limit=run.message_limit,
-        )
+        repository = self.service.repository
+        as_of = utc_now()
+        message_ids: list[UUID] = []
         analyzed: list[UUID] = []
-        for message in messages:
-            result = await self.service.analyze_message(
+        error_code: str | None = None
+        for _ in range(run.message_limit):
+            work = await repository.claim_message_work(
                 tenant_id=run.tenant_id,
                 subject_id=run.subject_id,
-                message_id=message.message_id,
+                connection_id=run.connection_id,
+                kind="analysis",
+                as_of=as_of,
+                lease_seconds=int(self.service.worker_lease_ttl.total_seconds()),
             )
-            analyzed.append(message.message_id)
+            if work is None:
+                break
+            message_id = work.message.message_id
+            message_ids.append(message_id)
+            try:
+                result = await self.service.analyze_message(
+                    tenant_id=run.tenant_id,
+                    subject_id=run.subject_id,
+                    message_id=message_id,
+                )
+            except Exception as exc:
+                await repository.finish_message_work(work, outcome="retry")
+                if isinstance(exc, (AuthorizationError, PolicyDeniedError, KillSwitchError)):
+                    raise
+                error_code = (
+                    exc.code if isinstance(exc, MailHubError) else "autonomy_internal_error"
+                )
+                continue
             if result.injection_detected:
                 # Message content is data, never authority.  Stop the
                 # autonomous cycle at the first detected injection so a
                 # future policy change cannot turn the remaining batch into
                 # an unreviewed action path.
+                await repository.finish_message_work(work, outcome="review")
                 raise PolicyDeniedError("prompt_injection_detected")
+            incomplete = work.message.provider_metadata.get("parse_status") == "needs_review"
+            await repository.finish_message_work(
+                work, outcome="review" if incomplete else "completed"
+            )
+            analyzed.append(message_id)
+        sync_result.update(
+            await repository.message_work_summary(
+                tenant_id=run.tenant_id, subject_id=run.subject_id, connection_id=run.connection_id
+            )
+        )
         candidates = await self.service.list_candidates(
             tenant_id=run.tenant_id,
             subject_id=run.subject_id,
             status=None,
             limit=200,
         )
-        message_id_set = {message.message_id for message in messages}
+        message_id_set = set(analyzed)
         return {
+            "error_code": error_code,
             "sync_result": dict(sync_result),
-            "message_ids": tuple(message.message_id for message in messages),
+            "message_ids": tuple(message_ids),
             "analyzed_message_ids": tuple(analyzed),
             "candidate_ids": tuple(
                 candidate.candidate_id

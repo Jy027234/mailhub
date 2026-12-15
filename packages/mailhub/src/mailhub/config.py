@@ -204,16 +204,22 @@ class MailHubSettings(BaseModel):
             "dlp_endpoint",
             "credential_broker_endpoint",
             "host_identity_endpoint",
-            "approval_endpoint",
-            "ai_execution_endpoint",
-            "host_action_endpoint",
-            "knowledge_endpoint",
             "telemetry_endpoint",
             "event_publisher_endpoint",
             "quota_endpoint",
         ):
             if not getattr(self, field_name):
                 missing.append(field_name)
+        if self.rule_automation_enabled and not self.host_action_endpoint:
+            missing.append("host_action_endpoint")
+        if self.agent_memory_endpoint and not self.knowledge_endpoint:
+            missing.append("knowledge_endpoint")
+        if (
+            self.outbound_enabled or self.host_action_endpoint or self.knowledge_endpoint
+        ) and not self.approval_endpoint:
+            missing.append("approval_endpoint")
+        if self.ai_mode != "rules" and not self.ai_execution_endpoint:
+            missing.append("ai_execution_endpoint")
         if self.credential_broker_endpoint and self.host_service_token is None:
             missing.append("host_service_token")
         if self.allow_sandbox:

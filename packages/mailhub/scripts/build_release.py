@@ -1,10 +1,8 @@
 """Assemble a MailHub release bundle plus an integrity manifest.
 
-This script only **builds**.  It never publishes, because the public package
-name (MAIL-ADOPT-002) and the outbound license model (MAIL-ADOPT-003) are still
-open decisions.  Publishing is a separate, explicitly approved action handled by
-publish_release.py, which refuses any manifest this script marks as not
-publishable.
+This script only **builds**. Publishing is a separate, explicitly approved
+action handled by publish_release.py. The unclaimed public npm scope keeps
+publishing restricted to an internal registry.
 
 Usage::
 
@@ -26,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -195,29 +194,72 @@ def build_node_package(report: ReleaseReport, name: str, source: Path, target: P
         )
         report.record(name, "skipped", "node_modules missing (run npm install)")
         return
+    dist = source / "dist"
+    if dist.resolve().parent != source.resolve():
+        report.record(name, "failed", "dist directory resolves outside package source")
+        return
+    if dist.exists():
+        shutil.rmtree(dist)
     code, output = _run([npm, "run", "build"], cwd=source)
     if code != 0:
         report.record(name, "failed", "\n".join(output.splitlines()[-12:]))
         return
-    dist = source / "dist"
     if not dist.is_dir():
         report.record(name, "failed", "npm build produced no dist/")
         return
-    test_code, test_output = _run([npm, "run", "test", "--if-present"], cwd=source)
-    if test_code != 0:
-        tail = "\n".join(test_output.splitlines()[-12:])
-        report.record(name, "failed", "package tests failed: " + tail)
+    package = json.loads((source / "package.json").read_text(encoding="utf-8"))
+    scripts = package.get("scripts")
+    if isinstance(scripts, dict) and isinstance(scripts.get("test"), str):
+        test_code, test_output = _run([npm, "run", "test"], cwd=source)
+        if test_code != 0:
+            tail = "\n".join(test_output.splitlines()[-12:])
+            report.record(name, "failed", "package tests failed: " + tail)
+            return
+        report.record(name + "-tests", "ok", "npm test")
+    else:
+        report.record(name + "-tests", "skipped", "no test script")
+    if target.resolve().parent != target.parent.resolve():
+        report.record(name, "failed", "release target resolves outside its parent directory")
         return
-    report.record(name + "-tests", "ok", "npm test")
     if target.exists():
         shutil.rmtree(target)
-    shutil.copytree(dist, target)
+    target.mkdir(parents=True)
+    shutil.copytree(dist, target / "dist")
     # A published npm package needs its manifest alongside the compiled output,
     # otherwise the bundle cannot be installed or published.
     for file_name in ("package.json", "README.md", "LICENSE", "NOTICE"):
         source_file = source / file_name
+        if file_name in {"LICENSE", "NOTICE"} and not source_file.is_file():
+            source_file = PACKAGE_ROOT / file_name
         if source_file.is_file():
             shutil.copy2(source_file, target / file_name)
+    # Copy only source files that the package explicitly exports (for example
+    # the UI stylesheet); compiled JavaScript stays under dist/ as declared.
+    declared_paths: set[str] = set()
+
+    def add_paths(value: object) -> None:
+        if isinstance(value, str) and value.startswith("./"):
+            declared_paths.add(value)
+        elif isinstance(value, dict):
+            for nested in value.values():
+                add_paths(nested)
+
+    for field_name in ("main", "module", "types", "exports"):
+        add_paths(package.get(field_name))
+    for relative in sorted(declared_paths):
+        path = Path(relative)
+        if ".." in path.parts or path.is_absolute():
+            report.record(name, "failed", "unsafe package entry: " + relative)
+            return
+        destination = target / path
+        if destination.is_file():
+            continue
+        origin = source / path
+        if not origin.is_file():
+            report.record(name, "failed", "package entry missing: " + relative)
+            return
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(origin, destination)
     report.record(name, "ok", str(len(list(target.rglob("*")))) + " entries copied")
 
 
@@ -248,6 +290,50 @@ def collect_artifacts(release_dir: Path, manifest_path: Path) -> list[dict[str, 
     return artifacts
 
 
+def publish_blockers(report: ReleaseReport, gates: str) -> list[str]:
+    blockers = list(PUBLISH_BLOCKERS)
+    if gates != "full":
+        blockers.append("release gates not run (--gates full required for publishing)")
+    blockers.extend("build step failed: " + step.name for step in report.failed)
+    blockers.extend(
+        "build step skipped: " + step.name
+        for step in report.steps
+        if step.status == "skipped" and step.name in {"python-dist", "typescript-sdk", "ui"}
+    )
+    return blockers
+
+
+def provenance_blockers(commit: str | None, dirty: bool | None) -> list[str]:
+    blockers: list[str] = []
+    if commit is None or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit) is None:
+        blockers.append("Git commit is missing or invalid")
+    if dirty is None:
+        blockers.append("Git worktree status could not be verified")
+    elif dirty:
+        blockers.append("Git worktree is dirty")
+    return blockers
+
+
+def version_blockers(version: str, pyproject: Path, node_packages: list[Path]) -> list[str]:
+    blockers: list[str] = []
+    try:
+        python_version = _read_version(pyproject)
+    except (OSError, UnicodeError, ValueError, KeyError, tomllib.TOMLDecodeError):
+        blockers.append("Python package version could not be verified")
+    else:
+        if python_version != version:
+            blockers.append("manifest version differs from Python package version")
+    for package_path in node_packages:
+        try:
+            node_version = json.loads(package_path.read_text(encoding="utf-8"))["version"]
+        except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+            blockers.append("npm package version could not be verified: " + str(package_path))
+        else:
+            if node_version != version:
+                blockers.append("manifest version differs from npm package: " + str(package_path))
+    return blockers
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build a MailHub release bundle.")
     parser.add_argument("--gates", choices=("none", "full"), default="none")
@@ -256,7 +342,14 @@ def main() -> int:
     args = parser.parse_args()
 
     version = args.version or _read_version(PACKAGE_ROOT / "pyproject.toml")
-    release_dir = (args.output or (PACKAGE_ROOT / "dist" / "release")) / version
+    if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._+-]*", version) is None:
+        parser.error("version must be a single safe path component")
+    release_root = (args.output or (PACKAGE_ROOT / "dist" / "release")).resolve()
+    release_dir = (release_root / version).resolve()
+    if release_dir.parent != release_root:
+        parser.error("release directory resolves outside the selected output directory")
+    if release_dir.exists():
+        shutil.rmtree(release_dir)
     release_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = release_dir / "release-manifest.json"
 
@@ -267,10 +360,18 @@ def main() -> int:
     build_node_package(report, "ui", UI_DIR, release_dir / "ui")
     sbom_path = build_sbom(report, release_dir / "sbom.cdx.json")
 
-    blockers: list[str] = list(PUBLISH_BLOCKERS)
-    if args.gates != "full":
-        blockers.append("release gates not run (--gates full required for publishing)")
-    blockers.extend("build step failed: " + step.name for step in report.failed)
+    git_commit = _git("rev-parse", "--verify", "HEAD")
+    git_status = _git("status", "--porcelain", "--untracked-files=all")
+    git_dirty = None if git_status is None else bool(git_status)
+    blockers = publish_blockers(report, args.gates)
+    blockers.extend(provenance_blockers(git_commit, git_dirty))
+    blockers.extend(
+        version_blockers(
+            version,
+            PACKAGE_ROOT / "pyproject.toml",
+            [TS_SDK_DIR / "package.json", UI_DIR / "package.json"],
+        )
+    )
 
     artifacts = collect_artifacts(release_dir, manifest_path)
     manifest = {
@@ -278,8 +379,8 @@ def main() -> int:
         "package": "mailhub",
         "version": version,
         "generated_at": datetime.now(UTC).isoformat(),
-        "git_commit": _git("rev-parse", "HEAD"),
-        "git_dirty": bool(_git("status", "--porcelain")),
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
         "gates": args.gates,
         "steps": [
             {"name": step.name, "status": step.status, "detail": step.detail}

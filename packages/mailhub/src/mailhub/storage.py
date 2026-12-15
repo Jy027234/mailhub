@@ -38,8 +38,17 @@ from mailhub.domain import (
     transition_sync_job,
     utc_now,
 )
+from mailhub.message_work import new_source_proposals
 from mailhub.observability import redact_event
-from mailhub.ports import ObjectStorePort
+from mailhub.pagination import candidate_project_hint
+from mailhub.ports import (
+    MessageWork,
+    MessageWorkKind,
+    MessageWorkOutcome,
+    ObjectStorePort,
+    ThreadPageCandidate,
+    ThreadPageMessage,
+)
 from mailhub.rules import MailRule, RuleExecution
 from mailhub.webhook import normalize_receipt_route_metadata
 
@@ -137,6 +146,8 @@ class InMemoryMailRepository:
         self.messages: dict[UUID, MailMessageProjection] = {}
         self.candidates: dict[UUID, MailActionCandidate] = {}
         self._message_identity: dict[tuple[UUID, str], UUID] = {}
+        self._work_due: dict[tuple[UUID, MessageWorkKind], datetime | None] = {}
+        self._analysis_status: dict[UUID, MessageWorkOutcome] = {}
         self.policies: dict[UUID, MailAgentPolicy] = {}
         self.grants: dict[UUID, DelegationGrant] = {}
         self.drafts: dict[UUID, MailDraft] = {}
@@ -193,7 +204,7 @@ class InMemoryMailRepository:
             return thread
 
     async def save_message(
-        self, message: MailMessageProjection
+        self, message: MailMessageProjection, *, observe: bool = False
     ) -> tuple[MailMessageProjection, bool]:
         async with self._lock:
             key = (message.connection_id, message.provider_message_ref)
@@ -204,7 +215,92 @@ class InMemoryMailRepository:
                 raise RepositoryConflictError("message_id_conflict")
             self.messages[message.message_id] = message
             self._message_identity[key] = message.message_id
+            queued_at = utc_now()
+            self._work_due[message.message_id, "analysis"] = min(message.received_at, queued_at)
+            if observe:
+                # New arrivals must not jump ahead of a previously failed event.
+                self._work_due[message.message_id, "observed"] = queued_at
             return message, True
+
+    def _owns_connection(self, tenant_id: str, subject_id: str, connection_id: UUID) -> bool:
+        connection = self.connections.get(connection_id)
+        return connection is not None and (connection.tenant_id, connection.subject_id) == (
+            tenant_id,
+            subject_id,
+        )
+
+    async def claim_message_work(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        connection_id: UUID,
+        kind: MessageWorkKind,
+        as_of: datetime,
+        lease_seconds: int,
+    ) -> MessageWork | None:
+        _validate_worker_lease_seconds(lease_seconds)
+        async with self._lock:
+            if not self._owns_connection(tenant_id, subject_id, connection_id):
+                return None
+            available = (
+                (due is not None, due, message.received_at, message_id)
+                for (message_id, task), due in self._work_due.items()
+                if task == kind
+                and (due is None or due < as_of)
+                and (message := self.messages[message_id]).connection_id == connection_id
+                and message.tenant_id == tenant_id
+            )
+            first = min(available, default=None)
+            if first is None:
+                return None
+            lease = utc_now() + timedelta(seconds=lease_seconds)
+            self._work_due[first[-1], kind] = lease
+            return MessageWork(self.messages[first[-1]], subject_id, kind, lease)
+
+    async def finish_message_work(self, work: MessageWork, *, outcome: MessageWorkOutcome) -> None:
+        async with self._lock:
+            message = work.message
+            key = (message.message_id, work.kind)
+            if self._work_due.get(key) != work.lease_until or not self._owns_connection(
+                message.tenant_id, work.subject_id, message.connection_id
+            ):
+                raise RepositoryConflictError("message_work_lease_fenced")
+            if outcome == "retry":
+                self._work_due[key] = utc_now()
+            else:
+                self._work_due.pop(key)
+            if work.kind == "analysis":
+                self._analysis_status[message.message_id] = outcome
+
+    async def message_work_summary(
+        self, *, tenant_id: str, subject_id: str, connection_id: UUID
+    ) -> Mapping[str, object]:
+        async with self._lock:
+            owned = self._owns_connection(tenant_id, subject_id, connection_id)
+            ids = {
+                item.message_id
+                for item in self.messages.values()
+                if owned and item.tenant_id == tenant_id and item.connection_id == connection_id
+            }
+            pending = [key for key in ids if (key, "analysis") in self._work_due]
+            oldest = min((self.messages[key].received_at for key in pending), default=None)
+            return {
+                "analysis_pending_count": len(pending),
+                "analysis_retry_count": sum(
+                    self._analysis_status.get(key) == "retry" for key in ids
+                ),
+                "analysis_review_count": sum(
+                    self._analysis_status.get(key) == "review" for key in ids
+                ),
+                "analysis_oldest_pending_at": oldest.isoformat() if oldest else None,
+                "observed_pending_count": sum((key, "observed") in self._work_due for key in ids),
+            }
+
+    def _clear_message_work(self, message_id: UUID) -> None:
+        self._work_due.pop((message_id, "analysis"), None)
+        self._work_due.pop((message_id, "observed"), None)
+        self._analysis_status.pop(message_id, None)
 
     async def delete_message_by_provider_ref(
         self,
@@ -235,6 +331,7 @@ class InMemoryMailRepository:
             ):
                 return None
             self.messages.pop(message_id, None)
+            self._clear_message_work(message_id)
             self._message_identity.pop((connection_id, provider_message_ref), None)
             self.candidates = {
                 candidate_id: candidate
@@ -282,6 +379,42 @@ class InMemoryMailRepository:
             if message is None or message.tenant_id != tenant_id:
                 return None
             return message
+
+    async def save_analysis_candidates(
+        self,
+        message: MailMessageProjection,
+        *,
+        subject_id: str,
+        proposals: tuple[MailActionCandidate, ...],
+    ) -> tuple[MailActionCandidate, ...]:
+        async with self._lock:
+            if not self._owns_connection(message.tenant_id, subject_id, message.connection_id) or (
+                self.messages.get(message.message_id) != message
+            ):
+                raise RepositoryConflictError("candidate_source_not_found")
+            sources = {message.message_id}
+            if (message.internet_message_id or "").strip():
+                sources.update(
+                    item.message_id
+                    for item in self.messages.values()
+                    if item.tenant_id == message.tenant_id
+                    and item.connection_id == message.connection_id
+                    and item.internet_message_id == message.internet_message_id
+                    and item.content_sha256 == message.content_sha256
+                    and item.sender_address == message.sender_address
+                    and item.subject == message.subject
+                    and item.attachment_count == message.attachment_count
+                )
+            existing = tuple(
+                item
+                for item in self.candidates.values()
+                if item.tenant_id == message.tenant_id
+                and item.subject_id == subject_id
+                and item.message_id in sources
+            )
+            inserted = new_source_proposals(message, subject_id, proposals, existing)
+            self.candidates.update((item.candidate_id, item) for item in inserted)
+            return inserted
 
     async def save_candidate(self, candidate: MailActionCandidate) -> MailActionCandidate:
         async with self._lock:
@@ -433,7 +566,13 @@ class InMemoryMailRepository:
             )
 
     async def search_messages(
-        self, *, tenant_id: str, subject_id: str, query: str, limit: int
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        query: str,
+        limit: int,
+        connection_id: UUID | None = None,
     ) -> tuple[MailMessageProjection, ...]:
         if not 1 <= limit <= 200 or not query.strip():
             raise ValueError("search_query_invalid")
@@ -442,14 +581,17 @@ class InMemoryMailRepository:
             allowed = {
                 connection.connection_id
                 for connection in self.connections.values()
-                if connection.tenant_id == tenant_id and connection.subject_id == subject_id
+                if connection.tenant_id == tenant_id
+                and connection.subject_id == subject_id
+                and (connection_id is None or connection.connection_id == connection_id)
             }
             return tuple(
                 sorted(
                     (
                         message
                         for message in self.messages.values()
-                        if message.connection_id in allowed
+                        if message.tenant_id == tenant_id
+                        and message.connection_id in allowed
                         and (
                             normalized in message.subject.casefold()
                             or normalized in message.sender_address.casefold()
@@ -489,6 +631,92 @@ class InMemoryMailRepository:
                     reverse=True,
                 )[:limit]
             )
+
+    async def list_threads_after(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        connection_id: UUID | None,
+        after: tuple[datetime, UUID] | None,
+        limit: int,
+    ) -> tuple[MailThread, ...]:
+        if not 1 <= limit <= 200:
+            raise ValueError("limit_invalid")
+        async with self._lock:
+            allowed = {
+                connection.connection_id
+                for connection in self.connections.values()
+                if connection.tenant_id == tenant_id
+                and connection.subject_id == subject_id
+                and (connection_id is None or connection.connection_id == connection_id)
+            }
+            return tuple(
+                sorted(
+                    (
+                        thread
+                        for thread in self.threads.values()
+                        if thread.tenant_id == tenant_id
+                        and thread.connection_id in allowed
+                        and (after is None or (thread.latest_at, thread.thread_id) < after)
+                    ),
+                    key=lambda item: (item.latest_at, item.thread_id),
+                    reverse=True,
+                )[:limit]
+            )
+
+    async def list_thread_page_context(
+        self, *, tenant_id: str, subject_id: str, thread_ids: tuple[UUID, ...]
+    ) -> tuple[tuple[ThreadPageMessage, ...], tuple[ThreadPageCandidate, ...]]:
+        if not thread_ids:
+            return (), ()
+        async with self._lock:
+            allowed = {
+                connection.connection_id
+                for connection in self.connections.values()
+                if connection.tenant_id == tenant_id and connection.subject_id == subject_id
+            }
+            selected_threads = {
+                thread.thread_id: thread.connection_id
+                for thread in self.threads.values()
+                if thread.thread_id in thread_ids
+                and thread.tenant_id == tenant_id
+                and thread.connection_id in allowed
+            }
+            messages = tuple(
+                ThreadPageMessage(
+                    thread_id=message.thread_id,
+                    message_id=message.message_id,
+                    labels=message.labels,
+                    is_read=message.is_read,
+                    attachment_count=message.attachment_count,
+                )
+                for message in self.messages.values()
+                if message.tenant_id == tenant_id
+                and message.connection_id in allowed
+                and selected_threads.get(message.thread_id) == message.connection_id
+            )
+            message_ids = {message.message_id for message in messages}
+            candidates = tuple(
+                ThreadPageCandidate(
+                    candidate_id=candidate.candidate_id,
+                    message_id=candidate.message_id,
+                    created_at=candidate.created_at,
+                    project_hint=candidate_project_hint(candidate.payload),
+                )
+                for candidate in sorted(
+                    (
+                        candidate
+                        for candidate in self.candidates.values()
+                        if candidate.tenant_id == tenant_id
+                        and candidate.subject_id == subject_id
+                        and candidate.message_id in message_ids
+                    ),
+                    key=lambda item: (item.created_at, item.candidate_id),
+                    reverse=True,
+                )
+            )
+            return messages, candidates
 
     async def get_thread(self, *, tenant_id: str, thread_id: UUID) -> MailThread | None:
         async with self._lock:
@@ -1553,6 +1781,7 @@ class InMemoryMailRepository:
                 self.candidates.pop(candidate_id, None)
             for message_id in message_ids:
                 self.messages.pop(message_id, None)
+                self._clear_message_work(message_id)
             self._message_identity = {
                 key: value
                 for key, value in self._message_identity.items()
