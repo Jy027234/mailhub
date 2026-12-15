@@ -77,6 +77,8 @@ interface Personal {
   sample_count?: number;
   reminders: Reminder[];
   references: {
+    id?: string;
+    manual?: boolean;
     source_date?: string;
     date_label?: string;
     reliability?: string;
@@ -725,6 +727,7 @@ export function AssistantPanel({
                   {r.reliability && <small>{r.reliability} · {r.reliability_reason}</small>}
                   <div>{r.summary}</div>
                   <blockquote>{r.quote}</blockquote>
+                  {r.manual && r.id && destructive("ref-" + r.id, "移除手动摘录", () => run("remove_reference", { id: r.id }, "手动摘录已移除"))}
                 </article>
               ))}
             {!d.references.some((r) => r.project === selected) && (

@@ -35,3 +35,77 @@
   padding-block: 8px;
   font-size: 16px;
 }
+
+.outbox-panel__editor,
+.outbox-panel__attachments,
+.outbox-panel__commit {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.outbox-panel__attachment-actions,
+.outbox-panel__attachment-actions button,
+.outbox-panel__files button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.outbox-panel__attachment-actions {
+  flex-wrap: wrap;
+  margin-block: 6px;
+  gap: 8px 14px;
+}
+
+.outbox-panel__attachment-actions span,
+.outbox-panel__files li span,
+.outbox-panel__version {
+  font-size: 14px;
+  color: var(--rs-muted);
+}
+
+.outbox-panel__files {
+  margin-top: 12px;
+  color: var(--rs-ink);
+  font-size: 15px;
+}
+
+.outbox-panel__files ul {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.outbox-panel__files li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 12px;
+  align-items: center;
+  padding: 8px 0;
+  overflow-wrap: anywhere;
+  border-top: 1px solid var(--rs-border);
+}
+
+.outbox-panel__commit {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  background: var(--mh-surface);
+  padding-block: 10px;
+  border-top: 1px solid var(--rs-border);
+}
+
+.outbox-panel__commit .outbox-panel__review {
+  max-height: min(38dvh, 400px);
+  overflow-y: auto;
+  margin: 0 0 10px;
+}
+
+.outbox-panel__commit .outbox-panel__actions {
+  align-items: center;
+  margin: 0;
+}
+
+.outbox-panel__version {
+  margin-inline-end: auto;
+}

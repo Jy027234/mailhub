@@ -143,3 +143,19 @@
   .work-links button+button {padding-left:0;border:0}
   .work-notes summary {gap:6px;flex-wrap:wrap}
 }
+.work-recent,.task-list-controls,.task-line-meta {display:flex;align-items:center;flex-wrap:wrap;gap:5px 16px;color:var(--rs-muted);font-size:15px;font-variant-numeric:tabular-nums}
+.work-recent strong {color:var(--mh-accent-text)}
+.task-list-controls button {padding:4px 0;font-weight:550}
+.task-list-controls button[aria-pressed="true"] {border-bottom:2px solid currentColor}
+.task-list-controls span {margin-inline-start:auto}
+.task-group h3 {display:flex;align-items:baseline;justify-content:space-between;gap:12px;font-size:18px;padding:10px 14px;border-radius:9px;margin:16px 0 0;background:var(--mh-soft)}
+.work-recent {margin:-6px 0 15px}
+.work-selection {display:flex; align-items:baseline; justify-content:space-between; gap:8px; margin-bottom:8px}
+.work-actions .work-selection .work-subject {margin:0}
+.task-group h3 small,.work-selection small {font-size:15px;white-space:nowrap;color:var(--rs-muted);font-weight:500;margin:0}
+.discovery .task-group+.task-group {margin-top:18px}
+.tracker-task.compact {padding:11px 3px 9px;margin:0;font-size:17px}
+.task-line-meta {margin-top:3px;gap:3px 12px}
+.task-line-meta .is-due {color:#98460f;font-weight:600}
+.task-line-meta button:first-of-type {margin-left:auto}
+.task-line-meta button[aria-expanded="true"] {font-weight:700}

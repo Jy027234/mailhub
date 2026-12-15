@@ -461,6 +461,7 @@ export function MailboxPanel({request, open, onUnauthorized, selected, onSelecti
         <summary>
           {index && <span>正文索引 {index.indexed} / {data.total}</span>}
           {!!index?.partial && <span className="mb-issue"><WarningIcon aria-hidden="true"/>{index.partial} 个文件提取不全</span>}
+          {!!index?.outdated && !index.running && <span>{index.outdated} 封可重新解析</span>}
           {showScope && <span>{gap ? "IMAP 差 "+gap+" 封" : partial.length ? "邮件范围不完整" : "可见数量低于历史记录"}</span>}
           <CaretDownIcon size={16} aria-hidden="true"/>
         </summary>

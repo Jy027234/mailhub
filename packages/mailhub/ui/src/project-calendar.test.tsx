@@ -4,6 +4,15 @@ import type { CalendarEvent, Discovery } from "./discovery-report.js";
 import { ProjectCalendar } from "./project-calendar.js";
 
 afterEach(cleanup);
+it("lists the month's agenda by category and returns focus to the selected date after editing", () => {
+  show([meeting, {...meeting, id:"m2", day:"2026-12-30", title:"交接",remind:true}]);
+  fireEvent.click(screen.getByRole("button",{name:"议程"}));
+  const selected = screen.getByRole("button",{name:/2026-12-15 1 项日程 07:30 项目评审/});
+  expect(screen.getByRole("button",{name:/2026-12-30 1 项日程 07:30 交接 提醒/})).toBeTruthy();
+  fireEvent.click(screen.getByRole("button",{name:/编辑日程.*项目评审/}));
+  fireEvent.keyDown(screen.getByRole("form",{name:"日程编辑"}),{key:"Escape"});
+  expect(document.activeElement).toBe(selected);
+});
 const day = "2026-12-15";
 const meeting = { id: "m1", title: "项目评审", day, clock: "07:30" };
 function show(events: CalendarEvent[], groups: Discovery["groups"] = [], open = vi.fn()) {
@@ -73,4 +82,20 @@ it("marks saved conflicts and exports escaped, folded, timezone-safe ICS across 
   expect(plain).toContain("DTSTART;VALUE=DATE:20270101");
   expect(plain).toContain("SUMMARY:验收\\,签字\\;清单\\\\记录\\nEND:VEVENT" + "日期🙂".repeat(8));
   expect(plain).not.toContain("VALARM");
+});
+
+it("requires a Beijing time for explicit reminders and explains local-only delivery", async () => {
+  const save = show([]);
+  fireEvent.click(screen.getByRole("button", {name:/新建日程/}));
+  fireEvent.change(screen.getByLabelText("日程名称"), {target:{value:"核对交接"}});
+  const mode = screen.getByLabelText(/提醒方式/);
+  expect((mode as HTMLSelectElement).value).toBe("off");
+  fireEvent.change(mode, {target:{value:"on"}});
+  fireEvent.click(screen.getByText("保存"));
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText(/时间（留空为全天）/), {target:{value:"08:15"}});
+  expect(screen.getByText(/北京时间 2026-12-15 08:15.*仅在本机记录/)).toBeTruthy();
+  fireEvent.click(screen.getByText("保存"));
+  await screen.findByRole("button", {name:/新建日程/});
+  expect(save).toHaveBeenCalledWith("event", {day,title:"核对交接",clock:"08:15",remind:true,remove:false});
 });

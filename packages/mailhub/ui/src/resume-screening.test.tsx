@@ -532,6 +532,36 @@ describe("ResumeScreeningWorkspace", () => {
     expect(screen.queryByLabelText("期望居住区域")).toBeNull();
   });
 
+  it("checks custom SSL endpoints without saving or reusing credentials after a server change", async () => {
+    const client = makeClient({checkMailbox:vi.fn(async()=>({
+      imap:{ok:true as const,visible:4,reported:19},smtp:{ok:true},
+    }))});
+    render(<ResumeScreeningWorkspace client={client}/>);
+    fireEvent.click(await screen.findByRole("button",{name:"设置"}));
+    fireEvent.click(screen.getByText("更换邮箱连接"));
+    fireEvent.click(screen.getByRole("button",{name:"自定义邮件服务器"}));
+    const change = (label:string,value:string) => fireEvent.change(screen.getByLabelText(label),{target:{value}});
+    change("IMAP 服务器","imap.custom.test");
+    change("IMAP 端口","1993");
+    change("SMTP 服务器","smtp.custom.test");
+    change("SMTP 端口","1465");
+    change("IMAP 客户端授权码","check-only");
+    fireEvent.click(screen.getByRole("button",{name:"仅验证连接"}));
+    await screen.findByText(/当前可见 4 封，服务器报告 19 封/);
+    expect(screen.getByText(/收件箱历史范围不完整/)).toBeTruthy();
+    expect(screen.getByText(/SMTP 登录成功。.*未发送邮件/)).toBeTruthy();
+    expect(client.checkMailbox).toHaveBeenCalledWith({email_address:readyStatus.account.email_address,
+      authorization_code:"check-only",imap_host:"imap.custom.test",imap_port:1993,smtp_host:"smtp.custom.test",smtp_port:1465});
+    const password = screen.getByLabelText("IMAP 客户端授权码") as HTMLInputElement;
+    expect(password.value).toBe("");
+    change("IMAP 客户端授权码","new-code");
+    change("SMTP 服务器","changed.custom.test");
+    expect(password.value).toBe("");
+    expect(screen.queryByText(/SMTP 登录成功/)).toBeNull();
+    fireEvent.click(screen.getByRole("button",{name:"保存邮箱连接"}));
+    expect(client.connectMailbox).not.toHaveBeenCalled();
+  });
+
   it("discards the previous mailbox's job, chat draft and late message response on switch", async () => {
     let finishReading!: (message: ResumeScreeningFullMessage) => void;
     const pending = new Promise<ResumeScreeningFullMessage>(resolve => { finishReading = resolve; });
@@ -692,7 +722,99 @@ describe("ResumeScreeningWorkspace", () => {
     expect(await screen.findByLabelText(/^收件人/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "邮件" }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByText("草稿已准备好，请在右侧检查。")).toBeTruthy();
-    expect(client.sendChat).toHaveBeenCalledWith({ message: "给用人经理写一封邮件", context: { outbox_id: existing.id } });
+    expect(client.sendChat).toHaveBeenCalledWith({ message: "给用人经理写一封邮件", context: { outbox_id: existing.id, outbox_revision: existing.revision } });
+  });
+
+  it("keeps unsaved draft fields across send attempts and prevents switching until discarded", async () => {
+    const draft = makeOutboxRecord();
+    const other = makeOutboxRecord({ id: "other", subject: "另一封邮件" });
+    const client = makeClient({
+      listOutbox: async () => ({ items: [draft, other] }),
+      getChat: async () => ({ messages: [{ ...chatMessages[1], outbox_id: other.id }] }),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    const message = await screen.findByRole("textbox", { name: "消息" });
+    fireEvent.change(message, { target: { value: "确认发送" } });
+    fireEvent.click(screen.getByRole("button", { name: "邮件记录" }));
+    for (const [label, value] of [
+      [/^收件人/, "replacement@example.test"], ["抄送", "copy@example.test"],
+      ["密送", "private@example.test"], ["主题", "修改主题"], ["正文", "修改正文"],
+    ] as const) {
+      const field = screen.getByLabelText(label) as HTMLInputElement;
+      const original = field.value;
+      fireEvent.change(field, { target: { value } });
+      expect(screen.getByText(/请先保存草稿或放弃修改/)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+      fireEvent.keyDown(message, { key: "Enter", ctrlKey: true });
+      fireEvent.submit(message.closest("form")!);
+      fireEvent.click(screen.getByRole("button", { name: "查看邮件" }));
+      fireEvent.click(screen.getByRole("button", { name: /另一封邮件/ }));
+      fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+      expect(field.value).toBe(value);
+      expect(client.sendChat).not.toHaveBeenCalled();
+      expect(client.getOutbox).not.toHaveBeenCalled();
+      expect(client.sendOutbox).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "放弃修改" }));
+      expect(field.value).toBe(original);
+    }
+    expect(client.updateOutbox).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /另一封邮件/ }));
+    expect(client.getOutbox).toHaveBeenCalledWith(other.id);
+    await screen.findByLabelText("主题");
+  });
+
+  it("locks chat through save and submits only the displayed revision, then locks editing until chat returns", async () => {
+    const draft = makeOutboxRecord({ bcc: ["private@example.test"] });
+    const saved = { ...draft, revision: 2, body_text: "已修改的正文" };
+    let finishSave!: (value: OutboxRecord) => void;
+    let finishChat!: () => void;
+    const save = new Promise<OutboxRecord>(resolve => { finishSave = resolve; });
+    const response = new Promise<void>(resolve => { finishChat = resolve; });
+    const client = makeClient({
+      listOutbox: async () => ({ items: [draft] }),
+      updateOutbox: vi.fn(() => save),
+      sendChat: vi.fn(async () => {
+        await response;
+        return { messages: [], job: null, outbox: saved };
+      }),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    const body = await screen.findByLabelText("正文") as HTMLTextAreaElement;
+    const message = screen.getByRole("textbox", { name: "消息" });
+    fireEvent.change(body, { target: { value: saved.body_text } });
+    fireEvent.change(message, { target: { value: "确认发送" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    expect(screen.getByText(/正在更新邮件/)).toBeTruthy();
+    fireEvent.submit(message.closest("form")!);
+    expect(client.sendChat).not.toHaveBeenCalled();
+    await act(async () => finishSave(saved));
+    expect(body.value).toBe(saved.body_text);
+    fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+    expect(client.sendChat).toHaveBeenCalledWith({
+      message: "确认发送", context: { outbox_id: saved.id, outbox_revision: saved.revision },
+    });
+    expect(body.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "发送邮件" }));
+    expect(client.sendOutbox).not.toHaveBeenCalled();
+    await act(async () => finishChat());
+    expect(body.disabled).toBe(false);
+  });
+
+  it("keeps local edits and blocks chat delivery after a revision conflict", async () => {
+    const client = makeClient({
+      listOutbox: async () => ({ items: [makeOutboxRecord()] }),
+      updateOutbox: async () => { throw Object.assign(new Error(), { code: "mail_outbox_revision_conflict" }); },
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    const body = await screen.findByLabelText("正文") as HTMLTextAreaElement;
+    fireEvent.change(body, { target: { value: "本地正文" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    await screen.findByText(/草稿已被其他操作更新/);
+    const message = screen.getByRole("textbox", { name: "消息" });
+    fireEvent.change(message, { target: { value: "发送草稿" } });
+    fireEvent.submit(message.closest("form")!);
+    expect(client.sendChat).not.toHaveBeenCalled();
+    expect(body.value).toBe("本地正文");
   });
 
   it("shows the current screening result after an earlier mail conversation", async () => {

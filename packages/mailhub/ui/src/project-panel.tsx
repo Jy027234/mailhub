@@ -58,7 +58,11 @@ const issues: Record<string, string> = {
   project_sensitive_responsibility: "Agent 职责中可能有敏感信息，请移除联系方式、证件号或凭据后重试。",
   project_connection_failed: "未能连接专用邮箱。请检查 IMAP 服务、服务器地址和授权码。",
   project_revision_conflict: "这条事项已有更新，请核对最新状态后再操作。",
-  project_sync_active: "正在收取邮件，完成后可修改设置。",
+  project_sync_active: "正在收取邮件，请等检查完成后再操作。",
+  project_source_unavailable: "原件已不可用。请核对邮箱连接和原邮件后再操作。",
+  project_name_taken: "这个项目名称已存在，请直接选择该项目。",
+  project_name_invalid: "请填写项目名称，避免包含联系方式或敏感信息。",
+  project_assignment_invalid: "请先选择归属项目或填写新项目名称。",
   project_stopped: "同步已停止。再次同步会从上次记录继续。",
   imap_uidvalidity_changed: "服务器重新分配了邮件编号。请重新核对收件箱，已经确认的项目记录会保留。",
   project_sync_failed: "收件未完成，请检查邮箱授权和网络后重新同步。",
@@ -120,6 +124,7 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
       if (path.endsWith("/review")) setNotice((body as {approve: boolean}).approve ? "已确认，跟踪清单和报告已更新。" : "已驳回，报告不会引用这项建议。");
       return true;
     } catch (err) {
+      if (path === "/discovery/assignment") await refresh();
       handleError(err);
       if (path.endsWith("/review")) await refresh();
       return false;

@@ -11,7 +11,8 @@ import "./workday.css";
 
 export interface Focus {scope:string; group?:string; task?:string; source?:string; label:string}
 export interface Agenda {
-  summary?:string; week?:string; risk?:string; at?:string; paused:boolean;
+  previous_at?:string;
+  summary?:string; week?:string; risk?:string; at?:string; paused:boolean; coverage?:string; partial?:boolean;
   news:{project:string;source:string;at:string;text:string}[]; stalled:string[];
   meta:Record<string,{rank:number;high:boolean;reason:string;mark?:string;mine:boolean;waiting:boolean}>;
 }
@@ -34,8 +35,8 @@ export function TaskTools({task,name}:{task:Task;name?:string}) {
   };
   return <div className="work-tools">
     {m?.reason&&<small>{m.reason}</small>}
-    <button type="button" onClick={()=>desk.ask(focus)}>交给 Frontdesk</button>
-    <button type="button" onClick={()=>desk.ask(focus,"核对这件事的最新回复。如果仍需跟进，请起草一封邮件，暂不发送。")}>核对并起草</button>
+    <button type="button" aria-label={"交给 Frontdesk · "+focus.label} onClick={()=>desk.ask(focus)}>交给 Frontdesk</button>
+    <button type="button" aria-label={"核对并起草 · "+focus.label} onClick={()=>desk.ask(focus,"核对这件事的最新回复。如果仍需跟进，请起草一封邮件，暂不发送。")}>核对并起草</button>
     {!agenda.paused&&<select aria-label={"调整优先级 "+task.text} disabled={!!desk.personal.busy} value={m?.mark||"reset_rank"} onChange={e=>void change(e.target.value)}>
       <option value="reset_rank">自动排序</option><option value="pin">置顶</option><option value="lower">降低优先级</option>
     </select>}
@@ -61,7 +62,8 @@ export function WeeklyDigest({text}:{text:string}) {
   </div>
 }
 
-export function WorkBrief({agenda,open,projects,actions,weekly,onWeekly,children}:{
+export function WorkBrief({agenda,open,projects,actions,weekly,onWeekly,children,checked,pending}:{
+  checked?:string|null; pending?:number;
   agenda?:Agenda; open:(id:string)=>void; projects:number; actions:number;
   weekly:boolean; onWeekly:(weekly:boolean)=>void; children:React.ReactNode;
 }) {
@@ -73,6 +75,8 @@ export function WorkBrief({agenda,open,projects,actions,weekly,onWeekly,children
   const date=(type:string)=>parts.find(p=>p.type===type)?.value;
   const [feed,setFeed]=useState<"news"|"stalled">();
   const news=agenda?.news??[], stalled=agenda?.stalled??[];
+  const generated=agenda?.at||agenda?.previous_at;
+  const showTime=(value:string)=>new Date(value).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",timeZone:"Asia/Shanghai",hour12:false});
   return <section className="work-brief" aria-label="今日工作摘要">
     <div className="work-brief-head">
       <div className="work-date" aria-hidden="true">
@@ -80,7 +84,7 @@ export function WorkBrief({agenda,open,projects,actions,weekly,onWeekly,children
       </div>
       <div className="work-title">
         <h2>{weekly?"近七天进展":"今日工作"}</h2>
-        {weekly?<span>{agenda?.at&&"更新于 "+agenda.at.slice(5,16).replace("T"," ")}</span>:
+        {weekly?null:
           projects&&actions?<span>{projects} 个重点项目　·　{actions} 项优先任务</span>:
           projects?<span>{projects} 个项目建议跟进</span>:
           <span>{agenda?.paused?"已暂停个人分析":agenda?.summary?"暂无高优先级事项":"按待办日期列出跟进建议"}</span>}
@@ -93,6 +97,13 @@ export function WorkBrief({agenda,open,projects,actions,weekly,onWeekly,children
         </button>}
       </div>
     </div>
+    {(checked||generated||!!pending||agenda?.coverage)&&<div className="work-recent">
+      {checked&&<time>收信检查 {showTime(checked)}</time>}
+      {generated&&<time>摘要生成 {showTime(generated)}</time>}
+      {!!pending&&<span>归属待核对 {pending} 封</span>}
+      {agenda?.coverage && <span role="status" className={agenda.partial?"project-panel__warning":undefined}>{agenda.coverage}{agenda.partial && "。未覆盖项仍在待办中，可更新摘要重试。"}</span>}
+      {!!agenda?.previous_at&&!agenda.paused&&<strong>资料已变化，摘要待更新</strong>}
+    </div>}
     {personal?.error&&<p className="project-panel__warning" role="alert">{personal.error}</p>}
     {weekly&&agenda?.week?<WeeklyDigest text={agenda.week}/>:children}
     {agenda&&<>

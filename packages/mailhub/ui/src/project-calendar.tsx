@@ -1,6 +1,6 @@
 import { FlagIcon } from "@phosphor-icons/react/dist/csr/Flag";
-import {TaskTools} from "./workday.js";
-import { useMemo, useState } from "react";
+import {Plan,TaskTools} from "./workday.js";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRightIcon } from "@phosphor-icons/react/dist/csr/ArrowUpRight";
 import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
 import { CaretLeftIcon } from "@phosphor-icons/react/dist/csr/CaretLeft";
@@ -56,24 +56,34 @@ export function PriorityBadge() {
   return <span className="project-priority"><FlagIcon weight="fill" size={16} aria-hidden="true"/>高优先级</span>;
 }
 
-export function TaskLine({task, name, priority, open, save, busy}: Controls & {task: Task; name?: string; priority: boolean}) {
+export function TaskLine({task, name, priority, open, save, busy,compact,hideName}: Controls & {task: Task; name?: string; priority: boolean; compact?:boolean;hideName?:boolean}) {
   const overdue = !task.done && task.due && task.due < todayInShanghai();
-  return <div className={"tracker-task" + (task.done ? " is-done" : "")}>
+  const {agenda}=useContext(Plan);
+  const [editing,toggle]=useState(false);
+  const meta=agenda?.meta[task.id];
+  return <div className={"tracker-task" + (task.done ? " is-done" : "") + (compact?" compact":"")}>
     <input type="checkbox" checked={task.done} disabled={busy} aria-label={"完成 "+task.text}
       onChange={e => void save("task",{id:task.id, done:e.target.checked, due:task.due})}/>
     <div>
-      {priority && <PriorityBadge/>}{name && <strong>{name}</strong>}
-      <div>{task.text}</div>
-      <div className="tracker-task__controls">
+      {name && !hideName && <strong>{name}</strong>}
+      <div>{priority && <PriorityBadge/>}{task.text}</div>
+      {compact && <div className="task-line-meta">
+        {meta?.mine && <span>我负责的项目</span>}
+        {meta?.waiting && <span>等待回复</span>}
+        <span className={overdue?"is-due":""}>{task.done?"已完成":task.due?(task.estimated?"预计 ":overdue?"逾期 ":"到期 ")+task.due:"未排期"}</span>
+        <button type="button" onClick={()=>open(task.source)} aria-label={"查看原件 · "+task.text}>查看原件 ↗</button>
+        <button type="button" aria-label={"管理待办 · "+task.text} aria-expanded={editing} onClick={()=>toggle(!editing)}>{editing?"收起":"管理"}</button>
+      </div>}
+      {(!compact||editing) && <><div className="tracker-task__controls">
         <span className={overdue ? "is-due" : ""}>{task.done ? "已完成" : task.estimated ? "预计到期" : task.due ? "到期" : "设置日期"}</span>
         <input type="date" aria-label={"日期 "+task.text} disabled={busy || task.done} value={task.due ?? ""}
           onChange={e => {if (e.target.validity.valid) void save("task",{id:task.id,done:task.done,due:e.target.value || null});}}/>
         {overdue && <span className="is-due">日期已过，待核实</span>}
-        <button type="button" aria-label={"查看原件 · "+task.text} onClick={() => open(task.source)}>查看原件 ↗</button>
+        {!compact && <button type="button" aria-label={"查看原件 · "+task.text} onClick={() => open(task.source)}>查看原件 ↗</button>}
         {task.date_source && task.date_source !== task.source && <button type="button" onClick={() => open(task.date_source!)}>日期依据 ↗</button>}
         {task.closed_by && <button type="button" onClick={() => open(task.closed_by!)}>完成依据 ↗</button>}
       </div>
-      <TaskTools task={task} name={name}/>
+      <TaskTools task={task} name={name}/></>}
     </div>
   </div>;
 }
@@ -125,7 +135,7 @@ function CalendarImport({preview, save, busy}: {preview: PreviewCalendar; save: 
   }
   return <details className="calendar-import">
     <summary>导入或更新日程（ICS）</summary>
-    <p>仅在本机按 UID 同步名称和开始时间，保留本地编辑和删除记录。支持全天、UTC 和 Asia/Shanghai 整分钟日程，跳过重复日程。不会删除文件中缺少的日程。</p>
+    <p>仅在本机按 UID 同步名称和开始时间，不启用到时提醒，保留本地编辑和删除记录。支持全天、UTC 和 Asia/Shanghai 整分钟日程，跳过重复日程。不会删除文件中缺少的日程。</p>
     <input type="file" aria-label="选择 ICS 文件" accept=".ics,text/calendar" disabled={busy || reading}
       onChange={e=>{const file=e.target.files?.[0]; e.target.value=""; if(file) void read(file);}}/>
     {reading && <p role="status">正在预览…</p>}
@@ -173,6 +183,21 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
   const today = todayInShanghai();
   const day=selectedDay??today;
   const [draft,setDraft] = useState<CalendarEvent|null>(null);
+  const [agenda,setAgenda] = useState(false);
+  const editor = useRef<HTMLFormElement>(null);
+  const selected = useRef<HTMLButtonElement>(null);
+  const editing = !!draft;
+  const restore = useRef(false);
+  useEffect(() => {
+    if (editing) {
+      restore.current = true;
+      editor.current?.scrollIntoView?.({block:"nearest"});
+    } else if (restore.current) {
+      restore.current = false;
+      selected.current?.focus({preventScroll:true});
+      selected.current?.scrollIntoView?.({block:"nearest"});
+    }
+  }, [editing]);
   const [confirmRemove,confirm] = useState(false);
   const [year,month] = day.split("-").map(Number);
   const mailCounts = new Map<string, number>();
@@ -198,6 +223,14 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
   }, [report?.events]);
   const dated = tasks.filter(({t})=>t.due && !t.done);
   const schedule = events.filter(e=>e.day===day);
+  const channel = report?.calendar_channel;
+  const delivery = channel ? channel + " · 仅发送数量" : channel === "" ? "仅在本机记录，不外发" : "未启用机器人时仅在本机记录";
+  const status = (event: CalendarEvent) => {
+    if (!event.remind) return "仅日程";
+    const receipt = event.id && report?.calendar_receipts?.[event.id];
+    if (!receipt) return "到时提醒 · " + delivery;
+    return [receipt.channel, receipt.at, receipt.result, receipt.retry && receipt.retry + " 重试"].filter(Boolean).join(" · ");
+  };
   const due = dated.filter(({t})=>t.due===day);
   const changeMonth = (step:number) => select(new Date(Date.UTC(year,month-1+step,1)).toISOString().slice(0,10));
   async function submit(remove=false) {
@@ -217,6 +250,8 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
     <header>
       <h2>{year} 年 {month} 月</h2>
       <div className="project-calendar__nav">
+        <button type="button" aria-pressed={!agenda} onClick={()=>setAgenda(false)}>月历</button>
+        <button type="button" aria-pressed={agenda} onClick={()=>setAgenda(true)}>议程</button>
         <button type="button" aria-label="上个月" onClick={()=>changeMonth(-1)}><CaretLeftIcon aria-hidden/></button>
         <button type="button" onClick={()=>select(today)}>今天</button>
         <button type="button" aria-label="下个月" onClick={()=>changeMonth(1)}><CaretRightIcon aria-hidden/></button>
@@ -230,24 +265,30 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
     </div>
     {previewCalendar && <CalendarImport preview={previewCalendar} save={save} busy={busy || !!draft}/>}
     <div className="project-calendar__layout">
-      <div className="project-calendar__grid">
-        {Array.from("一二三四五六日").map(d=><span key={d}>周{d}</span>)}
+      <div className={agenda?"project-calendar__agenda":"project-calendar__grid"} role="group" aria-label={agenda?"本月议程":"月历日期"}>
+        {!agenda && Array.from("一二三四五六日").map(d=><span key={d}>周{d}</span>)}
         {daysOfMonth(day).map(d=>{
           const m = mailCounts.get(d) ?? 0;
           const t = dated.filter(x=>x.t.due===d);
           const e = events.filter(x=>x.day===d);
           const hasPriority = t.some(item=>item.priority);
           const clash = e.some(conflicts);
+          if (agenda && d !== day && (!d.startsWith(day.slice(0,7)) || !(m || t.length || e.length))) return null;
           const text = [hasPriority && "高优先级",t.length && t.length+" 项待办",e.length && e.length+" 项日程",clash && "时间冲突",m && m+" 封邮件"].filter(Boolean).join("，");
-          return <button type="button" key={d} aria-pressed={day===d} aria-label={d+" "+text}
+          const accessible = agenda ? [d,text,...e.map(x=>(x.clock||"全天")+" "+x.title+(x.remind?" 提醒":"")),...t.map(x=>x.t.text)].join(" ") : d+" "+text;
+          return <button type="button" key={d} ref={day===d?selected:null} aria-pressed={day===d} aria-label={accessible}
             aria-current={d===today ? "date" : undefined} onClick={()=>select(d)}
             className={d.slice(0,7)===day.slice(0,7)?"":"other-month"}>
-            <strong>{Number(d.slice(8))}</strong>
-            <span className="project-calendar__dots">
+            <strong>{agenda ? d.slice(5).replace("-","/") : Number(d.slice(8))}</strong>
+            {agenda ? <span>
+              <small>{text || "当天暂无安排"}</small>
+              {e.map(event=><span key={event.id}>{event.clock || "全天"} · {event.title}{event.remind && " · 提醒"}</span>)}
+              {t.map(({t:task})=><span key={task.id}>待办 · {task.text}</span>)}
+            </span> : <span className="project-calendar__dots" aria-hidden="true">
               {!!t.length && <i className={hasPriority ? "has-priority" : "has-task"}>{hasPriority && "!"}{t.length}</i>}
               {!!e.length && <i className={clash ? "has-conflict" : "has-event"}>{clash && "!"}{e.length}</i>}
               {!!m && <i className="has-mail">{m}</i>}
-            </span>
+            </span>}
           </button>;
         })}
       </div>
@@ -255,14 +296,18 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
         <header><h3>{month} 月 {Number(day.slice(8))} 日{day===today && " · 今天"}</h3>
           <button type="button" className="calendar-add" disabled={!!draft} onClick={()=>{confirm(false);setDraft({day,title:"",clock:""});}}><PlusIcon aria-hidden/> 新建日程</button>
         </header>
-        {draft && <form className="calendar-editor" onSubmit={e=>{e.preventDefault();void submit();}}>
+        {draft && <form ref={editor} aria-label="日程编辑" className="calendar-editor" onKeyDown={e=>{if(e.key==="Escape"&&!busy)setDraft(null);}} onSubmit={e=>{e.preventDefault();void submit();}}>
           <label>日程名称<input autoFocus required maxLength={100} value={draft.title} onChange={e=>setDraft({...draft,title:e.target.value})}/></label>
           <label>日期<input required type="date" min="1900-01-01" max="9999-12-31" value={draft.day} onChange={e=>setDraft({...draft,day:e.target.value})}/></label>
-          <label>时间（留空为全天）<input type="time" value={draft.clock} onChange={e=>setDraft({...draft,clock:e.target.value})}/></label>
+          <label>时间（留空为全天）<input type="time" required={draft.remind} value={draft.clock} onChange={e=>setDraft({...draft,clock:e.target.value})}/></label>
+          <label>提醒方式 <select value={draft.remind ? "on" : "off"} onChange={e=>setDraft({...draft,remind:e.target.value==="on"})}>
+            <option value="off">仅创建日程</option>
+            <option value="on">到时提醒</option>
+          </select></label>
           {!!clashes.length && <small className="calendar-conflict" role="alert">
             时间冲突 · {draft.clock || "全天"} 已有「{clashes.map(e => e.title).join("」「")}」。可修改时间或继续保存。
           </small>}
-          <small>仅保存在当前邮箱的本机日历中。</small>
+          <small>{draft.remind ? `北京时间 ${draft.day} ${draft.clock || "请填写时间"} · ${delivery}。按当前邮箱的通知设置投递，停机期间的提醒将在服务恢复后补发。` : "仅保存在当前邮箱的本机日历中。"}</small>
           <div>
             <button type="submit" disabled={busy || !draft.title.trim()}>保存</button>
             <button type="button" disabled={busy} onClick={()=>setDraft(null)}>取消</button>
@@ -272,6 +317,7 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
         {!draft && !mailGroups.length && !due.length && !schedule.length && <p className="tracker-empty">当天没有日程、待办或项目邮件。</p>}
         {schedule.map(e=><button type="button" key={e.id} className="calendar-item" disabled={!!draft} onClick={()=>{confirm(false);setDraft(e);}}>
           <strong>{e.clock || "全天"} · 编辑日程 {conflicts(e) && <span className="calendar-conflict">· 时间冲突</span>}</strong> {e.title}
+          <br/><small>{status(e)}</small>
         </button>)}
         {due.map(({name,t,priority})=><TaskLine key={t.id} task={t} priority={priority} name={name} open={open} busy={busy} save={save}/>)}
         {mailGroups.map(({group,sources})=><section key={group.id || sources[0].id} className="calendar-mails">

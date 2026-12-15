@@ -63,7 +63,16 @@
 .calendar-item strong { color:var(--mh-accent-text); margin-right:12px; font-size:15px; }
 .project-calendar aside .calendar-item strong { display:block; }
 .calendar-item:hover strong { text-decoration:underline; }
-.calendar-editor { display:grid; gap:8px; margin:10px 0; }
+.calendar-editor { display:grid; gap:8px; margin:10px 0; scroll-margin-block:16px; max-height:calc(100dvh - 100px); overflow:auto; padding:4px; }
+.calendar-editor select { font:inherit; color:inherit; background:var(--mh-surface); padding:5px 8px; border:1px solid var(--rs-border); border-radius:7px; }
+.project-calendar__nav button[aria-pressed=true] { background:var(--mh-soft); color:var(--mh-accent-text); border-color:currentColor; }
+.project-calendar__agenda { max-height:min(48dvh, 460px); overflow:auto; overscroll-behavior:contain; padding:3px; }
+.project-calendar__agenda button { display:grid; grid-template-columns:auto minmax(0,1fr); width:100%; gap:12px; text-align:left; color:inherit; padding:9px 10px; border-bottom:1px solid var(--rs-border); line-height:1.5; }
+.project-calendar__agenda button[aria-pressed=true] { background:var(--mh-soft); box-shadow:inset 3px 0 var(--mh-accent-text); }
+.project-calendar__agenda strong { color:var(--mh-accent-text); font-variant-numeric:tabular-nums; }
+.project-calendar__agenda small { color:var(--rs-muted); }
+.project-calendar__agenda span span { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.project-calendar__grid button,.project-calendar__agenda button { scroll-margin-block:12px; }
 .calendar-editor input { display:block; width:100%; }
 .calendar-editor button { margin-right:5px; background:var(--mh-surface); }
 .calendar-editor small { color:var(--rs-muted); }

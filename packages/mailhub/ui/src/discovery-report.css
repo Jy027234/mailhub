@@ -44,6 +44,15 @@
 .discovery__archive small {display:block;font-size:15px;line-height:1.65;color:var(--rs-muted);margin-top:5px}
 .discovery__archive small + small {border-left:2px solid var(--rs-border);padding-left:10px}
 .discovery__body button:hover { text-decoration: underline; }
+.discovery__assignments { margin: 16px 0; border-block: 1px solid var(--rs-border); padding-block: 10px; }
+.discovery__assignments ul { margin: 0; padding: 0; list-style: none; }
+.discovery__assignments li, .discovery__assignments form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; }
+.discovery__assignments li { padding-block: 12px; border-top: 1px solid var(--rs-border); }
+.discovery__assignments form { flex: 1 1 350px; }
+.discovery__assignments .assignment-original { flex: 1 1 270px; min-width: 0; overflow-wrap: anywhere; padding: 0; }
+.discovery__assignments .assignment-original span { display: block; color: var(--rs-muted); font-size: 15px; }
+.discovery__assignments :is(select,input) { flex: 1 1 145px; min-width: 0; max-width: 100%; padding: 8px; font: inherit; color: inherit; background: var(--rs-soft); border: 1px solid var(--rs-border); border-radius: 6px; }
+.discovery__assignments button:disabled { opacity: .55; cursor: not-allowed; }
 @container (max-width: 650px) {
   .discovery__priorities { grid-template-columns: 1fr; gap: 10px; }
   .discovery__row { gap: 0 12px; }

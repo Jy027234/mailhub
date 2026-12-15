@@ -19,7 +19,7 @@ export interface Task {
   source: string; closed_by?: string; completion?: string; date_source?: string; quote?: string;
 }
 export interface CalendarEvent {
-  id?: string; day: string; clock: string; title: string;
+  id?: string; day: string; clock: string; title: string; remind?: boolean;
 }
 export interface Discovery {
   title: string; as_of: string; period: string; summary: string; model: string;
@@ -32,7 +32,10 @@ export interface Discovery {
     summary: string; detail: string; action: string; sources: Source[]; tasks?: Task[];
   }[];
   review?: Source[];
+  assignments?: {id:string; token:string; subject:string; date:string; project:string}[];
   events?: CalendarEvent[];
+  calendar_channel?: string;
+  calendar_receipts?: Record<string, {at:string;channel:string;result:string;retry?:string}>;
 }
 export interface Tracking {
   enabled: boolean; running: boolean; last_sync: string | null; remaining: number;
@@ -99,6 +102,34 @@ function TrackerActions({tabs,report,tracking,save,busy,model,onGateway}: Props)
 type Group = Discovery["groups"][number];
 type Priority = Discovery["priorities"][number];
 
+function ReviewMail({source, groups, open, save, busy}: Pick<Props, "open"|"save"|"busy"> & {source:Source; groups:Group[]}) {
+  const [target, setTarget] = useState("");
+  const [name, setName] = useState("");
+  const create = target === "new";
+  const title = source.subject || "无主题";
+  const valid = create ? !!name.trim() : !!target && groups.some(group=>group.id===target);
+  return <li>
+    <button className="assignment-original" type="button" onClick={()=>open(source.id)}>
+      <span>{source.date} · {source.direction} · {source.label}</span>{title} <ArrowUpRightIcon size={16}/>
+    </button>
+    <form onSubmit={event=>{
+      event.preventDefault();
+      if (!busy && valid) void save("assignment", {id:source.id, ...(create
+        ? {action:"new", name:name.trim()} : {action:"existing", project:target})});
+    }}>
+      <select aria-label={"选择归属项目 · "+title} disabled={busy} value={target} onChange={e=>setTarget(e.target.value)}>
+        <option value="">选择项目</option>
+        <option value="new">＋ 新建项目</option>
+        {groups.filter(group=>group.id).map(group=><option value={group.id} key={group.id}>{group.name}</option>)}
+      </select>
+      {create && <input aria-label={"新项目名称 · "+title} placeholder="新项目名称" maxLength={90} value={name} disabled={busy}
+        onChange={e=>setName(e.target.value)}/>}
+      <button className="resume-screening__button resume-screening__button--primary" type="submit" disabled={busy || !valid}>{create?"新建并归入":"归入项目"}</button>
+      <button type="button" disabled={busy} onClick={()=>void save("assignment",{id:source.id,action:"ignore"})}>忽略</button>
+    </form>
+  </li>;
+}
+
 // Preserve the model's ordering and distinct actions, even if they share a source.
 function focusProjects(report?:Discovery) {
   const projects = new Map<Group, Priority[]>();
@@ -130,7 +161,10 @@ function FocusActions({group,items,open}:{group:Group;items:Priority[];open:Prop
   const active=items.find(p=>choice && (p.id ? p.id===choice.id : p.source===choice.source && p.text===choice.text));
   const current=active??items[0];
   return <div className="work-actions">
-    {group.status&&<p className="work-subject">{group.status}</p>}
+    <div className="work-selection">
+      {group.status&&<p className="work-subject">{group.status}</p>}
+      {items.length>1 && <small role="status">跟进第 {items.indexOf(current)+1} 项</small>}
+    </div>
     <ol>{items.map((item,i)=><li key={item.id||item.source+i}>
       <button type="button" aria-expanded={item===active} aria-current={item===current} aria-label={"任务 "+(i+1)+" · "+item.text}
         onClick={()=>select(item===active?undefined:item)} title="查看完整任务与跟进依据">
@@ -144,7 +178,7 @@ function FocusActions({group,items,open}:{group:Group;items:Priority[];open:Prop
     <div className="work-links">
       <button type="button" aria-label={(current.high===false?"建议跟进":"高优先级")+" · "+group.name+" · 查看原件 "+(items.indexOf(current)+1)}
         onClick={()=>open(current.source)}>查看原件<ArrowUpRightIcon size={17}/></button>
-      {desk&&agenda&&<button type="button" onClick={()=>desk.ask({label:group.name+" · "+current.text,scope,source:current.source,task:current.id})}>
+      {desk&&agenda&&<button type="button" aria-label={"交给 Frontdesk · "+group.name+" · 第 "+(items.indexOf(current)+1)+" 项"} onClick={()=>desk.ask({label:group.name+" · "+current.text,scope,source:current.source,task:current.id})}>
         交给 Frontdesk<ArrowRightIcon size={18}/></button>}
     </div>
   </div>
@@ -169,12 +203,13 @@ export function DiscoveryReport(props: Props) {
     if(found){lastJump.current=jump;const category=found.closest<HTMLDetailsElement>(".work-category");if(category)category.open=true;found.open=true;found.scrollIntoView?.({block:"start"});}
   },[jump,tab,weekly,report]);
   const [showDone, setShowDone] = useState(false);
+  const [byDate, sortByDate] = useState(false);
   // Use the report's selection, including any changes after a task is completed or rescheduled.
   const priorityFor = (group: Discovery["groups"][number], task?: Task) =>
     report?.priorities.some(item => item.high!==false && item.title === group.name && (task
       ? !task.done && task.source === item.source && task.text === item.text
       : group.sources.some(source => source.id === item.source))) ?? false;
-  const tasks = (report?.groups ?? []).flatMap(g => (g.tasks ?? []).map(t => ({name:g.name,t,priority:priorityFor(g,t)})))
+  const tasks = (report?.groups ?? []).flatMap(g => (g.tasks ?? []).map(t => ({group:g,name:g.name,t,priority:priorityFor(g,t)})))
     .sort((a,b) => (agenda?.meta[a.t.id]?.rank??9999)-(agenda?.meta[b.t.id]?.rank??9999)||Number(b.priority)-Number(a.priority)||(a.t.due ?? "9999").localeCompare(b.t.due ?? "9999"));
   const openTasks = tasks.filter(({t}) => !t.done);
   const shown=(showDone?tasks:openTasks).filter(({t,priority})=>{
@@ -189,6 +224,12 @@ export function DiscoveryReport(props: Props) {
       default:return true;
     }
   });
+  const grouped = new Map<Group,typeof shown>();
+  for (const row of shown) {
+    if (!grouped.has(row.group)) grouped.set(row.group,[]);
+    grouped.get(row.group)!.push(row);
+  }
+  const taskRow = ({name,t,priority}:typeof shown[number]) => <TaskLine compact key={t.id} task={t} priority={priority} name={name} hideName={!byDate} save={save} busy={busy} open={open}/>;
   const priorities=focusProjects(report);
   const others=(report?.groups??[]).filter(group=>!priorities.has(group));
   const categories=[...new Set(others.map(group=>group.category))];
@@ -244,12 +285,21 @@ export function DiscoveryReport(props: Props) {
          <h2>项目待办 · {openTasks.length}</h2>
          <label><input type="checkbox" checked={showDone} onChange={e => setShowDone(e.target.checked)}/> 显示已完成</label>
        </div>
-       <p className="project-panel__meta">可调整日期或勾选完成。日期按北京时间显示，推算的期限标记为预计。</p>
+       <div className="task-list-controls">
+         <button type="button" aria-pressed={!byDate} onClick={()=>sortByDate(false)}>按项目</button>
+         <button type="button" aria-pressed={byDate} onClick={()=>sortByDate(true)}>按到期日</button>
+         <span role="status">显示 {shown.length} / {showDone?tasks.length:openTasks.length} 项</span>
+         {(showDone||filter!=="全部") && <button type="button" onClick={()=>{filterBy("全部");setShowDone(false)}}>清除筛选</button>}
+       </div>
        <div className="desk-filters">{["全部","只看高优先级",...(agenda?["我负责的项目","待确认","等待回复"]:[]),"已逾期","未排期"].map(f=><button type="button" key={f} aria-pressed={filter===f} onClick={()=>filterBy(f)}>{f}</button>)}</div>
-       {shown.map(({name,t,priority}) => <TaskLine key={t.id} task={t} priority={priority} name={name} save={save} busy={busy} open={open}/>)}
-       {!shown.length && <p className="tracker-empty">目前没有待办事项。</p>}
+       {byDate ? [...shown].sort((a,b)=>(a.t.due||"9999").localeCompare(b.t.due||"9999")).map(taskRow) :
+         [...grouped].map(([group,rows],i)=><section className="task-group" key={group.id||i}>
+           <h3>{group.name} <small>{rows.length} 项</small></h3>
+           {rows.map(taskRow)}
+         </section>)}
+       {!shown.length && <p className="tracker-empty">{filter==="全部"?"目前没有待办事项。":"没有符合筛选条件的待办。"}</p>}
      </> : !report ? <p className="tracker-empty">开启跟踪后，系统会从当前邮箱发现项目，也会将后续回复归入已有项目。</p> : <>
-    <WorkBrief agenda={agenda} open={open} projects={priorities.size} actions={[...priorities.values()].flat().filter(item=>item.high!==false).length} weekly={weekly} onWeekly={setWeekly}>
+    <WorkBrief agenda={agenda} checked={tracking?.last_sync} pending={report.review?.length} open={open} projects={priorities.size} actions={[...priorities.values()].flat().filter(item=>item.high!==false).length} weekly={weekly} onWeekly={setWeekly}>
       {priorities.size>0&&<section className="discovery__priorities" aria-label="优先跟进">
         {[...priorities].map(([group,items])=><article className="work-card" key={group.id||group.name}>
           {renderGroup(group,items)}
@@ -257,9 +307,21 @@ export function DiscoveryReport(props: Props) {
         </article>)}
       </section>}
     </WorkBrief>
-    {!!report.review?.length && <details className="discovery__archive">
-      <summary>归属待核对 · {report.review.length} 封</summary>
-      {report.review.map(s => <button type="button" key={s.id} onClick={()=>open(s.id)}>{s.date}　{s.label} · {s.subject || "无主题"}</button>)}
+    {(!!report.review?.length || !!report.assignments?.length) && <details className="discovery__assignments">
+      <summary>归属待核对 · {report.review?.length ?? 0} 封{!!report.assignments?.length && "　可撤销 "+report.assignments.length+" 项"}</summary>
+      <p className="project-panel__meta">{tracking?.running?"正在检查邮件，完成后可处理归属。":"归入项目后，后续回复会参考这次归属。忽略只移出待核对列表，原邮件会保留。"}</p>
+      <ul>{report.review?.map(source=><ReviewMail key={source.id} source={source} groups={report.groups} open={open}
+        save={save} busy={busy || !tracking?.scope || tracking.running}/>)}</ul>
+      {!!report.assignments?.length && <>
+        <h3>已处理的归属</h3>
+        <ul>{report.assignments.map(item=><li key={item.token}>
+          <button className="assignment-original" type="button" onClick={()=>open(item.id)}>
+            <span>{item.date} · {item.project ? "已归入 "+item.project : "已忽略"}</span>{item.subject || "无主题"} <ArrowUpRightIcon size={16}/>
+          </button>
+          <button type="button" disabled={busy || !tracking?.scope || tracking.running}
+            onClick={()=>void save("assignment",{id:item.id,action:"undo",token:item.token})}>撤销</button>
+        </li>)}</ul>
+      </>}
     </details>}
 
     <div className="work-section-head">
