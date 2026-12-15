@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -14,7 +15,11 @@ from pydantic import ValidationError
 
 from mailhub.connectors.endpoints import imap_endpoint
 from mailhub.connectors.imap_inventory import ImapMailboxReader
-from mailhub.mime import extract_message
+from local_host.attachment_parser import (
+    parse_mail,
+    needs_parse,
+    engine as parser_engine,
+)
 from mailhub.resumes.screening import (
     HEADER_PROMPT,
     RESUME_PROMPT,
@@ -26,7 +31,7 @@ from mailhub.resumes.screening import (
 
 from local_host.ai import call_structured_model, gateway_health
 from local_host.config import HostSettings
-from local_host.screening_store import ScreeningStore
+from local_host.screening_store import ScreeningStore, mailbox_scope, cache_identity
 from local_host.stores import LocalStores
 
 TENANT = "b4-tenant"
@@ -54,6 +59,7 @@ class ScreeningService:
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.cancelled: set[str] = set()
         self.start_lock = asyncio.Lock()
+        self.mailbox: Any = None
         self.gateway: dict[str, Any] = {
             "status": "unknown",
             "model": settings.ai_gateway_model,
@@ -65,6 +71,8 @@ class ScreeningService:
         self.store.recover()
 
     async def close(self) -> None:
+        if self.mailbox:
+            await self.mailbox.close()
         for task in self.tasks.values():
             task.cancel()
         if self.tasks:
@@ -73,8 +81,17 @@ class ScreeningService:
     def active_id(self) -> str | None:
         return next((key for key, task in self.tasks.items() if not task.done()), None)
 
-    def model_settings(self) -> HostSettings:
+    def model_settings(self, purpose: str = "") -> HostSettings:
         saved = self.store.config("gateway")
+        if purpose:
+            bindings = self.store.config("gateway_assignments") or {}
+            profile_id = bindings.get(purpose)
+            # Legacy and environment-backed profiles have the stable ID "original".
+            if profile_id and profile_id != (saved or {}).get("id", "original"):
+                others = self.store.config("gateway_alternatives") or {}
+                saved = others.get(profile_id)
+                if not saved or saved.get("id") != profile_id:
+                    raise ScreeningError("model_gateway_profile_missing")
         if not saved:
             return self.settings
         return replace(
@@ -101,11 +118,14 @@ class ScreeningService:
             },
             "folders": account.get("folders", []),
             "gateway": gateway,
+            "attachment_parser": parser_engine(),
             "active_job_id": self.active_id(),
         }
 
-    async def check_gateway(self) -> dict[str, Any]:
-        settings = self.model_settings()
+    async def check_gateway(
+        self, settings: HostSettings | None = None
+    ) -> dict[str, Any]:
+        settings = settings or self.model_settings()
         health = await gateway_health(settings)
         if settings == self.model_settings():
             self.gateway = health
@@ -129,7 +149,24 @@ class ScreeningService:
             raise ScreeningError("mailbox_credential_unavailable")
         return credential
 
-    async def connect(self, email: str, password: str) -> dict[str, Any]:
+    async def connect(
+        self,
+        email: str,
+        password: str,
+        *,
+        before_switch: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        previous = self.store.config("account")
+        async with self.start_lock:
+            return await self._connect(email, password, previous, before_switch)
+
+    async def _connect(
+        self,
+        email: str,
+        password: str,
+        previous: dict[str, Any] | None,
+        before_switch: Callable[[], None] | None,
+    ) -> dict[str, Any]:
         if self.active_id():
             raise ScreeningError("screening_job_active")
         try:
@@ -142,18 +179,41 @@ class ScreeningService:
         folders = await asyncio.to_thread(
             self.reader(account).list_folders, {"username": email, "password": password}
         )
+        if previous != self.store.config("account"):
+            raise ScreeningError("screening_account_changed")
+        if before_switch:
+            before_switch()
+        # Bind only after successful IMAP authentication. Seed legacy namespaces
+        # from the original opaque ref without ever reusing that login credential.
+        key = "mailbox-binding:" + mailbox_scope(account)
+        changes: dict[str, dict[str, Any] | None] = {}
+        if previous and previous.get("credential_ref"):
+            old_key = "mailbox-binding:" + mailbox_scope(previous)
+            changes[old_key] = {
+                "workspace_ref": previous.get("workspace_ref")
+                or previous["credential_ref"],
+                "cache_scope": cache_identity(previous),
+            }
+        binding = (
+            changes.get(key)
+            or self.store.config(key)
+            or {"workspace_ref": uuid4().hex, "cache_scope": mailbox_scope(account)}
+        )
         ref = self.credentials.store_imap_credential(
             tenant_id=TENANT, subject_id=SUBJECT, username=email, password=password
         )
         account.update(
             credential_ref=ref,
+            workspace_ref=binding["workspace_ref"],
+            cache_scope=binding["cache_scope"],
             folders=[
                 {"name": f.name, "folder_ref": f.folder_ref}
                 for f in folders
                 if f.selectable
             ],
         )
-        self.store.set_config("account", account)
+        changes.update({key: binding, "account": account})
+        self.store.update_configs(changes)
         return self.status()["account"]
 
     async def start(self, criteria: Criteria) -> dict[str, Any]:
@@ -180,9 +240,12 @@ class ScreeningService:
         )
         if any(folder not in allowed for folder in criteria.folders):
             raise ScreeningError("folder_not_available")
-        health = await self.check_gateway()
+        settings = self.model_settings("screening")
+        health = await self.check_gateway(settings)
         if health["status"] != "ready":
             raise ScreeningError(str(health.get("code") or "model_gateway_unavailable"))
+        if settings != self.model_settings("screening"):
+            raise ScreeningError("model_gateway_profiles_changed")
         job: dict[str, Any] = {
             "id": str(uuid4()),
             "status": "queued",
@@ -198,9 +261,10 @@ class ScreeningService:
             "coverage": [],
             "results": [],
             "error_code": None,
-            "model": self.model_settings().ai_gateway_model,
+            "model": settings.ai_gateway_model,
             "prompt_version": PROMPT_VERSION,
             "account_email": account["email_address"],
+            "account_scope": mailbox_scope(account),
         }
         self.store.save_job(job)
         self._launch(job["id"])
@@ -219,7 +283,10 @@ class ScreeningService:
         if not job:
             raise ScreeningError("screening_job_not_found")
         account = self.store.config("account")
-        if not account or job["account_email"] != account["email_address"]:
+        if (
+            not account
+            or job["account_email"].casefold() != account["email_address"].casefold()
+        ):
             raise ScreeningError("screening_account_changed")
         # A new run preserves the original result history even if rescanning fails.
         # Content/model caches reuse successful work with matching inputs.
@@ -276,7 +343,7 @@ class ScreeningService:
             raise ScreeningError("mailbox_not_connected")
         credential = self.credential(account)
         reader = self.reader(account)
-        settings = self.model_settings()
+        settings = self.model_settings("screening")
         criteria = Criteria.model_validate(job["criteria"])
         job.update(status="running", error_code=None, coverage=[])
         job["progress"] = {
@@ -351,6 +418,7 @@ class ScreeningService:
             ]
             key = cache_key(
                 "headers",
+                cache_identity(account),
                 PROMPT_VERSION,
                 settings.ai_gateway_url,
                 settings.ai_gateway_model,
@@ -394,13 +462,15 @@ class ScreeningService:
         for header in candidates:
             header["message_cache_key"] = cache_key(
                 "message",
-                account["email_address"],
+                cache_identity(account),
                 header["folder"],
                 header["validity"],
                 header["uid"],
             )
         pending_messages = [
-            h for h in candidates if self.store.cached(h["message_cache_key"]) is None
+            h
+            for h in candidates
+            if needs_parse(self, self.store.cached(h["message_cache_key"]))
         ]
         fetched = len(candidates) - len(pending_messages)
         for folder in criteria.folders:
@@ -429,7 +499,7 @@ class ScreeningService:
                         )
                     else:
                         extracted: dict[str, Any] = await asyncio.to_thread(
-                            extract_message, body.raw_message
+                            parse_mail, self, body.raw_message, cache_identity(account)
                         )
                         self.store.cache(header["message_cache_key"], extracted)
                     fetched += 1
@@ -484,6 +554,7 @@ class ScreeningService:
                     self._check_cancel(job)
                     assessment_key = cache_key(
                         "assessment",
+                        cache_identity(account),
                         PROMPT_VERSION,
                         settings.ai_gateway_url,
                         settings.ai_gateway_model,

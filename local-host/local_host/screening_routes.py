@@ -17,6 +17,7 @@ from mailhub.resumes.screening import Criteria
 from local_host.gateway_profiles import gateway_routes
 from local_host.resume_screening import ScreeningError, ScreeningService
 from local_host.mail_chat import WorkspaceMailChat
+from local_host.mail_actions import apply_steps
 from local_host.mailbox_view import MailboxIndex, mailbox_routes
 from local_host.selected_mail import MailSelection
 from local_host.mail_outbox import MailOutbox
@@ -121,6 +122,8 @@ class SendMailBody(BaseModel):
 
 class UpdateMailBody(SendMailBody):
     to: list[str] = Field(max_length=10)
+    cc: list[str] | None = Field(default=None, max_length=10)
+    bcc: list[str] | None = Field(default=None, max_length=10)
     subject: str = Field(max_length=300)
     body_text: str = Field(max_length=20000)
 
@@ -137,6 +140,7 @@ def build_screening_routes(
     router = APIRouter(prefix=prefix)
     organizer = organizer or Organizer(service)
     index = MailboxIndex(service)
+    service.mailbox = index
     chat = ScreeningChat(
         service,
         WorkspaceMailChat(service, outbox, personal),
@@ -177,6 +181,9 @@ def build_screening_routes(
             if code
             in {
                 "screening_job_active",
+                "screening_account_changed",
+                "outbox_busy",
+                "project_sync_active",
                 "mail_outbox_revision_conflict",
                 "mail_outbox_not_editable",
                 "mail_outbox_not_sendable",
@@ -238,20 +245,35 @@ def build_screening_routes(
     async def status() -> dict[str, Any]:
         return {**service.status(), "assistant_available": personal is not None}
 
+    def require_switch_idle() -> None:
+        chat.require_idle()
+        if any(record["status"] == "sending" for record in outbox.list()):
+            raise ScreeningError("outbox_busy")
+        if organizer.task and not organizer.task.done():
+            raise ScreeningError("organize_busy")
+        if projects and projects.tracker.live_key:
+            raise ScreeningError("project_sync_active")
+
     @router.post("/connect", dependencies=[Depends(session)])
     async def connect(body: ConnectBody) -> dict[str, Any]:
-        if any(record["status"] == "sending" for record in outbox.list()):
-            raise HTTPException(409, detail={"code": "outbox_busy"})
         try:
-            chat.require_idle()
+            require_switch_idle()
             chat.conversations.current()
-            return await service.connect(body.email_address, body.authorization_code)
+            return await service.connect(
+                body.email_address,
+                body.authorization_code,
+                before_switch=require_switch_idle,
+            )
         except Exception as exc:
             raise failure(exc) from None
 
     def require_gateway_idle() -> None:
+        if chat._lock.locked():
+            raise failure(ScreeningError("chat_busy"))
         if projects:
             projects.require_idle()
+            if projects.tracker.live_key:
+                raise failure(ScreeningError("project_sync_active"))
         if service.active_id():
             raise failure(ScreeningError("screening_job_active"))
 
@@ -311,6 +333,36 @@ def build_screening_routes(
         except Exception as exc:
             raise failure(exc) from None
 
+    @router.post("/chat/plan/{message_id}/{action}", dependencies=[Depends(session)])
+    async def plan(
+        message_id: str, action: Literal["apply", "dismiss"]
+    ) -> dict[str, Any]:
+        try:
+            return apply_steps(chat, message_id, action == "dismiss")
+        except Exception as exc:
+            raise failure(exc) from None
+
+    @router.post("/chat/review/{request_id}/{action}", dependencies=[Depends(session)])
+    async def review_status(
+        request_id: str, action: Literal["status", "cancel"]
+    ) -> dict[str, Any]:
+        progress = chat.progress
+        task = chat.review_task
+        if (
+            not task
+            or task.done()
+            or progress.get("id") != request_id
+            or progress["key"] != chat.conversations.key()
+        ):
+            return {"running": False}
+        if action == "cancel":
+            progress["cancelled"] = True
+            task.cancel()
+        return {
+            "running": True,
+            **{k: progress.get(k) for k in ("stage", "done", "total")},
+        }
+
     if personal:
 
         @router.post("/assistant/interest", dependencies=[Depends(session)])
@@ -351,7 +403,9 @@ def build_screening_routes(
     )
     async def organization_message(job_id: str, result_id: str) -> dict[str, Any]:
         try:
-            return await present_message(await organizer.original(job_id, result_id))
+            return await present_message(
+                await organizer.original(job_id, result_id), service=service
+            )
         except Exception as exc:
             raise failure(exc) from None
 
@@ -382,11 +436,24 @@ def build_screening_routes(
         except Exception as exc:
             raise failure(exc) from None
 
+    @router.get("/outbox/{outbox_id}/source", dependencies=[Depends(session)])
+    async def source(outbox_id: str) -> dict[str, Any]:
+        try:
+            return await present_message(outbox.source_raw(outbox_id), service=service)
+        except Exception as exc:
+            raise failure(exc) from None
+
     @router.patch("/outbox/{outbox_id}", dependencies=[Depends(session)])
     async def update_outgoing(outbox_id: str, body: UpdateMailBody) -> dict[str, Any]:
         try:
             record = outbox.update(
-                outbox_id, body.revision, body.to, body.subject, body.body_text
+                outbox_id,
+                body.revision,
+                body.to,
+                body.subject,
+                body.body_text,
+                cc=body.cc,
+                bcc=body.bcc,
             )
             chat.select_mail(record)
             return record

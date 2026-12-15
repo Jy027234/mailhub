@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Header, Response, Request
+from fastapi import APIRouter, Header, Response, Request, Query
 from mailhub.projects import Period, ProjectSpec
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -30,6 +30,11 @@ class TrackingScope(Input):
 
 class TrackingSetting(TrackingScope):
     enabled: bool
+
+
+class CalendarImport(TrackingScope):
+    text: str = Field(min_length=1, max_length=524288)
+    revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 def checked_date(value: str | None) -> str | None:
@@ -135,6 +140,12 @@ def project_routes(inbox: ProjectInbox) -> APIRouter:
         )
         return {"saved": True}
 
+    @router.post("/discovery/calendar-import")
+    async def calendar_import(body: CalendarImport) -> dict[str, Any]:
+        from local_host.calendar_import import import_calendar
+
+        return import_calendar(inbox.tracker, body.scope, body.text, body.revision)
+
     @router.post("/connect")
     async def connect(body: Connection) -> dict[str, bool]:
         await inbox.connect(
@@ -179,7 +190,11 @@ def project_routes(inbox: ProjectInbox) -> APIRouter:
 
     @router.get("/{code}/sources/{source}")
     async def message(code: str, source: int) -> dict[str, Any]:
-        return await present_message(await project_original(inbox, code, source))
+        return await present_message(
+            await project_original(inbox, code, source),
+            service=inbox.workspace,
+            scope="" if code == "discovery" else "project:" + inbox.account()["scope"],
+        )
 
     @router.get("/{code}/sources/{source}/raw")
     async def raw(code: str, source: int) -> Response:
@@ -234,6 +249,30 @@ def platform_projects(inbox: ProjectInbox) -> APIRouter:
         subject = identify(x_mailhub_tenant, x_mailhub_subject)
         return {"data": inbox.report(code, period, subject)}
 
+    @router.get("/{code}/events")
+    async def events(
+        code: str,
+        x_mailhub_tenant: str = Header(),
+        x_mailhub_subject: str = Header(),
+        after: int = Query(default=0, ge=0, lt=2**63),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        """Incremental invalidations. Consumers pull the authorized report for content."""
+        subject = identify(x_mailhub_tenant, x_mailhub_subject)
+        account = inbox.account()
+        project = inbox.specs(account).get(code)
+        if not project or not project.allows(subject):
+            raise ProjectError("project_not_found", 404)
+        return {
+            "data": inbox.store.activity(
+                account["scope"],
+                code,
+                after,
+                limit,
+                project.allows(subject, review=True),
+            )
+        }
+
     # These two operations are for a human review UI on the trusted host. They
     # are deliberately not registered as Agentctl capabilities.
     @router.post("/{code}/review")
@@ -269,6 +308,10 @@ def platform_projects(inbox: ProjectInbox) -> APIRouter:
         ):
             raise ProjectError("project_not_found", 404)
         raw = inbox.store.source(account["scope"], source, code)[0]
-        return {"data": await present_message(raw)}
+        return {
+            "data": await present_message(
+                raw, service=inbox.workspace, scope="project:" + account["scope"]
+            )
+        }
 
     return router

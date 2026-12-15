@@ -297,6 +297,9 @@ async def test_related_cid_images_are_returned_as_bounded_raster_data_uris(
         "logo@example.test": f"data:image/png;base64,{encoded_image.decode('ascii')}"
     }
     assert "vector@example.test" not in detail["inline_images"]
+    assert any(
+        a.get("inline") and a["mime"] == "image/png" for a in detail["attachments"]
+    )
 
 
 @pytest.mark.asyncio
@@ -482,9 +485,9 @@ async def test_changed_account_and_missing_credential_fail_before_reader_access(
 
     account["email_address"] = "different@example.test"
     service.store.set_config("account", account)
-    with pytest.raises(ScreeningError, match="screening_account_changed"):
+    with pytest.raises(ScreeningError, match="screening_job_not_found"):
         await raw_mail(service, "job-1", "result-1")
-    with pytest.raises(ScreeningError, match="screening_account_changed"):
+    with pytest.raises(ScreeningError, match="screening_job_not_found"):
         await read_mail(service, "job-1", "result-1")
 
     account["email_address"] = "screening@example.test"
@@ -510,3 +513,58 @@ async def test_uidvalidity_from_saved_coverage_is_checked_and_changed_source_is_
         await raw_mail(service, "job-1", "result-1")
 
     assert reader.calls == [("INBOX", "77", 101, 25 * 1024 * 1024)]
+
+
+async def test_verified_reconnect_keeps_workspace_but_isolates_other_mailboxes(
+    screening: ScreeningService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from local_host import resume_screening
+    from local_host.personal import Personal
+    from local_host.project_tracking import discovery_key
+    from local_host.screening_chat import ScreeningChat
+
+    service = screening
+    store = service.store
+    _save_job(service)
+    account = store.config("account")
+    assert account
+    chat = ScreeningChat(service)
+    personal = Personal(service, None)
+
+    def keys():
+        return (
+            chat.conversations.key(),
+            personal.key(),
+            discovery_key(store.config("account")),
+        )
+
+    original = keys()
+    store.set_config(original[1], {"paused": True})
+
+    def list_folders(auth):
+        if auth["password"] == "bad":
+            raise RuntimeError("invalid")
+        return [SimpleNamespace(name="INBOX", folder_ref="INBOX", selectable=True)]
+
+    monkeypatch.setattr(
+        service, "reader", lambda a: SimpleNamespace(list_folders=list_folders)
+    )
+    monkeypatch.setattr(
+        resume_screening, "imap_endpoint", lambda *args: ("imap.example.test", 993)
+    )
+    with pytest.raises(RuntimeError, match="invalid"):
+        await service.connect(account["email_address"], "bad")
+    assert store.config("account") == account
+    await service.connect(account["email_address"], "rotated")
+    assert keys() == original
+    assert service.credential(store.config("account"))["password"] == "rotated"
+    await service.connect("other@example.test", "another")
+    assert all(a != b for a, b in zip(keys(), original, strict=True))
+    assert store.jobs() == [] and store.job("job-1") is None
+    assert chat._current_job({"messages": []}, {"job_id": "job-1"}) == (None, None)
+    with pytest.raises(ScreeningError, match="screening_job_not_found"):
+        service.cancel("job-1")
+    await service.connect(account["email_address"], "rotated-again")
+    assert keys() == original and personal.state()["paused"]
+    assert store.jobs()[0]["id"] == "job-1"

@@ -38,6 +38,13 @@ class ProjectStore:
                 );
                 CREATE INDEX IF NOT EXISTS changes_by_project
                   ON project_changes(scope, project, seq);
+                CREATE TABLE IF NOT EXISTS project_activity (
+                    position INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL, project TEXT NOT NULL,
+                    approved INTEGER NOT NULL, payload BLOB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS activity_by_project
+                  ON project_activity(scope,project,position);
             """)
 
     def registered(self, scope: str, validity: str) -> set[int]:
@@ -174,6 +181,50 @@ class ProjectStore:
                         self.data.encode(event),
                     ),
                 )
+                self._append_activity(db, scope, project, event)
+
+    def _append_activity(
+        self, db: Any, scope: str, project: str, event: dict[str, Any]
+    ) -> None:
+        # Same transaction as the change. No body, address, quote or attachment.
+        payload = dict(
+            change=event["id"],
+            status=event["status"],
+            kind=event["kind"],
+            at=event.get("reviewed_at", event["created_at"]),
+            actor=event.get("reviewed_by"),
+        )
+        db.execute(
+            "INSERT INTO project_activity(scope,project,approved,payload) VALUES(?,?,?,?)",
+            (
+                scope,
+                project,
+                int(event["status"] == "approved"),
+                self.data.encode(payload),
+            ),
+        )
+
+    def activity(
+        self, scope: str, project: str, after: int, limit: int, reviewer: bool
+    ) -> dict[str, Any]:
+        with self.data.connect() as db:
+            rows = db.execute(
+                "SELECT position,payload FROM project_activity WHERE scope=? AND project=? "
+                "AND position>? AND (approved=1 OR ?=1) ORDER BY position LIMIT ?",
+                (scope, project, after, int(reviewer), limit + 1),
+            ).fetchall()
+        items = []
+        for pos, encrypted in rows[:limit]:
+            item = self.data.decode(encrypted)
+            if not reviewer:
+                item.pop("actor", None)
+                item.pop("change", None)
+            items.append(dict(cursor=pos, **item))
+        return dict(
+            items=items,
+            next_cursor=items[-1]["cursor"] if items else after,
+            has_more=len(rows) > limit,
+        )
 
     def review(
         self,
@@ -215,6 +266,7 @@ class ProjectStore:
                 "UPDATE project_changes SET payload=? WHERE id=?",
                 (self.data.encode(event), event_id),
             )
+            self._append_activity(db, scope, project, event)
 
     def counts(self, scope: str) -> dict[str, int]:
         with self.data.connect() as db:

@@ -19,7 +19,7 @@ from local_host.conversations import (
     describe,
     hidden_count,
 )
-from local_host.mail_chat import WorkspaceMailChat
+from local_host.mail_chat import WorkspaceMailChat, contains_blind_address
 from local_host.mailbox_view import MailboxIndex
 from local_host.selected_mail import MailSelection, review as review_selection
 from local_host.organizer import Organizer, wants_organization
@@ -90,7 +90,9 @@ class ChatMessage(TypedDict):
     project_query: NotRequired[bool]
     tracking_scope: NotRequired[str]
     mail_scope: NotRequired[str]
-    mail_sources: NotRequired[list[dict[str, str]]]
+    mail_sources: NotRequired[list[dict[str, Any]]]
+    steps: NotRequired[list[dict[str, Any]]]
+    resolution: NotRequired[str]
 
 
 class ScreeningChatError(RuntimeError):
@@ -118,6 +120,8 @@ class ScreeningChat:
         self.organizer = organizer
         self.personal = personal
         self._lock = asyncio.Lock()
+        self.progress: dict[str, Any] = {}
+        self.review_task: asyncio.Task[Any] | None = None
         self.conversations = Conversations(service.store)
 
     def require_idle(self) -> None:
@@ -204,11 +208,43 @@ class ScreeningChat:
             state = self._load_state()
             if conversation_id and state["thread_id"] != conversation_id:
                 raise ScreeningChatError("chat_thread_changed")
+            if contains_blind_address(message):
+                # The address belongs in the local envelope, never in model history.
+                state["messages"].append(
+                    self._new_message("user", "设置密送（地址已隐藏）")
+                )
+                self._append_and_save(
+                    state,
+                    self._new_message(
+                        "assistant",
+                        "请在右侧草稿的密送栏填写地址并核对。本次没有修改草稿或发信。",
+                    ),
+                )
+                return {
+                    "messages": self.history(),
+                    "job": None,
+                    "view": state.get("last_view") or "outbox",
+                }
             if selection_request:
                 # Explicit source focus takes precedence over old jobs, drafts and project references.
-                answer, draft_record, links = await review_selection(
-                    self, selection_request, message, state
+                self.progress = dict(id=selection_request.request_id, key=state["_key"])
+                self.review_task = asyncio.create_task(
+                    review_selection(self, selection_request, message, state)
                 )
+                try:
+                    answer, draft_record, links = await self.review_task
+                    steps = self.progress.get("steps", [])
+                except asyncio.CancelledError:
+                    if not self.progress.get("cancelled"):
+                        raise
+                    return {
+                        "messages": self.history(),
+                        "frontdesk": "cancelled",
+                        "job": None,
+                    }
+                finally:
+                    self.review_task = None
+                    self.progress = {}
                 state["last_view"] = (
                     "outbox"
                     if draft_record
@@ -225,6 +261,8 @@ class ScreeningChat:
                 focused_reply["content"] = answer[:12000]
                 if links:
                     focused_reply["mail_sources"] = links
+                if steps:
+                    focused_reply["steps"] = steps
                 for entry in (user, focused_reply):
                     entry["mail_scope"] = selection_request.scope
                     entry["project_query"] = True
@@ -240,13 +278,13 @@ class ScreeningChat:
             route = None
             if (context or {}).get("scope") and (
                 not self.personal
-                or not self.service.model_settings().ai_gateway_enabled
+                or not self.service.model_settings("chat").ai_gateway_enabled
             ):
                 raise ScreeningChatError("model_gateway_unconfigured")
             if (
                 self.personal
                 and self.service.store.config("account")
-                and self.service.model_settings().ai_gateway_enabled
+                and self.service.model_settings("chat").ai_gateway_enabled
             ):
                 from local_host.frontdesk import decide, explain
 
@@ -255,6 +293,7 @@ class ScreeningChat:
                     {"role": m["role"], "text": m["content"][:900]}
                     for m in state["messages"][-12:]
                     if m["created_at"] > session.get("recall_after", "")
+                    and not contains_blind_address(m["content"])
                 ]
                 groups = self.personal.groups()
                 brief = dict(
@@ -311,7 +350,7 @@ class ScreeningChat:
                         items=[(m["group"], m["summary"]) for m in org["items"][:18]],
                     )
                 route, answer = await decide(
-                    self.service.model_settings(), message, brief
+                    self.service.model_settings("chat"), message, brief
                 )
                 if (
                     state["_key"] != self.conversations.key()
@@ -422,7 +461,9 @@ class ScreeningChat:
                         if not r["dismissed"]
                     ][:10]
 
-                    reply = await explain(self.service.model_settings(), message, brief)
+                    reply = await explain(
+                        self.service.model_settings("chat"), message, brief
+                    )
                     if (
                         state["_key"] != self.conversations.key()
                         or session["version"] != self.personal.state()["version"]
@@ -518,7 +559,10 @@ class ScreeningChat:
             job, job_summary = self._current_job(state, context)
             # Never feed project report history into recruiting or outgoing mail prompts.
             other_messages = [
-                m for m in state["messages"] if not m.get("project_query")
+                m
+                for m in state["messages"]
+                if not m.get("project_query")
+                and not contains_blind_address(m["content"])
             ]
             if self.mail and route in (None, "mail"):
                 response = await self.mail.handle(
@@ -533,7 +577,6 @@ class ScreeningChat:
                         message,
                         cast(list[dict[str, Any]], other_messages),
                         recipients=[],
-                        send=False,
                     )
                 if response is not None:
                     record = response.get("outbox")
@@ -543,8 +586,8 @@ class ScreeningChat:
                         else response.get("outbox_id")
                     )
                     state["last_view"] = "outbox"
-                    if outbox_id:
-                        state["last_outbox_id"] = outbox_id
+                    # Never reuse a prior draft after a failed/ambiguous request.
+                    state["last_outbox_id"] = outbox_id
                     assistant = self._new_message(
                         "assistant", response["reply"], outbox_id=outbox_id
                     )
@@ -586,7 +629,7 @@ class ScreeningChat:
             )
             try:
                 output = await call_structured_model(
-                    self.service.model_settings(),
+                    self.service.model_settings("chat"),
                     system_prompt=_SYSTEM_PROMPT,
                     payload=payload,
                     max_tokens=900,
@@ -943,6 +986,10 @@ class ScreeningChat:
                     record["mail_scope"] = item["mail_scope"]
                     if item.get("mail_sources"):
                         record["mail_sources"] = item["mail_sources"]
+                    if item.get("steps"):
+                        record["steps"] = item["steps"]
+                        if item.get("resolution"):
+                            record["resolution"] = item["resolution"]
                 if item.get("project_query") is True:
                     record["project_query"] = True
                 if item.get("tracking_scope"):
@@ -1072,6 +1119,9 @@ class ScreeningChat:
                 None,
             )
         job = self.service.store.job(job_id) if job_id else None
+        if not job and (context or {}).get("job_id"):
+            # Never substitute another account's latest job for an explicit selection.
+            return None, None
         if not job and not state.get("isolated"):
             jobs = self.service.store.jobs()
             job = jobs[0] if jobs and isinstance(jobs[0], dict) else None

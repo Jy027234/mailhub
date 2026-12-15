@@ -6,7 +6,7 @@ import io
 import logging
 import re
 import zipfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from email import policy
 from email.parser import BytesParser
@@ -24,6 +24,7 @@ MAX_EXCEL_BYTES = 8 * 1024 * 1024
 MAX_EXCEL_SHEETS = 32
 MAX_EXCEL_ROWS = 10_000
 MAX_EXCEL_COLUMNS = 256
+AttachmentReader = Callable[[str, str, bytes], dict[str, Any] | None]
 
 
 class _HTMLTextParser(HTMLParser):
@@ -722,7 +723,9 @@ def _legacy_doc(data: bytes, filename: str, issues: list[str]) -> tuple[str, str
     return "", "unsupported"
 
 
-def _extract_attachment(part: Any, issues: list[str]) -> dict[str, str]:
+def _extract_attachment(
+    part: Any, issues: list[str], reader: AttachmentReader | None = None
+) -> dict[str, Any]:
     name = _safe_filename(part)
     try:
         mime = part.get_content_type().lower()
@@ -732,6 +735,18 @@ def _extract_attachment(part: Any, issues: list[str]) -> dict[str, str]:
     data = _part_bytes(part)
     text = ""
     status = "unsupported"
+
+    if reader and mime == "message/rfc822" and part.is_multipart():
+        # Standard RFC822 attachments are parsed as a list, not a decoded byte string.
+        children = part.get_payload()
+        if isinstance(children, list) and len(children) == 1:
+            data = children[0].as_bytes(policy=policy.default)
+    if reader and data:
+        result = reader(name, mime, data)
+        if result is not None:
+            if result.get("status") != "extracted":
+                _add_issue(issues, "attachment_partial")
+            return {**result, "name": name, "mime": mime}
 
     if mime == "application/pdf" or extension == "pdf":
         text, status = _extract_pdf(data, issues)
@@ -784,7 +799,7 @@ def _header_value(message: Any, name: str, issues: list[str]) -> str:
     return text
 
 
-def extract_message(raw: bytes) -> dict[str, Any]:
+def extract_message(raw: bytes, *, reader: AttachmentReader | None = None) -> dict[str, Any]:
     """Extract message metadata, body text, and attachment text without writing files."""
     issues: list[str] = []
     if not isinstance(raw, (bytes, bytearray)):
@@ -801,7 +816,7 @@ def extract_message(raw: bytes) -> dict[str, Any]:
         _add_issue(issues, "message_parse_failed")
         return _empty_message(issues)
 
-    return extract_parsed_message(message, issues=issues)
+    return extract_parsed_message(message, issues=issues, reader=reader)
 
 
 def _empty_message(issues: list[str]) -> dict[str, Any]:
@@ -817,7 +832,11 @@ def _empty_message(issues: list[str]) -> dict[str, Any]:
 
 
 def extract_parsed_message(
-    message: Any, *, issues: list[str] | None = None, preserve_plain: bool = False
+    message: Any,
+    *,
+    issues: list[str] | None = None,
+    preserve_plain: bool = False,
+    reader: AttachmentReader | None = None,
 ) -> dict[str, Any]:
     """Use a parsed message directly when the transport also needs envelope headers."""
     if issues is None:
@@ -839,7 +858,13 @@ def extract_parsed_message(
 
     try:
         for part in _walk_parts(message):
-            result["attachments"].append(_extract_attachment(part, issues))
+            item = _extract_attachment(part, issues, reader)
+            if item["mime"].startswith("image/") and (
+                part.get_content_disposition() == "inline"
+                or (part.get_content_disposition() != "attachment" and part.get("Content-ID"))
+            ):
+                item["inline"] = True
+            result["attachments"].append(item)
     except Exception:
         _add_issue(issues, "message_attachment_scan_incomplete")
 

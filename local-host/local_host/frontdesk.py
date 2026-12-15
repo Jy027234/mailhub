@@ -15,6 +15,8 @@ from local_host.resume_screening import ScreeningError
 from local_host.resume_screening import TENANT
 
 TOOLS = {
+    "mail_review": "用户已打开或选中邮件 selected_mail 时，核对、分析、分组对比、总结其中正文或附件。仅提取结论，不修改项目。",
+    "mail_plan": "基于 selected_mail 生成可审阅的多步计划，包括更新项目、建立待办、日历日程或提醒，也可同时生成回复草稿。只产生建议和本机草稿，不发信。用户只要求总结时用 mail_review。",
     "followup": "当存在选中的个人项目或邮件 selected_project 时，核对该项目的具体往来、追问进展、检查是否回复、按条件起草跟进邮件。只能查证和生成草稿。",
     "organize": "查找、筛选、分析、汇总、分类邮箱中的邮件，支持接续修改范围和条件。对已有整理结果追问可直接用上下文回答。",
     "projects": "打开项目汇总、专用邮箱、日历、项目周报、待办，或查询特定项目状态。可直接在 message 结合项目事实回答。",

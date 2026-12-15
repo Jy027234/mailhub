@@ -14,8 +14,9 @@ from email.utils import getaddresses
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from mailhub.projects import BUSINESS_TZ
+from local_host.screening_store import cache_identity
 from local_host.ai import call_structured_model
 from local_host.organizer import protected
 from local_host.project_discovery import PRIVATE, FOOTER
@@ -28,6 +29,7 @@ from local_host.screening_mail import (
 )
 
 Kind = Literal["identity", "role", "focus", "style", "preference", "relationship"]
+Ownership = Literal["owner", "observer", "unknown"]
 
 
 class Change(BaseModel):
@@ -42,6 +44,7 @@ class Change(BaseModel):
         "subscribe",
         "unsubscribe",
         "channel",
+        "delivery",
         "read_news",
         "save",
         "accept",
@@ -72,6 +75,8 @@ class Change(BaseModel):
     kind: Kind = "preference"
     text: str = Field(default="", max_length=500)
     project: str = Field(default="", max_length=80)
+    ownership: Ownership | None = None
+    risks_only: StrictBool | None = None
 
 
 class Proposal(BaseModel):
@@ -79,7 +84,7 @@ class Proposal(BaseModel):
     question: str = Field(default="", max_length=180)
     quote: str = Field(default="", max_length=500)
     risks_only: bool = False
-    ownership: Literal["owner", "observer", "unknown"] = "unknown"
+    ownership: Ownership = "unknown"
     kind: Kind
     text: str = Field(min_length=1, max_length=500)
     project: str = ""
@@ -188,14 +193,14 @@ class Personal:
             try:
                 if self.tracker.dashboard().get("tracking", {}).get("enabled"):
                     await notify(self, now())
-                    if self.service.model_settings().ai_gateway_enabled:
+                    if self.service.model_settings("analysis").ai_gateway_enabled:
                         await learn_updates(self, now())
                 await self.refresh()
                 if self.store.config("account") and not self.lock.locked():
                     state = self.state()
                     if (
                         self.tracker.dashboard().get("tracking", {}).get("enabled")
-                        and self.service.model_settings().ai_gateway_enabled
+                        and self.service.model_settings("analysis").ai_gateway_enabled
                     ):
                         from local_host.workday import generate
 
@@ -221,7 +226,7 @@ class Personal:
         if not account.get("credential_ref"):
             raise ScreeningError("mailbox_credential_unavailable")
         return "personal:" + cache_key(
-            account["credential_ref"],
+            account.get("workspace_ref") or account["credential_ref"],
             account["email_address"].casefold(),
             account["imap_host"],
         )
@@ -295,6 +300,7 @@ class Personal:
                     project=groups.get(m["project"], ""),
                     confidence=m.get("confidence", "high"),
                     ownership=m.get("ownership", "unknown"),
+                    risks_only=m["kind"] == "role" and m.get("risks_only", False),
                 )
             )
         facts = buckets["已确认"]
@@ -319,14 +325,34 @@ class Personal:
             include_ontology=False,
         )["user"]
 
-    def style(self):
+    def style(self, recipients=()):
         prefs = self.context().get("preferences", {})
+        matched = self.correspondent_styles(recipients)
         return [
-            ("仅用于" + x["project"] + "相关邮件 · " if x.get("project") else "")
+            ("与此收件人有往来依据 · " if x["id"] in matched else "")
+            + ("仅用于" + x["project"] + "相关邮件 · " if x.get("project") else "")
             + x["value"]
             for x in prefs.get("confirmed", []) + prefs.get("learned", [])
             if x["kind"] == "style"
         ]
+
+    def correspondent_styles(self, recipients):
+        """Match only locally, never give the model an address book."""
+        if not recipients:
+            return set()
+        state = self.state()
+        if state["temporary"] or state["paused"]:
+            return set()
+        key = self.key()
+        targets = {
+            cache_key(key, addr.strip().casefold()) for addr in recipients if addr
+        }
+        return {
+            m["id"]
+            for m in state["items"]
+            if m["kind"] == "style"
+            and targets.intersection(m.get("correspondents", ()))
+        }
 
     def dashboard(self):
         import agentctl
@@ -335,10 +361,15 @@ class Personal:
         state = self.state()
         groups = self.groups()
         scope = self.key()[9:25]
-        today = now().date()
+        current = now()
+        today = current.date()
         sources = {g["id"]: {s["id"] for s in g["sources"]} for g in groups}
         items = [
-            dict(m, availability=self.availability(m, sources)) for m in state["items"]
+            dict(
+                {k: v for k, v in m.items() if k != "correspondents"},
+                availability=self.availability(m, sources),
+            )
+            for m in state["items"]
         ]
         reminders = []
         projects = []
@@ -351,7 +382,7 @@ class Personal:
             and not state["temporary"]
         }
         levels = {}
-        if risk_projects and state.get("brief"):
+        if not state["temporary"] and state.get("brief"):
             from local_host.workday import version
 
             if state["brief"].get("tag") == version(self, groups):
@@ -392,6 +423,14 @@ class Personal:
                 ):
                     continue
                 uid = cache_key(g["id"], t["id"], t["due"], t["text"])[:24]
+                mark = (
+                    state.get("marks", {}).get(t["id"])
+                    if not state["temporary"]
+                    else None
+                )
+                snooze = state.get("snoozed", {}).get(uid, "")
+                if snooze <= current.isoformat():
+                    snooze = ""
                 reminders.append(
                     dict(
                         id=uid,
@@ -402,9 +441,11 @@ class Personal:
                         source=t["source"],
                         task=t["id"],
                         group=g["id"],
-                        snooze=state.get("snoozed", {}).get(uid, ""),
-                        dismissed=uid in state["dismissed"]
-                        or state.get("snoozed", {}).get(uid, "") > now().isoformat(),
+                        high=mark == "pin"
+                        or (mark != "lower" and levels.get(t["id"]) == "high"),
+                        overdue=not t["estimated"] and t["due"] < today.isoformat(),
+                        snooze=snooze,
+                        dismissed=uid in state["dismissed"] or bool(snooze),
                         role=" · ".join(
                             ("关注 · " if r["kind"] == "focus" else "") + r["text"]
                             for r in roles
@@ -412,6 +453,9 @@ class Personal:
                     )
                 )
         reminders.sort(key=lambda r: (r["dismissed"], not r["role"], r["due"]))
+        notification = self.store.config(self.key() + "/notification")
+        if notification:
+            notification = {k: v for k, v in notification.items() if k != "seen"}
         return {
             **{
                 k: v
@@ -428,7 +472,7 @@ class Personal:
             },
             "items": items,
             "tracking_scope": self.tracker.dashboard().get("tracking", {}).get("scope"),
-            "notification": self.store.config(self.key() + "/notification"),
+            "notification": notification,
             "channels": channels(),
             "research_available": bool(
                 os.getenv("MAILHUB_RESEARCH_FEEDS")
@@ -605,7 +649,7 @@ class Personal:
         if state["paused"] or state["temporary"]:
             return "学习已暂停或处于临时模式，没有保存这条信息。"
         data = await call_structured_model(
-            self.service.model_settings(),
+            self.service.model_settings("analysis"),
             system_prompt=REMEMBER,
             payload=dict(
                 request=message,
@@ -643,6 +687,7 @@ class Personal:
         activity = self.activity()
         groups = []
         samples = []
+        correspondents = {}
         allowed = {}
         for g in self.groups():
             rows = []
@@ -651,7 +696,9 @@ class Personal:
                 ref = archive["sources"].get(s["id"])
                 if not ref:
                     continue
-                raw = _cached_raw(self.service, _raw_cache_key(address, **ref))
+                raw = _cached_raw(
+                    self.service, _raw_cache_key(cache_identity(account), **ref)
+                )
                 if not raw:
                     continue
                 relation, name = envelope(raw, address)
@@ -664,7 +711,9 @@ class Personal:
                     ):
                         continue
                     parsed = await _extract_cached_or_raw(
-                        self.service, _parsed_cache_key(address, **ref), raw
+                        self.service,
+                        _parsed_cache_key(cache_identity(account), **ref),
+                        raw,
                     )
                     from mailhub.projects import QUOTED
 
@@ -673,6 +722,14 @@ class Personal:
                     )[0].strip()
                     if len(body) < 12 or protected(body):
                         continue
+                    head = BytesHeaderParser(policy=default).parsebytes(raw)
+                    targets = {
+                        addr.casefold()
+                        for _, addr in getaddresses(head.get_all("to", []))
+                        if addr and addr.casefold() != address.casefold()
+                    }
+                    if len(targets) == 1:
+                        correspondents[s["id"]] = cache_key(state_key, targets.pop())
                     samples.append(
                         dict(
                             id=s["id"],
@@ -726,7 +783,7 @@ class Personal:
             }
         )
         data = await call_structured_model(
-            self.service.model_settings(),
+            self.service.model_settings("analysis"),
             system_prompt=STYLE if style else ANALYZE,
             payload=payload,
             max_tokens=5500,
@@ -764,7 +821,21 @@ class Personal:
             if m["origin"] == origin and not m["confirmed"] and not m.get("disabled")
         ]
         state["items"] = [m for m in state["items"] if m not in previous]
-        return self.suggest(state, suggestions, origin, allowed, previous=previous)
+        added = self.suggest(state, suggestions, origin, allowed, previous=previous)
+        if style:
+            for item in state["items"]:
+                if (
+                    item["origin"] == origin
+                    and not item["confirmed"]
+                    and not item.get("disabled")
+                ):
+                    counts = Counter(
+                        correspondents[i]
+                        for i in item["evidence"]
+                        if i in correspondents
+                    )
+                    item["correspondents"] = [k for k, n in counts.items() if n >= 2]
+        return added
 
     async def change(self, c: Change):
         key = self.key()
@@ -794,6 +865,14 @@ class Personal:
             if c.id:
                 state["items"] = [m for m in state["items"] if m["replaces"] != c.id]
             if action == "save":
+                # Older clients omit role settings. Never transfer them to another project.
+                previous_role = (
+                    selected
+                    if selected
+                    and selected["kind"] == "role"
+                    and selected["project"] == c.project
+                    else {}
+                )
                 selected = dict(
                     id=c.id or uuid4().hex,
                     kind=c.kind,
@@ -806,6 +885,14 @@ class Personal:
                     reason="",
                     replaces="",
                 )
+                if c.kind == "role" and c.project:
+                    selected.update(
+                        ownership=c.ownership
+                        or previous_role.get("ownership", "unknown"),
+                        risks_only=c.risks_only
+                        if c.risks_only is not None
+                        else previous_role.get("risks_only", False),
+                    )
             if selected and action != "forget" and selected["text"] != "申请遗忘":
                 selected.update(
                     confirmed=True,
@@ -828,6 +915,17 @@ class Personal:
             if c.id and c.id not in channels():
                 raise ScreeningError("chat_action_invalid")
             state["channel"] = c.id
+            if not c.id:
+                state.pop("delivery", None)
+        elif action == "delivery":
+            if not state.get("channel") or c.id not in (
+                "daily",
+                "urgent",
+                "overdue",
+                "both",
+            ):
+                raise ScreeningError("chat_action_invalid")
+            state["delivery"] = c.id
         elif action in ("auto_style", "manual_style"):
             state["auto_style"] = action == "auto_style"
         elif action in ("subscribe", "unsubscribe"):
@@ -892,7 +990,10 @@ class Personal:
                     from local_host.project_research import gather
 
                     records = await gather(
-                        self.service.model_settings(), self.groups(), c.project, c.text
+                        self.service.model_settings("analysis"),
+                        self.groups(),
+                        c.project,
+                        c.text,
                     )
                     state.setdefault("research_status", {})[c.project] = dict(
                         day=str(now().date()), result="已更新"

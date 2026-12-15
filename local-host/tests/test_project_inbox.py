@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +10,8 @@ from typing import Any
 import httpx
 import pytest
 from mailhub.connectors.imap_inventory import MessageBody
-from mailhub.projects import ProjectSpec, build_report
+from mailhub.projects import BUSINESS_TZ, ProjectAgent, ProjectSpec, build_report
+from pydantic import ValidationError
 
 from local_host.ai import GatewayError
 from local_host.app import create_host_app
@@ -549,6 +550,25 @@ async def test_readonly_project_flow_and_scoped_reports(
         assert allowed.status_code == 200
         assert "quote" not in allowed.text and "client@example" not in allowed.text
         review_headers = {**headers, "X-MailHub-Subject": "review-P-17"}
+        activity = url + "/P-17/events"
+        assert (await client.get(activity)).status_code == 401
+        assert (
+            await client.get(url + "/P-18/events", headers=headers)
+        ).status_code == 404
+        feed = (await client.get(activity, headers=headers)).json()["data"]
+        assert feed["items"] and all(
+            i["status"] == "approved" and "actor" not in i for i in feed["items"]
+        )
+        assert not (
+            await client.get(
+                activity, params={"after": feed["next_cursor"]}, headers=headers
+            )
+        ).json()["data"]["items"]
+        audit = (
+            await client.get(activity, headers=review_headers, params={"limit": 1})
+        ).json()["data"]
+        assert audit["has_more"] and audit["items"][0]["status"] == "pending"
+        assert "quote" not in audit["items"][0]
         original = url + f"/P-17/sources/{source}"
         assert (await client.get(original, headers=headers)).status_code == 404
         assert (await client.get(original, headers=review_headers)).status_code == 200
@@ -685,3 +705,137 @@ async def test_scope_expansion_older_mail_and_attachment_only_evidence(
     assert final["pending"][0]["stale"]
     assert final["pending"][0]["source_part"] == 2
     assert "原计划18日交付" not in final["text"]
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"kinds": []},
+        {"kinds": ["risk", "risk"]},
+        {"kinds": ["send"]},
+        {"include_attachments": "false"},
+        {"responsibility": "X" * 301},
+        {"report_time": "24:00"},
+        {"cadence": "hour"},
+        {"auto_approve": True},
+    ],
+)
+def test_project_agent_rejects_invalid_scope_and_authority(
+    policy: dict[str, Any],
+) -> None:
+    with pytest.raises(ValidationError):
+        ProjectSpec.model_validate({"code": "P-17", "name": "设备", "agent": policy})
+
+
+def test_project_agent_reporting_windows_use_beijing_calendar() -> None:
+    friday = datetime(2026, 12, 18, 10, tzinfo=UTC)
+    weekly = ProjectAgent(cadence="week")
+    assert not ProjectAgent().report_due(friday, None)
+    assert not weekly.report_due(friday - timedelta(seconds=1), None)
+    assert weekly.report_due(friday, None)
+    assert weekly.report_due(friday + timedelta(days=2), None)
+    latest = {"date": "2026-12-18", "period": "week"}
+    assert not weekly.report_due(friday + timedelta(days=2), latest)
+    assert not weekly.report_due(friday + timedelta(days=3), latest)
+    assert weekly.report_due(friday + timedelta(days=7), latest)
+    daily = ProjectAgent(cadence="day", report_time="00:00")
+    latest = {"date": "2026-12-18", "period": "day"}
+    assert not daily.report_due(friday + timedelta(hours=5, minutes=59), latest)
+    assert daily.report_due(friday + timedelta(hours=6), latest)
+
+
+@pytest.mark.asyncio
+async def test_project_agent_limits_model_input_suggestions_and_scheduled_text(
+    settings: HostSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = LocalStores(settings.database_path, settings.encryption_secret)
+    stores.initialize()
+    workspace = ScreeningService(settings, stores)
+    workspace.initialize()
+    inbox = ProjectInbox(workspace)
+    inbox.store.initialize()
+    first = EmailMessage()
+    first["Subject"] = "P-17 交付"
+    first.set_content("请查收附件")
+    first.add_attachment("附件独有计划", filename="计划.txt")
+    reader = Reader([first.as_bytes()])
+    monkeypatch.setattr(workspace, "reader", lambda _: reader)
+    calls: list[dict[str, Any]] = []
+
+    async def analyze(
+        settings: Any, *, payload: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        calls.append(payload)
+        if len(calls) == 1:
+            return model_result("附件独有计划")
+        result = model_result(payload["subject_body_attachments"][1])
+        result["changes"].append(
+            {**result["changes"][0], "kind": "plan", "summary": "范围外的计划"}
+        )
+        return result
+
+    monkeypatch.setattr("local_host.project_inbox.call_structured_model", analyze)
+    await inbox.connect("projects@example.org", "testing", "imap.example.org", False)
+    base = ProjectSpec(code="P-17", name="设备", readers=["reader"])
+    inbox.configure(base)
+    inbox.configure(ProjectSpec(code="P-18", name="其他"))
+    inbox.start()
+    await inbox.task
+    assert "附件独有计划" in calls[0]["subject_body_attachments"][-1]
+    with pytest.raises(ProjectError, match="project_sensitive_responsibility"):
+        inbox.configure(
+            base.model_copy(
+                update={"agent": ProjectAgent(responsibility="密码=secret123")}
+            )
+        )
+    agent = ProjectAgent(
+        responsibility="只看交付风险",
+        kinds=["risk"],
+        include_attachments=False,
+        cadence="day",
+        report_time="00:00",
+    )
+    inbox.configure(base.model_copy(update={"agent": agent}))
+    inbox.configure(base)  # Older clients omit the agent while editing access.
+    account = inbox.account()
+    assert inbox.specs(account)["P-17"].agent == agent
+    second = EmailMessage()
+    second["Subject"] = "P-17 回复"
+    second.set_content("建议延期")
+    second.add_attachment("不应提供给模型", filename="说明.txt")
+    conflict = EmailMessage()
+    conflict["Subject"] = "P-17 往来"
+    conflict.set_content("建议延期")
+    conflict.add_attachment("另涉 P-18", filename="其他.txt")
+    reader.messages.extend(
+        [second.as_bytes(), conflict.as_bytes(), message(4, "P-18", "其他建议")]
+    )
+    inbox.start()
+    await inbox.task
+    assert len(calls) == 3
+    assert calls[1]["responsibility"] == "只看交付风险"
+    assert calls[1]["allowed_kinds"] == ["risk"]
+    assert calls[1]["subject_body_attachments"] == ["P-17 回复", "建议延期"]
+    assert not calls[1]["recent"]
+    assert not calls[2]["responsibility"] and not calls[2]["recent"]
+    dash = inbox.dashboard("P-17", "day")
+    assert dash["coverage"]["counts"]["ambiguous"] == 1
+    pending = dash["report"]["pending"]
+    assert [p["kind"] for p in pending] == ["plan", "risk"]
+    assert pending[0]["source_part"] == 2
+    inbox.review("P-17", pending[1]["id"], True, None)
+    approved = inbox.report("P-17", "all")["changes"][0]
+    now = datetime.fromisoformat(approved["reviewed_at"]).astimezone(BUSINESS_TZ)
+    inbox._scheduled_reports(account, now)
+    snapshot = inbox.dashboard("P-17", "week")["scheduled_report"]
+    assert set(snapshot) == {"period", "date", "text", "generated_at"}
+    assert snapshot["period"] == "day" and "建议延期" in snapshot["text"]
+    assert "附件独有计划" not in snapshot["text"] and "其他建议" not in snapshot["text"]
+    assert inbox.dashboard("P-18", "week")["scheduled_report"] is None
+    assert "只看交付风险" not in str(inbox.report("P-17", "day", "reader"))
+    inbox._scheduled_reports(account, now.replace(hour=23, minute=59, second=59))
+    assert inbox.dashboard("P-17", "day")["scheduled_report"] == snapshot
+    inbox.disconnect()
+    await inbox.connect("projects@example.org", "testing", "other.example.org", False)
+    inbox.configure(base)
+    assert inbox.dashboard("P-17", "day")["scheduled_report"] is None

@@ -51,6 +51,30 @@ def action(d, verb, **fields):
     )
 
 
+async def test_explicit_reminder_preferences_and_escalation_signals(
+    screening, monkeypatch
+):
+    monkeypatch.setenv("MAILHUB_WECOM_TOKEN", "dummy")
+    d = desk_for(screening)
+    with pytest.raises(ScreeningError, match="chat_action_invalid"):
+        await d.change(action(d, "delivery", id="both"))
+    await d.change(action(d, "channel", id="wecom"))
+    with pytest.raises(ScreeningError, match="chat_action_invalid"):
+        await d.change(action(d, "delivery", id="anything"))
+    assert (await d.change(action(d, "delivery", id="both")))["delivery"] == "both"
+    item = d.groups()[0]["tasks"][0]
+    item["due"] = "2020-01-01"
+    assert not d.dashboard()["reminders"][0]["overdue"]
+    item["estimated"] = False
+    row = (await d.change(action(d, "pin", id=item["id"])))["reminders"][0]
+    assert row["overdue"] and row["high"]
+    lowered = await d.change(action(d, "lower", id=item["id"]))
+    assert not lowered["reminders"][0]["high"]
+    assert "delivery" not in await d.change(action(d, "channel", id=""))
+    item["done"] = True
+    assert not d.dashboard()["reminders"]
+
+
 async def test_frontdesk_remembers_with_consent_and_applies_correction(
     screening, monkeypatch
 ):
@@ -280,6 +304,14 @@ async def test_automatic_learning_and_tentative_roles_are_not_assignments(screen
     assert not profile["confirmed"] and len(profile["tentative"]) == 1
     assert d.style() == ["简短直接"] and not d.dashboard()["reminders"][0]["role"]
     ref = profile["learned"][0]["id"]
+    state = d.state()
+    next(m for m in state["items"] if m["id"] == ref)["correspondents"] = [
+        personal.cache_key(d.key(), "contact@example.test")
+    ]
+    d.save(d.key(), state)
+    assert d.style(["Contact@example.test"]) == ["与此收件人有往来依据 · 简短直接"]
+    assert d.style(["other@example.test"]) == ["简短直接"]
+    assert "correspondents" not in str(d.dashboard())
     await d.change(action(d, "disable", id=ref))
     assert not d.style()
     await d.change(action(d, "enable", id=ref))
@@ -320,6 +352,7 @@ async def test_direct_correction_retires_previous_role_and_remembers_history(
         len(facts) == 1
         and facts[0]["value"] == "只关注风险"
         and facts[0]["ownership"] == "observer"
+        and facts[0]["risks_only"]
     )
     assert d.dashboard()["items"][0]["history"][0]["text"] == "负责交付"
     assert d.state()["recall_after"]
@@ -331,10 +364,65 @@ async def test_direct_correction_retires_previous_role_and_remembers_history(
     )
     d.save(d.key(), state)
     assert not d.dashboard()["reminders"]
+    # An older editor only sends the visible text, project, kind and new expiry.
+    role = dict(id=ref, project="alpha", kind="role", text="只关注风险")
+    saved = await d.change(action(d, "save", **role, expires="2099-01-01"))
+    assert not saved["reminders"]
+    assert saved["items"][0]["ownership"] == "observer"
+    assert saved["items"][0]["risks_only"] is True
+    assert saved["items"][0]["expires"] == "2099-01-01"
     await d.change(action(d, "pin", id="t1"))
     assert d.dashboard()["reminders"]
+    await d.change(action(d, "reset_rank", id="t1"))
+    role["text"] = "重新负责交付"
+    restored = await d.change(
+        action(d, "save", **role, ownership="owner", risks_only=False)
+    )
+    assert restored["items"][0]["ownership"] == "owner"
+    assert restored["items"][0]["risks_only"] is False
+    assert restored["reminders"]
     await d.change(action(d, "forget", id=ref))
     assert not d.state()["items"]
+
+
+async def test_role_settings_are_scoped_to_the_edited_project(screening):
+    d = desk_for(screening)
+    groups = [
+        *d.groups(),
+        dict(id="beta", name="项目乙", status="", tasks=[], sources=[]),
+    ]
+    d.tracker.dashboard = lambda: dict(discovery=dict(groups=groups))
+    saved = await d.change(
+        action(
+            d,
+            "save",
+            project="alpha",
+            text="交接",
+            kind="role",
+            ownership="observer",
+            risks_only=True,
+        )
+    )
+    ref = saved["items"][0]["id"]
+    changed = await d.change(
+        action(d, "save", id=ref, kind="role", project="beta", text="跟进进度")
+    )
+    assert changed["items"][0]["ownership"] == "unknown"
+    assert not changed["items"][0]["risks_only"]
+    updated = await d.change(
+        action(
+            d,
+            "save",
+            id=ref,
+            kind="focus",
+            project="beta",
+            text="交付日期",
+            ownership="owner",
+            risks_only=True,
+        )
+    )
+    assert "ownership" not in updated["items"][0]
+    assert "risks_only" not in updated["items"][0]
 
 
 async def test_project_attention_is_scoped_and_pause_is_respected(screening):

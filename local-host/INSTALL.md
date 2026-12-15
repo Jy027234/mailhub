@@ -1,0 +1,77 @@
+# Windows 本机工作台安装与升级
+
+以下命令在 MailHub 仓库根目录的 PowerShell 中执行。工作台使用本机 SQLite，无需另启 PostgreSQL 或 MailHub API。请在当前 Windows 用户独享、可写的目录安装，保留完整的 `local-host`、`packages/mailhub` 和 `apps/bff`。
+
+## 首次安装
+
+准备 Python 3.11 或以上版本（带 `venv`、`ensurepip` 和 `py.exe` 或 `python.exe`）、Node.js 24.x 和 npm。若要使用本机 ParseCore，建议直接安装 Windows x64 Python 3.13。在线安装需能访问 pip 和 npm 包源。Agentctl 另需已登录的 GitHub CLI 对私有库 `Jy027234/Agent` 的 `v0.3.0b8` 发布有读取权限，或使用下方离线发布目录。
+
+```powershell
+.\local-host\scripts\install_workspace.ps1
+.\local-host\scripts\start_product.ps1
+```
+
+安装器先检查环境与私有发布包，在 `local-host/data/runtime/workspace/venv` 安装 Python 依赖，重装锁文件中的前端依赖并构建页面。通过检查后创建 `workspace/ready`。启动器据此选择专属 Python，无需激活 venv。未通过安装器切换的旧环境继续使用 PATH 中的 Python。
+
+首次安装会在没有 `local-host/.env` 和旧库时生成独立随机的服务令牌和加密密钥。请安全备份 `.env` 与数据库，禁止提交、分享或用示例文件覆盖。已有配置一律保留。如果缺少 `.env` 但 `local-host/data` 顶层存在数据库文件，或当前会话已有宿主数据库路径或加密密钥，安装会停止。先恢复原配置。自定义数据库位置或从别处迁移时，也应先恢复对应的 `.env`。
+
+以后可直接双击仓库根目录的 `启动MailHub.cmd`。启动时会重新校验 Agentctl 和构建页面，请保留 Node.js 与 npm。需要避免自动打开浏览器时使用 `.\local-host\scripts\start_product.ps1 -NoOpen`。首次进入工作台后在设置中连接邮箱和配置模型，见[使用说明](README.md#使用邮件工作台)。
+
+## 选择附件解析方式
+
+安装器默认查找与 MailHub 同级的 `JXZTtool` Git 仓库。能读取指定提交且具备 64 位 Python 3.13 时，自动安装本机 ParseCore。未找到源码或缺少对应 Python 时，会提示并保留原有解析配置。未配置其他解析器时可使用基础解析。可用 `-SkipParseCore` 跳过安装，这不会禁用已安装的解析器。
+
+若仓库位于其他位置，可指定本地路径。只从固定提交导出构建文件，忽略工作区改动。
+
+```powershell
+.\local-host\scripts\install_workspace.ps1 -SourceRepository 'D:\sources\JXZTtool'
+```
+
+单独补装时使用 `.\local-host\scripts\install_parsecore.ps1 -SourceRepository 'D:\sources\JXZTtool'`。安装完成后重启。若未显式设置 `MAILHUB_PARSECORE_URL` 或 `MAILHUB_PARSECORE_PYTHON`，启动器会自动使用已安装的 `parsecore-7f8a83c`。在 `.env` 中设 `MAILHUB_PARSECORE_DISABLED=1` 可关闭自动选择。
+
+## 使用离线材料
+
+只缺私有发布权限时，指定 `-AgentctlReleaseDirectory 'D:\media\agentctl'` 即可。目录需包含这三个原始文件。
+
+- `agentctl_core-0.3.0b8-py3-none-any.whl`
+- `SHA256SUMS`
+- `release-manifest.json`
+
+脚本核对校验和、固定版本、发布提交和 wheel 摘要，将验证过的文件缓存到 `local-host/data/runtime/release-0.3.0b8`。也可预先放在该目录。显式指定的目录缺文件时直接报错，不会改用 GitHub 下载。
+
+ParseCore 可使用现有本地 Git 仓库，或由可信发布方在有源码的机器导出如下 ZIP。通过独立可信渠道提供 SHA-256。接收方不要用待验文件自行生成期望值。
+
+```powershell
+$commit = '7f8a83c83fafd3dba9f682fd2e9fccf74c5898ad'
+git --no-replace-objects -C 'D:\sources\JXZTtool' archive --format=zip -o 'D:\media\parsecore.zip' $commit pyproject.toml README.md src/parsecore
+Get-FileHash -LiteralPath 'D:\media\parsecore.zip' -Algorithm SHA256
+```
+
+完全断网安装还需准备和目标机器平台、Python 版本匹配的 wheel 目录，以及同一前端锁文件生成的 npm 缓存。可在相同的 Windows x64、Python 3.13 和 Node.js 环境准备。以下命令中的 `npm ci` 会重建准备机的 `node_modules`。
+
+```powershell
+Push-Location .\local-host
+py -3.13 -m pip wheel --wheel-dir D:\media\wheels -r requirements.txt 'hatchling>=1.26,<2' editables
+py -3.13 -m pip download --dest D:\media\wheels --only-binary=:all: --require-hashes -r scripts\parsecore-requirements.txt
+Pop-Location
+Push-Location .\packages\mailhub\ui
+npm.cmd ci --include=dev --no-audit --no-fund --cache D:\media\npm
+Pop-Location
+```
+
+在目标机器运行下列命令。若不需要 ParseCore，可将最后两行参数替换为 `-SkipParseCore`。
+
+```powershell
+.\local-host\scripts\install_workspace.ps1 `
+    -AgentctlReleaseDirectory 'D:\media\agentctl' `
+    -WheelDirectory 'D:\media\wheels' -NpmCache 'D:\media\npm' `
+    -SourceArchive 'D:\media\parsecore.zip' `
+    -ArchiveSha256 '替换为可信发布方提供的64位十六进制摘要'
+```
+
+## 升级与排错
+
+1. 确认本机 8090 端口的服务归属，停止本次要升级的 MailHub 服务。仅关闭浏览器不会停止后台进程。安装器检测到端口占用会退出，脚本不会结束进程。
+2. 停服后备份 `local-host/.env`、`local-host/data/local_host.db` 和同名 SQLite 配套文件。使用自定义库时按实际路径备份。保留原版本代码以便回退。
+3. 更新代码，按首次安装的方式重跑安装命令，离线安装需为新版本准备匹配的材料。确认安装和前端构建成功，再运行启动器。现有服务若被复用，启动器会提示重启，后端与配置变更需重启才生效。
+4. 若 pip 或 npm 报缺包，按第一条错误核对包名、版本、Python 架构及缓存来源。若私有包校验冲突，先保留冲突文件并核对可信发布，不要跳过校验。ParseCore 安装中断时可单独重跑解析器安装命令。启动失败查看 `local-host/data/product.stderr.log`。需要回退时停服，恢复匹配的代码、配置及数据库备份，再使用对应版本依赖。

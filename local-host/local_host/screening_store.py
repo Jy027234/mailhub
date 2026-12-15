@@ -6,11 +6,38 @@ import base64
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager, closing
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from cryptography.fernet import Fernet
+
+
+def mailbox_scope(account: dict[str, Any]) -> str:
+    """Identity is independent of the current application password."""
+    fields = (
+        account["email_address"].strip().casefold(),
+        account["imap_host"].strip().casefold(),
+        account["imap_port"],
+    )
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def cache_identity(account: dict[str, Any]) -> str:
+    """Existing raw mail keys predate account bindings. New bindings use endpoint scope."""
+    if account.get("cache_scope"):
+        return str(account["cache_scope"])
+    return str(account["email_address"])
+
+
+def _owns_job(account: dict[str, Any], job: dict[str, Any]) -> bool:
+    email = account.get("email_address", "").strip().casefold()
+    if not email or email != str(job.get("account_email", "")).strip().casefold():
+        return False
+    # Older jobs recorded only the verified address.
+    return "account_scope" not in job or job["account_scope"] == mailbox_scope(account)
 
 
 class ScreeningStore:
@@ -22,12 +49,14 @@ class ScreeningStore:
             )
         )
 
-    def connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self.path, timeout=15)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        return db
+        # sqlite's own context commits but leaves the file open until GC.
+        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA journal_mode=WAL")
+            yield db
 
     def initialize(self) -> None:
         with self.connect() as db:
@@ -136,18 +165,28 @@ class ScreeningStore:
             )
 
     def job(self, job_id: str) -> dict[str, Any] | None:
+        account = self.config("account") or {}
         with self.connect() as db:
             row = db.execute(
                 "SELECT payload FROM screening_jobs WHERE id=?", (job_id,)
             ).fetchone()
-        return self.decode(row[0]) if row else None
+        value = self.decode(row[0]) if row else None
+        return value if value and _owns_job(account, value) else None
 
     def jobs(self) -> list[dict[str, Any]]:
+        account = self.config("account") or {}
+        items = []
         with self.connect() as db:
             rows = db.execute(
-                "SELECT payload FROM screening_jobs ORDER BY created_at DESC LIMIT 100"
-            ).fetchall()
-        return [self.decode(r[0]) for r in rows]
+                "SELECT payload FROM screening_jobs ORDER BY created_at DESC"
+            )
+            for row in rows:
+                job = self.decode(row[0])
+                if _owns_job(account, job):
+                    items.append(job)
+                    if len(items) == 100:
+                        break
+        return items
 
     def recover(self) -> None:
         for job in self.jobs():

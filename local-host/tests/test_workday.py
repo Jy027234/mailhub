@@ -27,7 +27,17 @@ async def test_delivery_is_opt_in_count_only_once(monkeypatch):
     p = SimpleNamespace(
         key=lambda: "A",
         state=lambda: settings,
-        dashboard=lambda: dict(reminders=[dict(project="secret", dismissed=False)]),
+        dashboard=lambda: dict(
+            reminders=[
+                dict(
+                    task="t",
+                    project="secret",
+                    dismissed=False,
+                    high=True,
+                    overdue=False,
+                )
+            ]
+        ),
         store=SimpleNamespace(config=storage.get, set_config=storage.__setitem__),
     )
     stamp = datetime(2026, 12, 15, 10)
@@ -38,6 +48,80 @@ async def test_delivery_is_opt_in_count_only_once(monkeypatch):
     await auto.notify(p, stamp)
     assert len(requests) == 1 and "secret" not in str(requests)
     assert storage["A/notification"]["result"] == "机器人已接收"
+
+
+@pytest.mark.asyncio
+async def test_incremental_delivery_reserves_each_escalation_across_channels(
+    monkeypatch,
+):
+    for name in ("WECOM", "DINGTALK"):
+        monkeypatch.setenv("MAILHUB_" + name + "_TOKEN", "dummy")
+    settings = dict(temporary=False, muted=False, channel="wecom")
+    storage = {}
+    calls = []
+    rows = [dict(task="private", high=False, overdue=False, dismissed=False)]
+    account = "A"
+    person = SimpleNamespace(
+        key=lambda: account,
+        state=lambda: settings,
+        dashboard=lambda: dict(reminders=rows),
+        store=SimpleNamespace(config=storage.get, set_config=storage.__setitem__),
+    )
+    stamp = datetime(2026, 12, 15, 9)
+
+    async def post(client, url, json):
+        assert "private" not in str(json)
+        assert storage[account + "/notification"]["result"] == "送达待确认"
+        calls.append(json["text"]["content"])
+        if len(calls) == 2:
+            raise httpx.ReadTimeout("timeout")
+        return httpx.Response(
+            200,
+            json=dict(errcode=1 if len(calls) == 3 else 0),
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    await auto.notify(person, stamp.replace(hour=8))
+    assert not calls
+    await auto.notify(person, stamp)
+    rows[0]["high"] = True
+    await auto.notify(person, stamp)
+    settings.update(delivery="overdue")
+    await auto.notify(person, stamp)
+    assert len(calls) == 1
+    settings.update(delivery="urgent", muted=True)
+    await auto.notify(person, stamp)
+    settings.update(muted=False, temporary=True)
+    await auto.notify(person, stamp)
+    settings.update(temporary=False)
+    rows.append(dict(task="private2", high=True, overdue=True, dismissed=True))
+    await auto.notify(person, stamp)
+    assert len(calls) == 2 and "1 项新增或升级提醒" in calls[-1]
+    assert "送达未确认" in storage["A/notification"]["result"]
+    settings.update(channel="dingtalk")
+    await auto.notify(person, stamp)
+    rows[0]["overdue"] = True
+    await auto.notify(person, stamp)
+    assert len(calls) == 2
+    settings.update(delivery="both")
+    await auto.notify(person, stamp)
+    await auto.notify(person, stamp)
+    assert len(calls) == 3 and storage["A/notification"]["result"] == "机器人未接收"
+    rows[1]["dismissed"] = False
+    await auto.notify(person, stamp)
+    assert len(calls) == 4 and "1 项新增或升级提醒" in calls[-1]
+    account = "B"
+    await auto.notify(person, stamp)
+    assert len(calls) == 5 and "2 项近期提醒" in calls[-1]
+    await auto.notify(person, stamp.replace(day=16))
+    assert len(calls) == 6 and "2 项近期提醒" in calls[-1]
+    storage["B/notification"].pop("seen")  # Receipt from a pre-upgrade client.
+    await auto.notify(person, stamp.replace(day=16))
+    assert len(calls) == 6
+    rows.append(dict(task="private3", high=True, overdue=False, dismissed=False))
+    await auto.notify(person, stamp.replace(day=16))
+    assert len(calls) == 7 and "1 项新增或升级提醒" in calls[-1]
 
 
 @pytest.mark.asyncio
@@ -69,7 +153,7 @@ async def test_recommendations_preserve_user_marks_and_reject_foreign_sources(
     )
     state = dict(temporary=False, paused=False)
     p = SimpleNamespace(
-        service=SimpleNamespace(model_settings=lambda: None),
+        service=SimpleNamespace(model_settings=lambda purpose="": None),
         tracker=SimpleNamespace(scope=lambda: "current"),
         state=lambda: state,
         context=lambda: {},
@@ -102,3 +186,45 @@ async def test_recommendations_preserve_user_marks_and_reject_foreign_sources(
     for scope, source in [("other", "s"), ("current", "wrong")]:
         with pytest.raises(ScreeningError):
             workday.selection(p, dict(scope=scope, source=source, task="t2"))
+
+
+def test_personal_tasks_require_explicit_uncontested_ownership():
+    pytest.importorskip("agentctl")
+    from local_host import workday
+
+    facts = [
+        dict(kind="role", project="旧记录"),
+        dict(kind="role", project="待定", ownership="unknown"),
+        dict(kind="role", project="已交接", ownership="observer"),
+        dict(kind="role", project="负责", ownership="owner"),
+        dict(kind="role", project="冲突", ownership="owner"),
+        dict(kind="role", project="冲突", ownership="observer"),
+    ]
+    person = SimpleNamespace(
+        state=lambda: dict(temporary=False, paused=False),
+        context=lambda: dict(preferences=dict(confirmed=facts)),
+    )
+    report = dict(
+        groups=[
+            dict(
+                name=name,
+                latest=str(workday.today()),
+                sources=[],
+                tasks=[
+                    dict(
+                        id=name,
+                        done=False,
+                        due=None,
+                        text=name,
+                        estimated=False,
+                        source="s",
+                    )
+                ],
+            )
+            for name in ("旧记录", "待定", "已交接", "负责", "冲突")
+        ]
+    )
+    workday.enrich(person, report)
+    assert [k for k, item in report["agenda"]["meta"].items() if item["mine"]] == [
+        "负责"
+    ]

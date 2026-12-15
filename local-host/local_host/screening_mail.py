@@ -11,7 +11,9 @@ from typing import Any
 
 from mailhub.connectors.imap_inventory import ImapInventoryError
 from mailhub.mime import MAX_MESSAGE_BYTES, extract_message
+from local_host.attachment_parser import needs_parse, parse_mail
 
+from local_host.screening_store import cache_identity
 from local_host.resume_screening import ScreeningError, ScreeningService, cache_key
 
 MAX_HTML_BODY_BYTES = 512 * 1024
@@ -136,7 +138,7 @@ async def _load_raw(
     uid: int,
 ) -> bytes:
     email_address = account["email_address"]
-    key = _raw_cache_key(email_address, folder, validity, uid)
+    key = _raw_cache_key(cache_identity(account), folder, validity, uid)
     cached = _cached_raw(service, key)
     if cached is not None:
         return cached
@@ -177,6 +179,8 @@ async def _load_raw(
         raise _mail_not_found()
     if len(raw) > MAX_MESSAGE_BYTES:
         raise ScreeningError("screening_mail_too_large")
+    if account != service.store.config("account"):
+        raise ScreeningError("screening_account_changed")
     _cache_raw(service, key, raw)
     return raw
 
@@ -185,18 +189,9 @@ async def _extract_cached_or_raw(
     service: ScreeningService, key: str, raw: bytes
 ) -> dict[str, Any]:
     parsed = service.store.cached(key)
-    if parsed is None or (
-        isinstance(parsed, dict)
-        and isinstance(parsed.get("attachments"), list)
-        and any(
-            isinstance(a, dict)
-            and a.get("status") == "unsupported"
-            and str(a.get("name", "")).lower().endswith((".xls", ".xlsx"))
-            for a in parsed["attachments"]
-        )
-    ):
+    if needs_parse(service, parsed):
         try:
-            parsed = await asyncio.to_thread(extract_message, raw)
+            parsed = await asyncio.to_thread(parse_mail, service, raw)
         except Exception:
             raise ScreeningError("screening_mail_unavailable") from None
         if not isinstance(parsed, dict):
@@ -447,23 +442,34 @@ async def read_mail(
     """Return bounded plain text plus the source HTML body for a saved result."""
 
     account, folder, uid, validity = _authorized_source(service, job_id, result_id)
-    email_address = account["email_address"]
-    parsed_key = _parsed_cache_key(email_address, folder, validity, uid)
+    parsed_key = _parsed_cache_key(cache_identity(account), folder, validity, uid)
     raw = await _load_raw(service, account, folder, validity, uid)
     parsed = await _extract_cached_or_raw(service, parsed_key, raw)
-    return await present_message(raw, parsed)
+    result = await present_message(raw, parsed)
+    if account != service.store.config("account"):
+        raise ScreeningError("screening_account_changed")
+    return result
 
 
 async def present_message(
-    raw: bytes, parsed: dict[str, Any] | None = None
+    raw: bytes,
+    parsed: dict[str, Any] | None = None,
+    *,
+    service: ScreeningService | None = None,
+    scope: str = "",
 ) -> dict[str, Any]:
     """Same bounded presentation for every already-authorized RFC 5322 source."""
+    current = service.store.config("account") if service else None
+    if parsed is None and service:
+        parsed = await asyncio.to_thread(parse_mail, service, raw, scope)
     message: dict[str, Any] = (
         parsed if parsed is not None else await asyncio.to_thread(extract_message, raw)
     )
     body_html, inline_images, html_issues = await asyncio.to_thread(
         _extract_html_presentation, raw
     )
+    if service and current != service.store.config("account"):
+        raise ScreeningError("screening_account_changed")
     raw_subject, raw_sender, raw_to = _raw_to_header(raw)
     attachments = [
         {
@@ -471,6 +477,9 @@ async def present_message(
             "mime": _text(item.get("mime"), "application/octet-stream"),
             "text": _text(item.get("text")),
             "status": _text(item.get("status"), "unsupported"),
+            **{
+                k: item[k] for k in ("pages", "tables", "engine", "inline") if k in item
+            },
         }
         for item in message.get("attachments", [])
         if isinstance(item, dict)

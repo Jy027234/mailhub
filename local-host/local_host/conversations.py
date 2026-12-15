@@ -82,7 +82,10 @@ class Conversations:
         return (
             LEGACY
             + ":"
-            + cache_key(account["credential_ref"], account["email_address"].casefold())
+            + cache_key(
+                account.get("workspace_ref") or account["credential_ref"],
+                account["email_address"].casefold(),
+            )
         )
 
     def current(self) -> dict[str, Any]:

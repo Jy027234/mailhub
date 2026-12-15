@@ -10,6 +10,7 @@ from email.parser import BytesParser
 from email.utils import getaddresses
 from typing import Any, Literal
 
+from local_host.attachment_parser import parse_mail
 from mailhub.mime import extract_parsed_message
 from mailhub.projects import BUSINESS_TZ, SENSITIVE, evidence_parts
 from pydantic import BaseModel, ConfigDict, Field
@@ -390,9 +391,15 @@ def render_report(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def parse_project_mail(raw: bytes) -> tuple[dict[str, Any], set[str], list[str], bool]:
+def parse_project_mail(
+    raw: bytes, service: Any = None, scope: str = ""
+) -> tuple[dict[str, Any], set[str], list[str], bool]:
     message = BytesParser(policy=policy.default).parsebytes(raw)
-    parsed = extract_parsed_message(message)
+    parsed = (
+        parse_mail(service, raw, scope, message=message)
+        if service
+        else extract_parsed_message(message)
+    )
     addresses = {
         email.casefold()
         for _, email in getaddresses(

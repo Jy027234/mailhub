@@ -2,6 +2,8 @@
 
 from email.parser import BytesHeaderParser
 from email.policy import default
+from local_host.mail_index import mail_key
+from local_host.screening_store import cache_identity
 from local_host.screening_mail import _parsed_cache_key, _cached_raw, _raw_cache_key
 
 
@@ -27,13 +29,43 @@ def search_local(chat, query):
                 )
                 if len(items) >= 16:
                     break
+    account = chat.service.store.config("account")
+    mailbox_ids = set()
+    if account and chat.mailbox:
+        for row in chat.mailbox.local_matches(account, q)[:30]:
+            match = row.get("match", "")
+            kind = (
+                "附件"
+                if match.startswith("附件")
+                else "联系人"
+                if match == "联系人"
+                else "邮件"
+            )
+            mailbox_ids.add(row["id"])
+            items.append(
+                dict(
+                    origin="mailbox",
+                    kind=kind,
+                    title=row["subject"] or "无主题",
+                    id=row["id"],
+                    detail=" · ".join(
+                        v
+                        for v in (
+                            match.removeprefix("附件 · "),
+                            row["name"] or row["address"],
+                            row["date"][:10],
+                        )
+                        if v
+                    ),
+                )
+            )
     if not chat.projects:
         return items
     tracker = chat.projects.tracker
     account, state = tracker.current()
     if not account:
         return items
-    address = account["email_address"]
+    address = cache_identity(account)
     groups = state.get("report", {}).get("groups", [])
     for g in groups:
         if (
@@ -54,6 +86,11 @@ def search_local(chat, query):
         if not ref or ref["folder"] not in {
             f["folder_ref"] for f in account["folders"]
         }:
+            continue
+        if (
+            mail_key(account, (ref["folder"], ref["validity"], ref["uid"]))
+            in mailbox_ids
+        ):
             continue
         data = tracker.data.cached(_parsed_cache_key(address, **ref)) or {}
         title = s["subject"] or "无主题"

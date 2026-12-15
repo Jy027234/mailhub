@@ -14,6 +14,7 @@ from mailhub.connectors.imap_inventory import ImapInventoryError, MessageHeader
 from mailhub.mime import MAX_MESSAGE_BYTES
 from mailhub.projects import BUSINESS_TZ
 
+from local_host.screening_store import cache_identity
 from local_host.ai import GatewayError, call_structured_model
 from local_host.project_discovery import (
     PROMPT,
@@ -50,7 +51,7 @@ def discovery_key(account: dict[str, Any]) -> str:
         account["email_address"].casefold(),
         account["imap_host"].casefold(),
         account["imap_port"],
-        account["credential_ref"],
+        account.get("workspace_ref") or account["credential_ref"],
     )
 
 
@@ -145,7 +146,7 @@ class ProjectTracker:
         )
         report.update(
             events=[],
-            model=self.workspace.model_settings().ai_gateway_model,
+            model=self.workspace.model_settings("projects").ai_gateway_model,
             limits="仅分析服务器可见范围。已排除识别出的招聘、敏感及非业务邮件。模型根据脱敏节选更新进展和待办，附件可能未完整解析，重要结论请核对原件。",
         )
         for group in report["groups"]:
@@ -160,7 +161,7 @@ class ProjectTracker:
                 if ref["validity"] == book["validity"]:
                     book["seen"].append(ref["uid"])
                 cached = (
-                    self.data.cached(_parsed_cache_key(account["email_address"], **ref))
+                    self.data.cached(_parsed_cache_key(cache_identity(account), **ref))
                     or {}
                 )
                 if cached.get("message_id"):
@@ -200,7 +201,7 @@ class ProjectTracker:
     async def configure(self, scope: str, enabled: bool) -> None:
         account, state = self._require(scope)
         if enabled:
-            if not self.workspace.model_settings().ai_gateway_enabled:
+            if not self.workspace.model_settings("projects").ai_gateway_enabled:
                 raise ProjectError("model_gateway_unconfigured")
             if "收件" not in folders(account).values():
                 raise ProjectError("project_inbox_required")
@@ -250,7 +251,7 @@ class ProjectTracker:
         key = discovery_key(account)
         try:
             stats["error"] = None
-            if not self.workspace.model_settings().ai_gateway_enabled:
+            if not self.workspace.model_settings("projects").ai_gateway_enabled:
                 raise ProjectError("model_gateway_unconfigured")
             reader = self.workspace.reader(account)
             cred = self.workspace.credential(account)
@@ -362,7 +363,9 @@ class ProjectTracker:
             h.uid,
             max_bytes=MAX_MESSAGE_BYTES,
         )
-        parsed, _, refs, auto = await asyncio.to_thread(parse_project_mail, raw)
+        parsed, _, refs, auto = await asyncio.to_thread(
+            parse_project_mail, raw, self.workspace, cache_identity(account)
+        )
         parts, partial = clean_parts(parsed)
         if auto or not parts or skip_header(parsed["subject"], parsed["sender"]):
             stats["excluded"] += 1
@@ -400,8 +403,9 @@ class ProjectTracker:
                 > 23500
             ):
                 projects.pop()
+            model = self.workspace.model_settings("projects")
             answer = await call_structured_model(
-                self.workspace.model_settings(),
+                model,
                 system_prompt=PROMPT,
                 payload=payload,
                 max_tokens=3500,
@@ -409,9 +413,8 @@ class ProjectTracker:
             self._check(discovery_key(account))
             try:
                 result = validate(answer, parts)
-                state["report"]["model"] = (
-                    self.workspace.model_settings().ai_gateway_model
-                )
+                state["report"]["model"] = model.ai_gateway_model
+                source["model"] = model.ai_gateway_model
                 if result.decision == "ignore" and not linked:
                     stats["excluded"] += 1
                     return
@@ -421,7 +424,7 @@ class ProjectTracker:
                 ):
                     _cache_raw(
                         self.workspace,
-                        _raw_cache_key(account["email_address"], **ref),
+                        _raw_cache_key(cache_identity(account), **ref),
                         raw,
                     )
                     assigned = apply_update(groups, result, source, linked)
@@ -434,7 +437,7 @@ class ProjectTracker:
                 source["label"] = "分析依据待核对"
         if not assigned:
             _cache_raw(
-                self.workspace, _raw_cache_key(account["email_address"], **ref), raw
+                self.workspace, _raw_cache_key(cache_identity(account), **ref), raw
             )
             source["label"] = source["label"] or "项目归属待核对"
             state["review"].append(source)

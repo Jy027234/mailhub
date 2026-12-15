@@ -1,7 +1,7 @@
 """Manage encrypted model profiles, retaining the legacy current gateway record."""
 
 from dataclasses import replace
-from typing import Any, Callable
+from typing import Annotated, Any, Callable, Literal
 from uuid import uuid4
 from urllib.parse import urlsplit
 
@@ -22,6 +22,14 @@ class GatewayBody(BaseModel):
 class ProfileBody(GatewayBody):
     id: str | None = Field(default=None, min_length=1, max_length=32)
     name: str = Field(default="", max_length=100)
+
+
+Purpose = Literal["chat", "analysis", "writing", "projects", "screening"]
+
+
+class AssignmentBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    assignments: dict[Purpose, Annotated[str, Field(min_length=1, max_length=32)]]
 
 
 Profile = dict[str, str]
@@ -51,15 +59,19 @@ def gateway_routes(
                 return item
         raise HTTPException(404, detail={"code": "model_gateway_profile_missing"})
 
+    def assignments() -> dict[str, str]:
+        return service.store.config("gateway_assignments") or {}
+
     def present(items: list[Profile]) -> dict[str, Any]:
         return {
+            "assignments": assignments(),
             "profiles": [
                 {
                     **{k: item[k] for k in ("id", "name", "base_url", "model")},
                     "current": i == 0,
                 }
                 for i, item in enumerate(items)
-            ]
+            ],
         }
 
     def persist(items: list[Profile], previous: list[Profile]) -> None:
@@ -144,6 +156,36 @@ def gateway_routes(
     async def list_profiles() -> dict[str, Any]:
         return present(profiles())
 
+    @router.post("/assignments")
+    async def assign(body: AssignmentBody) -> dict[str, Any]:
+        """Replace explicit bindings. Omitted purposes follow the current profile."""
+        require_idle()
+        items = profiles()
+        previous = assignments()
+        desired: dict[str, str] = {k: v for k, v in body.assignments.items()}
+        if previous == desired:
+            return present(items)
+        if not items:
+            raise HTTPException(404, detail={"code": "model_gateway_profile_missing"})
+        for profile_id in set(desired.values()):
+            find(items, profile_id)
+        # Check each new destination once, including a return to the default.
+        changed = {
+            desired.get(purpose, items[0]["id"])
+            for purpose in previous.keys() | desired.keys()
+            if previous.get(purpose) != desired.get(purpose)
+        }
+        for item in items:
+            if item["id"] in changed:
+                await test(item, items)
+                require_idle()
+                if previous != assignments():
+                    raise HTTPException(
+                        409, detail={"code": "model_gateway_profiles_changed"}
+                    )
+        service.store.set_config("gateway_assignments", desired)
+        return present(items)
+
     @router.post("/profiles/{profile_id}/check")
     async def check(profile_id: str) -> dict[str, Any]:
         items = profiles()
@@ -164,10 +206,13 @@ def gateway_routes(
 
     @router.delete("/profiles/{profile_id}")
     async def delete(profile_id: str) -> dict[str, Any]:
+        require_idle()
         previous = profiles()
         item = find(previous, profile_id)
         if item == previous[0]:
             raise HTTPException(409, detail={"code": "model_gateway_current"})
+        if profile_id in assignments().values():
+            raise HTTPException(409, detail={"code": "model_gateway_profile_in_use"})
         items = [p for p in previous if p != item]
         persist(items, previous)
         return present(items)

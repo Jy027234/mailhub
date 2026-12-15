@@ -14,7 +14,7 @@ import ssl
 from datetime import UTC, datetime
 from email import policy
 from email.headerregistry import Address
-from email.message import EmailMessage
+from email.message import EmailMessage, Message
 from email.parser import BytesParser
 from email.utils import format_datetime, getaddresses
 from typing import Any
@@ -82,6 +82,14 @@ def _recipients(values: object, *, allow_empty: bool) -> list[str]:
     return normalized
 
 
+def _envelope(record: dict[str, Any]) -> list[str]:
+    """Enforce a single recipient limit and reject duplicates across roles."""
+    return _recipients(
+        [*record["to"], *record.get("cc", []), *record.get("bcc", [])],
+        allow_empty=True,
+    )
+
+
 def _content(subject: object, body_text: object) -> tuple[str, str]:
     if not isinstance(subject, str) or len(subject) > _MAX_SUBJECT:
         raise MailOutboxError("mail_outbox_subject_invalid")
@@ -115,6 +123,52 @@ def _decode_wire(value: object) -> bytes:
     return wire
 
 
+def _strip_blind_copy_headers(message: Message, depth: int = 0) -> bool:
+    """Sanitize the outbound MIME tree, including attached messages."""
+    changed = False
+    for part in message.walk():
+        for header in ("Bcc", "Resent-Bcc"):
+            if header in part:
+                del part[header]
+                changed = True
+        # The parser walks ordinary message/rfc822 parts, but leaves
+        # transfer-encoded messages and binary .eml files opaque.
+        if part.get_content_type() in {"message/rfc822", "message/global"}:
+            encoding = str(part.get("Content-Transfer-Encoding", "7bit")).lower()
+            if encoding not in {"7bit", "8bit", "binary"}:
+                raise MailOutboxError("mail_outbox_source_invalid")
+        if part.is_multipart() or not (part.get_filename() or "").lower().endswith(
+            ".eml"
+        ):
+            continue
+        payload = part.get_payload(decode=True)
+        if depth >= 10 or not isinstance(payload, bytes) or part.defects:
+            raise MailOutboxError("mail_outbox_source_invalid")
+        nested = BytesParser(policy=policy.default).parsebytes(payload)
+        if not nested.keys():
+            raise MailOutboxError("mail_outbox_source_invalid")
+        if _strip_blind_copy_headers(nested, depth + 1):
+            del part["Content-Transfer-Encoding"]
+            part["Content-Transfer-Encoding"] = "base64"
+            part.set_payload(base64.encodebytes(nested.as_bytes(policy=_SMTP_POLICY)))
+            changed = True
+    return changed
+
+
+def _outgoing_wire(record: dict[str, Any], item: dict[str, Any]) -> bytes:
+    wire = _decode_wire(item.get("_wire"))
+    # Older drafts may have already cached an unsanitized forward. Check
+    # both downloads and retries, without modifying historical deliveries.
+    if record["kind"] == "forward" and item["status"] in {"pending", "failed"}:
+        message = BytesParser(policy=policy.default).parsebytes(wire)
+        if _strip_blind_copy_headers(message):
+            wire = message.as_bytes(policy=_SMTP_POLICY)
+            if len(wire) > MAX_MESSAGE_BYTES:
+                raise MailOutboxError("mail_outbox_message_too_large")
+            item["_wire"] = base64.b64encode(wire).decode("ascii")
+    return wire
+
+
 def _public(record: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": record["id"],
@@ -125,6 +179,16 @@ def _public(record: dict[str, Any]) -> dict[str, Any]:
         "updated_at": record["updated_at"],
         "sender": record["sender"],
         "to": list(record["to"]),
+        "cc": list(record.get("cc", [])),
+        "bcc": list(record.get("bcc", [])),
+        "requires_review": bool(
+            record["kind"] != "compose"
+            or record.get("_to_changed")
+            or record.get("cc")
+            or record.get("bcc")
+        ),
+        "has_source": len(record["items"]) == 1
+        and bool(record["items"][0].get("_source_raw")),
         "subject": record["subject"],
         "body_text": record["body_text"],
         "source_job_id": record["source_job_id"],
@@ -253,13 +317,38 @@ class MailOutbox:
         if not body_text.strip():
             body_text = "你好，" if reply else "你好，\n\n转发这封邮件供你查看。"
         item = self._new_item(subject, None, current)
+        item["_source_raw"] = base64.b64encode(raw).decode("ascii")
         if reply:
-            target = original.get("Reply-To") or original.get("From")
-            if not target or target.defects:
-                raise MailOutboxError("mail_outbox_recipient_invalid")
-            recipients = _recipients(
-                [address.addr_spec for address in target.addresses], allow_empty=False
-            )
+            author = original.get("From")
+            if author and any(
+                address.addr_spec.casefold() == current.casefold()
+                for address in author.addresses
+            ):
+                # A sent message is a follow-up. Never infer reply-all or Bcc.
+                target = original.get("To")
+                others = (
+                    [
+                        address.addr_spec
+                        for address in target.addresses
+                        if address.addr_spec.casefold() != current.casefold()
+                    ]
+                    if target and not target.defects
+                    else []
+                )
+                recipients = _recipients(
+                    others if len(others) == 1 else [], allow_empty=True
+                )
+            else:
+                target = original.get("Reply-To") or author
+                if not target:
+                    raise MailOutboxError("mail_outbox_recipient_invalid")
+                # Preserve the draft when the sender uses a malformed display
+                # name or multiple mailboxes. The user must supply the address.
+                recipients = []
+                if not target.defects and len(target.addresses) == 1:
+                    recipients = _recipients(
+                        [target.addresses[0].addr_spec], allow_empty=False
+                    )
             # Only copy message IDs into thread headers, never arbitrary header text.
             parent = _THREAD_ID.search(str(original.get("Message-ID", "")))
             if parent:
@@ -272,7 +361,6 @@ class MailOutbox:
                 item["_references"] = " ".join([*references, parent.group()])
         else:
             recipients = _recipients(to, allow_empty=True)
-            item["_source_raw"] = base64.b64encode(raw).decode("ascii")
         record = self._new_record(
             kind=action,
             sender=current,
@@ -348,6 +436,9 @@ class MailOutbox:
         to: builtins.list[str],
         subject: str,
         body_text: str,
+        *,
+        cc: builtins.list[str] | None = None,
+        bcc: builtins.list[str] | None = None,
     ) -> dict[str, Any]:
         record = self._owned(record_id)
         if record.get("revision") != revision:
@@ -359,7 +450,14 @@ class MailOutbox:
             raise MailOutboxError("mail_outbox_not_editable")
         recipients = _recipients(to, allow_empty=True)
         subject, body_text = _content(subject, body_text)
+        if recipients != record["to"]:
+            record["_to_changed"] = True
         record["to"] = recipients
+        if cc is not None:
+            record["cc"] = _recipients(cc, allow_empty=True)
+        if bcc is not None:
+            record["bcc"] = _recipients(bcc, allow_empty=True)
+        _envelope(record)
         record["subject"] = subject
         record["body_text"] = body_text
         record["error_code"] = None
@@ -370,13 +468,8 @@ class MailOutbox:
             item["status"] = "pending"
             item["error_code"] = None
             item["_sent_copy_state"] = "not_started"
-            raw = (
-                base64.b64decode(item["_source_raw"], validate=True)
-                if item.get("_source_raw")
-                else None
-            )
             item["_wire"] = None
-            self._prepare_if_complete(record, item, raw)
+            self._prepare_if_complete(record, item)
         self._touch(record)
         self.service.store.outbox_save(record)
         return _public(record)
@@ -395,8 +488,7 @@ class MailOutbox:
             raise MailOutboxError("mail_outbox_recipient_required")
         if not record.get("subject"):
             raise MailOutboxError("mail_outbox_subject_required")
-        if len(record["to"]) > _MAX_RECIPIENTS:
-            raise MailOutboxError("mail_outbox_recipient_count_invalid")
+        _envelope(record)
         eligible = [
             item
             for item in record["items"]
@@ -408,20 +500,10 @@ class MailOutbox:
         ]
         if not eligible:
             return _public(record)
-        if any(item.get("status") == "unknown" for item in record["items"]):
-            # The unresolved item stays frozen; only explicit pending/failed
-            # siblings can be retried in a partial batch.
-            pass
         for item in eligible:
-            raw = (
-                base64.b64decode(item["_source_raw"], validate=True)
-                if item.get("_source_raw")
-                else None
-            )
             if not item.get("_wire"):
-                self._prepare_if_complete(record, item, raw)
-            if not item.get("_wire"):
-                raise MailOutboxError("mail_outbox_wire_not_prepared")
+                self._prepare_if_complete(record, item)
+            _outgoing_wire(record, item)
         record["status"] = "sending"
         record["error_code"] = None
         self._touch(record)
@@ -449,7 +531,19 @@ class MailOutbox:
         item = next((row for row in record["items"] if row.get("id") == item_id), None)
         if item is None:
             raise MailOutboxError("mail_outbox_item_not_found")
-        return _decode_wire(item.get("_wire"))
+        return _outgoing_wire(record, item)
+
+    def source_raw(self, record_id: str) -> bytes:
+        record = self._owned(record_id)
+        if record["kind"] not in {"reply", "forward"} or len(record["items"]) != 1:
+            raise MailOutboxError("mail_outbox_source_required")
+        source = record["items"][0].get("_source_raw")
+        if not source:
+            raise MailOutboxError("mail_outbox_source_required")
+        try:
+            return _decode_wire(source)
+        except MailOutboxError:
+            raise MailOutboxError("mail_outbox_source_invalid") from None
 
     @staticmethod
     def _source_ids(result_ids: object) -> builtins.list[str]:
@@ -503,6 +597,8 @@ class MailOutbox:
             "updated_at": now,
             "sender": sender,
             "to": to,
+            "cc": [],
+            "bcc": [],
             "subject": subject,
             "body_text": body_text,
             "source_job_id": source_job_id,
@@ -517,8 +613,8 @@ class MailOutbox:
     ) -> None:
         if not record["to"] or not item["subject"]:
             return
-        if raw is None and item.get("_source_raw"):
-            raw = base64.b64decode(item["_source_raw"], validate=True)
+        if record["kind"] == "forward" and raw is None:
+            raw = _decode_wire(item.get("_source_raw"))
         wire = self._build_wire(
             record["sender"],
             record["to"],
@@ -526,6 +622,7 @@ class MailOutbox:
             record["body_text"],
             item,
             raw,
+            cc=record.get("cc", []),
         )
         item["_wire"] = base64.b64encode(wire).decode("ascii")
 
@@ -537,10 +634,14 @@ class MailOutbox:
         body_text: str,
         item: dict[str, Any],
         raw: bytes | None,
+        *,
+        cc: builtins.list[str] | None = None,
     ) -> bytes:
         message = EmailMessage(policy=_SMTP_POLICY)
         message["From"] = sender
         message["To"] = ", ".join(recipients)
+        if cc:
+            message["Cc"] = ", ".join(cc)
         message["Subject"] = subject
         message["Date"] = format_datetime(datetime.now(UTC))
         message["Message-ID"] = item["message_id"]
@@ -552,6 +653,7 @@ class MailOutbox:
         )
         if raw is not None:
             original = BytesParser(policy=policy.default).parsebytes(raw)
+            _strip_blind_copy_headers(original)
             original_body = copy.deepcopy(original)
             for header in list(original_body.keys()):
                 name = header.casefold()
@@ -775,7 +877,7 @@ class MailOutbox:
                     outcome, code = await asyncio.to_thread(
                         self._smtp_deliver,
                         record["sender"],
-                        record["to"],
+                        _envelope(record),
                         credential["password"],
                         wire,
                         account,

@@ -25,7 +25,7 @@ from mailhub.connectors.endpoints import imap_endpoint
 from mailhub.mime import MAX_MESSAGE_BYTES
 
 _MAX_BATCH_SIZE = 500
-_HEADER_FIELDS = "BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID)]"
+_HEADER_FIELDS = "BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID IN-REPLY-TO REFERENCES)]"
 
 
 class ImapInventoryError(RuntimeError):
@@ -55,6 +55,8 @@ class MessageHeader:
     date: datetime | None
     date_header: str | None
     message_id: str | None
+    in_reply_to: str = ""
+    references: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,6 +554,8 @@ def _parse_header(uid: int, size_bytes: int | None, raw_header: bytes) -> Messag
         date=received_at,
         date_header=date_header,
         message_id=message_id,
+        in_reply_to=(_decoded_header(message.get("In-Reply-To")) or "")[:512],
+        references=tuple(re.findall(r"<[^<>\s]{1,255}>", str(message.get("References", "")))[:64]),
     )
 
 

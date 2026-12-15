@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from email.errors import MessageError
 from typing import Any
@@ -12,6 +13,7 @@ from mailhub.connectors.imap_inventory import ImapInventoryError
 from mailhub.mime import MAX_MESSAGE_BYTES
 from mailhub.projects import (
     AGENT_PROMPT,
+    BUSINESS_TZ,
     SENSITIVE,
     Period,
     ProjectSpec,
@@ -30,6 +32,7 @@ from local_host.resume_screening import SUBJECT, TENANT, ScreeningService, cache
 
 ACCOUNT = "project_inbox"
 AGENT = "mailhub-project-reader"
+logger = logging.getLogger(__name__)
 
 
 class ProjectInbox:
@@ -129,6 +132,11 @@ class ProjectInbox:
         self.require_idle()
         account = self.account()
         specs = self.specs(account)
+        if spec.code in specs and "agent" not in spec.model_fields_set:
+            # Earlier clients only edit mailbox routing and access lists.
+            spec = spec.model_copy(update={"agent": specs[spec.code].agent})
+        if evaluate_text(spec.agent.responsibility).categories:
+            raise ProjectError("project_sensitive_responsibility", 422)
         if spec.alias and any(
             spec.alias.casefold() == other.alias.casefold() and other.code != spec.code
             for other in specs.values()
@@ -153,17 +161,11 @@ class ProjectInbox:
             "counts": self.store.counts(scope),
         }
 
-    def report(
-        self, code: str, period: Period, subject: str | None = None
-    ) -> dict[str, Any]:
-        account = self.account()
-        project = self.specs(account).get(code)
-        if not project or (subject is not None and not project.allows(subject)):
-            raise ProjectError("project_not_found", 404)
-        can_review = subject is None or project.allows(subject, review=True)
-        scope = account["scope"]
-        events = self.store.events(scope, code)
-        report = build_report(project.name, events, period, datetime.now(UTC))
+    def _build_report(
+        self, scope: str, project: ProjectSpec, period: Period, now: datetime
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        events = self.store.events(scope, project.code)
+        report = build_report(project.name, events, period, now)
         status = self.coverage(scope)
         counts = status["counts"]
         incomplete = bool(
@@ -183,6 +185,19 @@ class ProjectInbox:
         }
         if incomplete:
             report["text"] += "\n收件或分析覆盖尚不完整，结论仅基于已确认的内容。"
+        return report, events
+
+    def report(
+        self, code: str, period: Period, subject: str | None = None
+    ) -> dict[str, Any]:
+        account = self.account()
+        project = self.specs(account).get(code)
+        if not project or (subject is not None and not project.allows(subject)):
+            raise ProjectError("project_not_found", 404)
+        can_review = subject is None or project.allows(subject, review=True)
+        report, events = self._build_report(
+            account["scope"], project, period, datetime.now(UTC)
+        )
         if can_review:
             for event in report["pending"]:
                 current = next(
@@ -261,24 +276,63 @@ class ProjectInbox:
             "selected": code,
             "coverage": self.coverage(scope),
             "report": self.report(code, period) if code else None,
+            "scheduled_report": self.data.config(f"project-report:{scope}:{code}")
+            if code
+            else None,
             "unassigned": self.store.queue(scope, "unassigned"),
             "partial": [
                 r for r in self.store.queue(scope, "partial") if r["project"] == code
             ],
         }
 
+    def _scheduled_reports(self, account: dict[str, Any], now: datetime) -> None:
+        scope = account["scope"]
+        for spec in self.specs(account).values():
+            cadence = spec.agent.cadence
+            if cadence == "manual":
+                continue
+            key = f"project-report:{scope}:{spec.code}"
+            try:
+                if spec.agent.report_due(now, self.data.config(key)):
+                    report, _ = self._build_report(scope, spec, cadence, now)
+                    # Keep only the latest confirmed text in the encrypted local store.
+                    self.data.set_config(
+                        key,
+                        {
+                            "date": report["date"],
+                            "period": cadence,
+                            "text": report["text"],
+                            "generated_at": now.astimezone(BUSINESS_TZ).isoformat(),
+                        },
+                    )
+            except Exception:
+                # A failed local snapshot must not stop mail collection or other projects.
+                logger.exception("Could not generate scheduled project report")
+
     async def _schedule(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_sync = loop.time()
         while True:
-            account = self.data.config(ACCOUNT)
-            if (
-                account
-                and account.get("auto_sync")
-                and self.workspace.model_settings().ai_gateway_enabled
-                and self.specs(account)
-                and not self.active()
-            ):
-                self.start()
-            await asyncio.sleep(300)
+            try:
+                account = self.data.config(ACCOUNT)
+                if account:
+                    self._scheduled_reports(account, datetime.now(UTC))
+                if loop.time() >= next_sync:
+                    next_sync = loop.time() + 300
+                    if (
+                        account
+                        and account.get("auto_sync")
+                        and self.workspace.model_settings("projects").ai_gateway_enabled
+                        and self.specs(account)
+                        and not self.active()
+                    ):
+                        self.start()
+            except Exception as exc:
+                logger.warning("Project schedule check failed (%s)", type(exc).__name__)
+            # Wake on minute boundaries, including 23:59, without polling IMAP faster.
+            delay = 60 - datetime.now(UTC).second
+            until_sync = next_sync - loop.time()
+            await asyncio.sleep(min(delay, until_sync) if until_sync > 0 else delay)
 
     def start(
         self, *, reset: bool = False, claim: tuple[int, str] | None = None
@@ -393,7 +447,7 @@ class ProjectInbox:
             if not raw or len(raw) > MAX_MESSAGE_BYTES:
                 raise ValueError("unreadable")
             parsed, addresses, refs, automatic = await asyncio.to_thread(
-                parse_project_mail, raw
+                parse_project_mail, raw, self.workspace, "project:" + scope
             )
             subject = parsed["subject"]
             sender = parsed["sender"]
@@ -440,6 +494,9 @@ class ProjectInbox:
             code = next(iter(matches))
             project = specs[code]
             parts, partial = evidence_parts(parsed)
+            agent = project.agent
+            if not agent.include_attachments:
+                parts = parts[:2]
             context = [
                 {
                     "topic": e["topic"],
@@ -449,23 +506,27 @@ class ProjectInbox:
                     "due": e["due"],
                 }
                 for e in self.store.recent(scope, code)
+                if e["kind"] in agent.kinds
+                and (agent.include_attachments or e["source_part"] < 2)
             ]
             if not any(parts[1:]):
                 changes = []
                 partial = True
             else:
                 answer = await call_structured_model(
-                    self.workspace.model_settings(),
+                    self.workspace.model_settings("projects"),
                     system_prompt=AGENT_PROMPT,
                     payload={
                         "project": project.name,
+                        "responsibility": agent.responsibility,
+                        "allowed_kinds": agent.kinds,
                         "sent": metadata["date"],
                         "recent": context,
                         "subject_body_attachments": parts,
                     },
                     max_tokens=2400,
                 )
-                changes = validate_changes(answer, parts)
+                changes = validate_changes(answer, parts, allowed_kinds=agent.kinds)
             for change in changes:
                 change["owner"] = change["owner"] or project.owner
             self.store.save(

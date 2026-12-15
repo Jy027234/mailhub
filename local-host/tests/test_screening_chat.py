@@ -46,7 +46,7 @@ class FakeService:
         self.started: list[Any] = []
         self.start_error: Exception | None = None
 
-    def model_settings(self) -> object:
+    def model_settings(self, purpose="") -> object:
         return object()
 
     def active_id(self) -> str | None:
@@ -433,6 +433,19 @@ async def test_message_length_is_bounded() -> None:
 
     with pytest.raises(ScreeningChatError, match="chat_message_too_long"):
         await chat.send("x" * 2_001)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["密送给", "密件抄送", "BCC:", "暗送"])
+async def test_never_route_or_persist_blind_addresses(label: str) -> None:
+    service = FakeService()
+    chat = ScreeningChat(service)  # type: ignore[arg-type]
+    result = await chat.send(
+        f"帮我写邮件给 a@example.test，{label} private@example.test"
+    )
+    assert "密送栏" in result["messages"][-1]["content"]
+    assert "private@example.test" not in str(service.store.configs)
+    assert not service.started
 
 
 @pytest.mark.asyncio

@@ -23,7 +23,7 @@ class FakeService:
     def __init__(self) -> None:
         self.store = FakeStore()
 
-    def model_settings(self) -> object:
+    def model_settings(self, purpose="") -> object:
         return object()
 
 
@@ -212,7 +212,7 @@ async def test_writing_saves_a_draft_without_sending(
 
 
 @pytest.mark.asyncio
-async def test_explicit_write_and_send_sends_only_after_draft_creation(
+async def test_explicit_write_and_send_requires_review_of_generated_draft(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chat, _, outbox = _chat()
@@ -225,9 +225,9 @@ async def test_explicit_write_and_send_sends_only_after_draft_creation(
 
     assert result is not None
     assert outbox.draft_calls[0]["to"] == ["alice@example.test"]
-    assert outbox.send_calls == [("outbox-1", 1)]
-    assert result["outbox"]["status"] == "sending"
-    assert "正在处理" in result["reply"]
+    assert outbox.send_calls == []
+    assert result["outbox"]["status"] == "draft"
+    assert "尚未发送" in result["reply"]
 
 
 @pytest.mark.asyncio
@@ -247,7 +247,7 @@ async def test_send_without_recipient_asks_without_creating_a_draft(
 
 
 @pytest.mark.asyncio
-async def test_editing_a_selected_draft_then_sends_updated_revision(
+async def test_editing_a_selected_draft_requires_confirmation_of_updated_revision(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chat, _, outbox = _chat()
@@ -282,6 +282,12 @@ async def test_editing_a_selected_draft_then_sends_updated_revision(
     assert outbox.records[0]["subject"] == "项目沟通"
     assert outbox.records[0]["body_text"] == "您好，想聊项目安排。"
     assert outbox.records[0]["revision"] == 5
+    assert outbox.send_calls == []
+    assert result["outbox"]["status"] == "draft"
+    result = await chat.handle(
+        "请确认发送。", _history("请确认发送。"), last_outbox_id="draft-1"
+    )
+    assert result is not None
     assert outbox.send_calls == [("draft-1", 5)]
     assert result["outbox"]["status"] == "sending"
 
@@ -457,8 +463,120 @@ async def test_forward_uses_a_referenced_saved_group_or_subject_only() -> None:
             "body_text": "",
         }
     ]
-    assert outbox.send_calls == [("outbox-1", 1)]
-    assert result["outbox"]["status"] == "sending"
+    assert outbox.send_calls == []
+    assert result["outbox"]["status"] == "draft"
+    assert "尚未发送" in result["reply"]
+    followup = await chat.handle(
+        "发送草稿", _history("发送草稿"), last_outbox_id=result["outbox_id"]
+    )
+    assert followup is not None
+    assert "右侧核对" in followup["reply"]
+    assert outbox.send_calls == []
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("，不要发给 b@example.test", []),
+        (" 或者 b@example.test", []),
+        ("，b@invalid", []),
+        ("，先不发", ["a@example.test"]),
+        (
+            "、b@example.test 以及 c@example.test",
+            ["a@example.test", "b@example.test", "c@example.test"],
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_screening_forward_only_drafts_a_single_recipient_list(
+    suffix: str, expected: list[str]
+) -> None:
+    chat, service, outbox = _chat()
+    service.store.jobs["job"] = {
+        "id": "job",
+        "results": [{"id": "one", "name": "林晓"}],
+    }
+    message = "转发林晓的邮件给 a@example.test" + suffix
+    result = await chat.handle(message, _history(message), context={"job_id": "job"})
+    assert result is not None
+    assert outbox.send_calls == []
+    if expected:
+        assert result["outbox"]["to"] == expected
+        assert result["outbox"]["status"] == "draft"
+    else:
+        assert outbox.forward_calls == []
+        assert "列在一起" in result["reply"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "发送草稿，先不发",
+        "确认发送吗？",
+        "如果明天收到回复就发出去",
+        "别发送这封邮件",
+        "“发送草稿”是什么意思？",
+        "发送这封邮件给 other@example.test",
+    ],
+)
+async def test_only_standalone_commands_can_send_selected_draft(message: str) -> None:
+    chat, _, outbox = _chat()
+    draft = await outbox.draft(
+        to=["first@example.test"], subject="主题", body_text="正文"
+    )
+    result = await chat.handle(message, _history(message), last_outbox_id=draft["id"])
+    assert result is not None
+    assert outbox.get(draft["id"]) == draft
+    assert outbox.send_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["cc", "bcc"])
+async def test_copy_addresses_require_panel_review_and_are_not_model_input(
+    monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    chat, _, outbox = _chat()
+    draft = await outbox.draft(to=["to@example.test"], subject="主题", body_text="正文")
+    outbox.records[0][role] = ["hidden@example.test"]
+    payloads: list[dict[str, Any]] = []
+    _install_model(monkeypatch, _output(), payloads=payloads)
+    result = await chat.handle(
+        "润色正文", _history("密送 hidden@example.test"), last_outbox_id=draft["id"]
+    )
+    assert result and "核对" in result["reply"]
+    assert len(payloads) == 1 and "hidden@example.test" not in str(payloads)
+    result = await chat.handle("发送草稿", [], last_outbox_id=draft["id"])
+    assert result and "右侧核对" in result["reply"]
+    assert not outbox.send_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["抄送给", "密送给", "密件抄送给", "CC:", "BCC 给"])
+async def test_copy_requests_never_become_public_recipients(role: str) -> None:
+    chat, _, outbox = _chat()
+    draft = await outbox.draft(to=["to@example.test"], subject="主题", body_text="正文")
+    message = f"转发给 a@example.test，{role} hidden@example.test"
+    assert chat._recipient_addresses(message) == []
+    assert chat._recipient_addresses(f"转发并{role} hidden@example.test") == []
+    result = await chat.handle(message, [], last_outbox_id=draft["id"])
+    assert result and "右侧" in result["reply"]
+    assert result["outbox"] == draft
+    assert not outbox.send_calls and not outbox.forward_calls
+
+
+@pytest.mark.asyncio
+async def test_changing_recipients_and_requesting_send_only_updates_draft() -> None:
+    chat, _, outbox = _chat()
+    draft = await outbox.draft(
+        to=["first@example.test"], subject="主题", body_text="正文"
+    )
+    message = "把收件人改为 second@example.test，然后发送草稿"
+    result = await chat.handle(message, _history(message), last_outbox_id=draft["id"])
+    assert result is not None
+    assert result["outbox"]["to"] == ["second@example.test"]
+    assert result["outbox"]["status"] == "draft"
+    assert outbox.send_calls == []
 
 
 @pytest.mark.asyncio

@@ -26,3 +26,4 @@ local-host/data/
 
 # Local mailbox analyses, screenshots, test exports and temporary files.
 /work/
+/design-qa.md

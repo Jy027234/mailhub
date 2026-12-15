@@ -39,20 +39,55 @@ def endpoint(channel):
 
 
 async def notify(person, now):
+    account = person.key()
     state = person.state()
     if state["muted"] or state["temporary"] or not state.get("channel") or now.hour < 9:
         return
     channel = state["channel"]
-    key = person.key() + "/notification"
+    key = account + "/notification"
     day = str(now.date())
-    if (person.store.config(key) or {}).get("day") == day:
+    previous = person.store.config(key) or {}
+    incremental = previous.get("day") == day
+    mode = state.get("delivery", "daily")
+    if incremental and mode not in ("urgent", "overdue", "both"):
         return
-    reminders = [r for r in person.dashboard()["reminders"] if not r["dismissed"]]
-    if not reminders:
+    # One daily ledger per account, even if the robot or task wording changes.
+    seen = dict(previous.get("seen", {})) if incremental else {}
+    legacy = incremental and "seen" not in previous
+    batch = {}
+    for item in person.dashboard()["reminders"]:
+        if item["dismissed"]:
+            continue
+        task = item["task"]
+        level = 2 if item["overdue"] else int(item["high"])
+        if incremental and not legacy:
+            last = seen.get(task, 0)
+            urgent = mode in ("urgent", "both") and item["high"] and last < 1
+            overdue = mode in ("overdue", "both") and item["overdue"] and last < 2
+            if not urgent and not overdue:
+                continue
+        batch[task] = level
+    if person.key() != account:
         return
+    if legacy:
+        # Legacy receipts lack item IDs. Establish a baseline without resending.
+        person.store.set_config(key, {**previous, "seen": batch})
+        return
+    if not batch:
+        return
+    label = "新增或升级提醒" if incremental else "近期提醒"
     # Reserve before sending. Do not repeat a delivery with an uncertain outcome.
-    status = dict(day=day, channel=channel, result="送达待确认")
+    status = dict(
+        day=day,
+        clock=now.strftime("%H:%M"),
+        channel=channel,
+        count=len(batch),
+        incremental=incremental,
+        seen={**seen, **batch},
+        result="送达待确认",
+    )
     person.store.set_config(key, status)
+    result = "送达未确认，请检查机器人配置"
     try:
         async with httpx.AsyncClient(
             timeout=10, trust_env=False, follow_redirects=False
@@ -62,20 +97,20 @@ async def notify(person, now):
                 json={
                     "msgtype": "text",
                     "text": {
-                        "content": f"MailHub · {day} 有 {len(reminders)} 项近期提醒，请打开本机工作台核对。"
+                        "content": f"MailHub · {day} 有 {len(batch)} 项{label}，请打开本机工作台核对。"
                     },
                 },
             )
             response.raise_for_status()
             reply = response.json()
-            status["result"] = (
-                "机器人已接收"
-                if isinstance(reply, dict) and reply.get("errcode") == 0
-                else "机器人未接收"
-            )
-    except (httpx.HTTPError, ValueError, ScreeningError):
-        status["result"] = "送达未确认，请检查机器人配置"
-    person.store.set_config(key, status)
+            if isinstance(reply, dict) and type(reply.get("errcode")) is int:
+                result = "机器人已接收" if reply["errcode"] == 0 else "机器人未接收"
+    except ScreeningError:
+        result = "未发送，请检查机器人配置"
+    except (httpx.HTTPError, ValueError):
+        pass
+    if person.store.config(key) == status:
+        person.store.set_config(key, {**status, "result": result})
 
 
 async def learn_updates(person, now):

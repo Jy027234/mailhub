@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import smtplib
 from email import policy
+from email.message import EmailMessage
 from email.parser import BytesParser
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from typing import Any
 import pytest
 
 from local_host.config import HostSettings
+from local_host.mail_chat import WorkspaceMailChat
 from local_host.mail_outbox import MailOutbox, MailOutboxError
 from local_host.resume_screening import ScreeningService
 from local_host.screening_mail import _raw_cache_key
@@ -137,8 +139,9 @@ class FakeSMTP:
     def mail(self, _sender: str) -> tuple[int, bytes]:
         return 250, b"sender accepted"
 
-    def rcpt(self, _recipient: str) -> tuple[int, bytes]:
-        if self.outcome == "rcpt_reject":
+    def rcpt(self, recipient: str) -> tuple[int, bytes]:
+        self.hub.recipients.append(recipient)
+        if self.outcome == "rcpt_reject" or recipient == self.hub.reject:
             return 550, b"recipient rejected"
         return 250, b"recipient accepted"
 
@@ -159,6 +162,8 @@ class FakeSMTP:
 
 class FakeSMTPHub:
     def __init__(self) -> None:
+        self.recipients: list[str] = []
+        self.reject: str | None = None
         self.outcomes: list[str] = []
         self.wires: list[bytes] = []
 
@@ -303,6 +308,129 @@ async def test_original_forward_can_add_recipient_later_and_keeps_attachments(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("screening", [False, True])
+async def test_forward_scrubs_blind_copies_from_all_outgoing_mime_but_keeps_source(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    screening: bool,
+) -> None:
+    service, outbox, smtp, _ = workspace
+    inner = (
+        b"Bcc: hidden1@example.test\r\n"
+        b"bcc: hidden2@example.test\r\n"
+        b"Resent-Bcc: hidden3@example.test\r\n" + _source_message()
+    )
+    source = EmailMessage()
+    source["Subject"] = "Outer"
+    source["Bcc"] = "hidden4@example.test"
+    source["Resent-Bcc"] = "hidden5@example.test"
+    source["Cc"] = "visible@example.test"
+    source.set_content("Outer message")
+    source.add_attachment(
+        BytesParser(policy=policy.default).parsebytes(inner), filename="nested.eml"
+    )
+    source.add_attachment(
+        inner, maintype="application", subtype="octet-stream", filename="binary.EML"
+    )
+    raw = source.as_bytes(policy=policy.SMTP)
+    if screening:
+        _save_job(service, ["one"])
+        service.store.cache(
+            _raw_cache_key(SENDER, "INBOX", "77", 100),
+            {"raw_base64": base64.b64encode(raw).decode("ascii")},
+        )
+        draft = await outbox.forward(["to@example.test"], "job-1", ["one"])
+    else:
+        draft = await outbox.from_original(
+            raw=raw,
+            sender=SENDER,
+            action="forward",
+            to=["to@example.test"],
+            body_text="",
+        )
+    item_id = draft["items"][0]["id"]
+    wire = outbox.raw(draft["id"], item_id)
+    parsed = BytesParser(policy=policy.default).parsebytes(wire)
+    assert b"hidden" not in wire
+    assert all("Bcc" not in part and "Resent-Bcc" not in part for part in parsed.walk())
+    original = next(p for p in parsed.walk() if p.get_filename() == "原始邮件.eml")
+    assert original.get_content()["Cc"] == "visible@example.test"
+    nested = [p for p in parsed.walk() if p.get_filename() == "nested.eml"]
+    assert len(nested) == 2
+    assert all(
+        p.get_content()["Message-ID"] == "<candidate@example.test>" for p in nested
+    )
+    binaries = [p for p in parsed.walk() if p.get_filename() == "binary.EML"]
+    assert len(binaries) == 2
+    for part in binaries:
+        binary = part.get_payload(decode=True)
+        assert b"hidden" not in binary
+        assert b"candidate@example.test" in binary
+    await outbox.send(draft["id"], draft["revision"])
+    await outbox.close()
+    assert smtp.wires == [wire]
+    saved = service.store.outbox_get(draft["id"])
+    assert saved is not None
+    assert base64.b64decode(saved["items"][0]["_source_raw"]) == raw
+
+
+@pytest.mark.asyncio
+async def test_forward_refuses_opaque_encoded_message_headers(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    _, outbox, smtp, _ = workspace
+    source = (
+        b"Subject: Outer\r\nContent-Type: message/rfc822\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n"
+        + base64.b64encode(b"Bcc: hidden@example.test\r\n" + _source_message())
+    )
+    with pytest.raises(MailOutboxError, match="mail_outbox_source_invalid"):
+        await outbox.from_original(
+            raw=source,
+            sender=SENDER,
+            action="forward",
+            to=["to@example.test"],
+            body_text="",
+        )
+    assert not outbox.list()
+    assert not smtp.wires
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["pending", "failed"])
+async def test_legacy_cached_forward_is_sanitized_on_preview_and_delivery(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    status: str,
+) -> None:
+    service, outbox, smtp, _ = workspace
+    draft = await outbox.from_original(
+        raw=_source_message(),
+        sender=SENDER,
+        action="forward",
+        to=["to@example.test"],
+        body_text="",
+    )
+    old = service.store.outbox_get(draft["id"])
+    assert old is not None
+    item = old["items"][0]
+    old_wire = base64.b64decode(item["_wire"]).replace(
+        b"From: Candidate", b"Resent-Bcc: hidden@example.test\r\nFrom: Candidate"
+    )
+    assert b"hidden@example.test" in old_wire
+    item["_wire"] = base64.b64encode(old_wire).decode("ascii")
+    item["status"] = status
+    if status == "failed":
+        old["status"] = "failed"
+    service.store.outbox_save(old)
+
+    preview = outbox.raw(draft["id"], item["id"])
+    assert b"hidden@example.test" not in preview
+    await outbox.send(draft["id"], draft["revision"])
+    await outbox.close()
+    assert smtp.wires == [preview]
+    assert outbox.raw(draft["id"], item["id"]) == preview
+
+
+@pytest.mark.asyncio
 async def test_original_requires_current_account_and_valid_reply_address(
     workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
 ) -> None:
@@ -343,6 +471,10 @@ async def test_compose_draft_wire_send_and_sent_copy_are_persisted(
         "updated_at",
         "sender",
         "to",
+        "cc",
+        "bcc",
+        "has_source",
+        "requires_review",
         "subject",
         "body_text",
         "source_job_id",
@@ -373,6 +505,108 @@ async def test_compose_draft_wire_send_and_sent_copy_are_persisted(
     assert sent["items"][0]["sent_copy_status"] == "saved"
     assert len(smtp.wires) == 1
     assert imap.append_calls == 1
+
+
+@pytest.mark.parametrize("kind", ["compose", "reply", "forward"])
+@pytest.mark.asyncio
+async def test_copy_recipients_delivered_but_blind_copies_never_in_mime(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    kind: str,
+) -> None:
+    service, outbox, smtp, _ = workspace
+    raw = b"Bcc: private@example.test\r\n" + _source_message()
+    if kind == "compose":
+        draft = await outbox.draft([], "主题", "正文")
+    else:
+        draft = await outbox.from_original(
+            raw=raw, sender=SENDER, action=kind, to=[], body_text="正文"
+        )
+    record_id = draft["id"]
+    to = ["to@example.test"]
+    cc = ["copy@example.test"]
+    bcc = ["blind@example.test"]
+    draft = outbox.update(record_id, 1, to, "主题", "正文", cc=cc, bcc=bcc)
+    # A later chat edit or older client must preserve both fields.
+    reopened = MailOutbox(service)
+    draft = reopened.update(record_id, 2, to, "新主题", "新正文")
+    assert draft["cc"] == cc and draft["bcc"] == bcc
+    assert draft["has_source"] == (kind != "compose")
+    if kind != "compose":
+        assert reopened.source_raw(record_id) == raw
+    else:
+        with pytest.raises(MailOutboxError, match="source_required"):
+            reopened.source_raw(record_id)
+    await reopened.send(record_id, draft["revision"])
+    await reopened.close()
+    assert smtp.recipients == to + cc + bcc
+    (wire,) = smtp.wires
+    assert wire == reopened.raw(record_id, draft["items"][0]["id"])
+    assert b"blind@example.test" not in wire and b"private@example.test" not in wire
+    parsed = BytesParser(policy=policy.default).parsebytes(wire)
+    assert parsed["To"] == to[0]
+    assert parsed["Cc"] == cc[0]
+    assert all("Bcc" not in part for part in parsed.walk())
+    assert parsed.is_multipart() == (kind == "forward")
+    service.store.set_config("account", {"email_address": "other@example.test"})
+    with pytest.raises(MailOutboxError, match="account_changed"):
+        reopened.source_raw(record_id)
+
+
+@pytest.mark.asyncio
+async def test_copy_validation_legacy_drafts_clear_and_smtp_rejection(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    service, outbox, smtp, _ = workspace
+    to = ["to@example.test"]
+    record_id = (await outbox.draft(to, "标题", "正文"))["id"]
+    old = service.store.outbox_get(record_id)
+    assert old is not None
+    del old["cc"], old["bcc"]
+    service.store.outbox_save(old)
+    assert outbox.get(record_id)["bcc"] == outbox.get(record_id)["cc"] == []
+    for cc, bcc, error in [
+        ([], ["TO@example.test"], "recipient_duplicate"),
+        (["c@example.test"], ["C@example.test"], "recipient_duplicate"),
+        (["bad\r\nCc: injected@example.test"], [], "recipient_invalid"),
+        ([], [f"{i}@example.test" for i in range(10)], "recipient_count_invalid"),
+    ]:
+        with pytest.raises(MailOutboxError, match=error):
+            outbox.update(record_id, 1, to, "标题", "正文", cc=cc, bcc=bcc)
+    smtp.reject = "blind@example.test"
+    outbox.update(
+        record_id, 1, to, "标题", "正文", cc=["c@example.test"], bcc=[smtp.reject]
+    )
+    await outbox.send(record_id, 2)
+    await outbox.close()
+    assert not smtp.wires
+    assert outbox.get(record_id)["status"] == "failed"
+    cleared = outbox.update(record_id, 2, to, "标题", "正文", cc=[], bcc=[])
+    assert cleared["cc"] == cleared["bcc"] == []
+    assert b"Cc:" not in outbox.raw(record_id, cleared["items"][0]["id"])
+
+
+@pytest.mark.parametrize(
+    ("to", "expected"),
+    [
+        (SENDER, []),
+        (f"{SENDER}, next@example.test", ["next@example.test"]),
+        ("one@example.test, two@example.test", []),
+    ],
+)
+@pytest.mark.asyncio
+async def test_reply_to_own_message_never_defaults_to_self_or_reply_all(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    to: str,
+    expected: list[str],
+) -> None:
+    _, outbox, _, _ = workspace
+    raw = (
+        f"From: {SENDER.upper()}\r\nReply-To: {SENDER}\r\nTo: {to}\r\n\r\ntext".encode()
+    )
+    draft = await outbox.from_original(
+        raw=raw, sender=SENDER, action="reply", to=[], body_text="跟进"
+    )
+    assert draft["to"] == expected
 
 
 @pytest.mark.asyncio
@@ -445,6 +679,12 @@ async def test_validation_revision_and_account_isolation(
         outbox.update(draft["id"], 0, ["to@example.test"], "主题", "正文")
     updated = outbox.update(draft["id"], 1, ["to@example.test"], "主题", "正文")
     assert updated["revision"] == 2
+    assert updated["requires_review"]
+    blocked = await WorkspaceMailChat(service, outbox).handle(
+        "发送草稿", [], last_outbox_id=draft["id"]
+    )
+    assert blocked and "右侧核对" in blocked["reply"]
+    assert outbox.get(draft["id"])["status"] == "draft"
     service.store.set_config(
         "account", {"email_address": "other@example.test", "folders": []}
     )

@@ -31,6 +31,13 @@ async def test_review_scope_history_evidence_drafts(screening, monkeypatch):  # 
     original["Subject"] = "Factory RFQ"
     original.set_content("Please verify quotation.")
     original.add_attachment("Delivery on Dec 30", filename="schedule.txt")
+    original.add_attachment(
+        b"logo",
+        maintype="image",
+        subtype="png",
+        filename="logo.png",
+        disposition="inline",
+    )
     raw = original.as_bytes()
 
     async def read(key):
@@ -75,8 +82,13 @@ async def test_review_scope_history_evidence_drafts(screening, monkeypatch):  # 
     result = await chat.send("总结", selection_request=focus([FIRST], "summary"))
     assert not result["outbox"] and result["frontdesk"] == "selected_mail"
     assert "Delivery on Dec 30" in calls[0]["mail"][0]["attachments"][0]["text"]
+    assert calls[0]["mail"][0]["attachments"][1]["inline"]
+    assert (
+        "附件提取到文字 1/1 个 · 内嵌图提取到文字 0/1 张"
+        in result["messages"][-1]["content"]
+    )
     assert result["messages"][-1]["mail_sources"] == [
-        dict(origin="mailbox", id=FIRST, subject="Factory RFQ")
+        dict(origin="mailbox", id=FIRST, number=1, subject="Factory RFQ")
     ]
     group = await chat.send("比较", selection_request=focus([FIRST, SECOND]))
     assert "2/2" in group["messages"][-1]["content"] and not group["outbox"]
@@ -155,3 +167,4 @@ async def test_large_group_reduces_every_batch_before_final_analysis(
     answer = result["messages"][-1]
     assert "12/12" in answer["content"]
     assert [m["id"] for m in answer["mail_sources"]] == [keys[1], keys[7]]
+    assert [m["number"] for m in answer["mail_sources"]] == [2, 8]

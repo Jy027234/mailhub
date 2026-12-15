@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mailhub.connectors.imap_inventory import ImapInventoryError
 from mailhub.mime import MAX_MESSAGE_BYTES
 from mailhub.projects import BUSINESS_TZ, SENSITIVE, evidence_parts
+from local_host.screening_store import cache_identity
 from local_host.ai import GatewayError, call_structured_model
 from local_host.dlp import evaluate_text
 from local_host.project_discovery import FOOTER, PRIVATE
@@ -138,7 +139,7 @@ class Organizer:
             "organize:"
             + cache_key(
                 account["email_address"].casefold(),
-                account["credential_ref"],
+                account.get("workspace_ref") or account["credential_ref"],
                 account["imap_host"],
                 account["imap_port"],
             )
@@ -191,7 +192,7 @@ class Organizer:
         prefix = self._prefix()
         if self.task and not self.task.done():
             raise ScreeningError("organize_busy")
-        settings = self.service.model_settings()
+        settings = self.service.model_settings("analysis")
         if not settings.ai_gateway_enabled:
             raise ScreeningError("model_gateway_unconfigured")
         previous = self.record(previous_id).get("plan") if previous_id else None
@@ -358,7 +359,6 @@ class Organizer:
             else:
                 candidates.append(row)
         self.store.set_config(key, job)
-        address = account["email_address"]
         for i in range(0, len(candidates), 8):
             self._check(key)
             batch = candidates[i : i + 8]
@@ -366,7 +366,8 @@ class Organizer:
             missing: dict[tuple[str, str], list[int]] = {}
             for _, folder, validity, h in batch:
                 raw = _cached_raw(
-                    self.service, _raw_cache_key(address, folder, validity, h.uid)
+                    self.service,
+                    _raw_cache_key(cache_identity(account), folder, validity, h.uid),
                 )
                 if raw:
                     bodies[folder, h.uid] = raw
@@ -389,7 +390,9 @@ class Organizer:
                 try:
                     parsed = await _extract_cached_or_raw(
                         self.service,
-                        _parsed_cache_key(address, folder, validity, h.uid),
+                        _parsed_cache_key(
+                            cache_identity(account), folder, validity, h.uid
+                        ),
                         raw,
                     )
                     domain = (h.from_address or "").rpartition("@")[2]
@@ -465,7 +468,11 @@ class Organizer:
                     if decision.group is None:
                         continue
                     sid = uuid4().hex
-                    _cache_raw(self.service, _raw_cache_key(address, **ref), raw)
+                    _cache_raw(
+                        self.service,
+                        _raw_cache_key(cache_identity(account), **ref),
+                        raw,
+                    )
                     job["sources"][sid] = ref
                     job["items"].append(
                         dict(
