@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install
-        run: pip install -e ".[dev,screening]"
+        run: pip install -e ".[dev,postgres,screening]"
       - name: Tests
         run: python -m pytest -q --no-header
       - name: Ruff

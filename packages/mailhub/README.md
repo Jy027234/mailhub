@@ -128,7 +128,7 @@ only.
 Run locally from this directory:
 
 ```text
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev,postgres,screening]"
 python -m pytest
 ruff check src tests scripts
 ruff format --check src tests scripts
