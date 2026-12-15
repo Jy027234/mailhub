@@ -27,6 +27,7 @@ dev = [
   "pytest>=8.0",
   "pytest-asyncio>=0.24",
   "pyyaml>=6.0,<7",
+  "types-PyYAML>=6.0,<7",
   "ruff==0.15.12",
   # Only needed to run scripts/smtp_wire_conformance.py, which drives the real
   # connector against a local implicit-TLS capture server.  The harness imports
