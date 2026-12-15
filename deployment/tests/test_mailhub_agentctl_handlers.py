@@ -149,6 +149,40 @@ def test_mailhub_handler_rejects_non_uuid_path_argument(
         asyncio.run(mail_message_analyze(invocation))
 
 
+def test_mailhub_handler_forwards_configured_api_bearer_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAILHUB_BASE_URL", "http://127.0.0.1:8090")
+    monkeypatch.setenv("MAILHUB_API_AUTH_TOKEN", "secret-api-token")
+    captured: dict[str, str] = {}
+
+    class FakeResponse:
+        def __enter__(self) -> "FakeResponse":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            del args
+
+        def read(self, _limit: int) -> bytes:
+            return b'{"data":{}}'
+
+    def fake_urlopen(request: object, *, timeout: float) -> FakeResponse:
+        del timeout
+        captured["authorization"] = request.get_header("Authorization")  # type: ignore[attr-defined]
+        return FakeResponse()
+
+    monkeypatch.setattr("mailhub_agentctl_handlers.request.urlopen", fake_urlopen)
+    invocation = {
+        "validated_arguments": {"message_id": "00000000-0000-0000-0000-000000000001"},
+        "trace_id": "trace-1",
+        "idempotency_key": "idem-1",
+        "tenant_id": "tenant-1",
+        "subject_id": "subject-1",
+    }
+    asyncio.run(mail_message_analyze(invocation))
+    assert captured["authorization"] == "Bearer secret-api-token"
+
+
 def test_mailhub_send_handler_requires_revision_and_digest_binding() -> None:
     invocation = {
         "validated_arguments": {

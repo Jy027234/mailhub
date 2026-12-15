@@ -94,6 +94,76 @@ async def test_identity_denies_missing_scope(client: httpx.AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "payload", "key_header", "conflict_code"),
+    [
+        (
+            "/v1/mail-host/actions/execute",
+            {"action": {"action_id": "action-1"}},
+            {"Idempotency-Key": "shared-action-key"},
+            "action_idempotency_conflict",
+        ),
+        (
+            "/v1/mail-host/knowledge/candidates",
+            {"candidate_id": "candidate-1"},
+            {"Idempotency-Key": "shared-knowledge-key"},
+            "knowledge_idempotency_conflict",
+        ),
+        (
+            "/v1/mail-host/knowledge/lifecycle/revoke",
+            {"request_id": "shared-revoke-key"},
+            {},
+            "knowledge_revoke_idempotency_conflict",
+        ),
+    ],
+)
+async def test_host_ledgers_reject_cross_tenant_idempotency_reuse(
+    client: httpx.AsyncClient,
+    path: str,
+    payload: dict[str, object],
+    key_header: dict[str, str],
+    conflict_code: str,
+) -> None:
+    first = await client.post(
+        path,
+        headers={**_auth(), **key_header},
+        json={**payload, "tenant_id": "tenant-1", "subject_id": "user-1"},
+    )
+    assert first.status_code == 200
+    replay = await client.post(
+        path,
+        headers={**_auth(), **key_header},
+        json={**payload, "tenant_id": "tenant-1", "subject_id": "user-1"},
+    )
+    assert replay.status_code == 200
+    collision = await client.post(
+        path,
+        headers={**_auth(), **key_header},
+        json={**payload, "tenant_id": "tenant-2", "subject_id": "user-2"},
+    )
+    assert collision.status_code == 409
+    assert collision.json() == {"code": conflict_code}
+
+
+@pytest.mark.asyncio
+async def test_reference_host_records_nested_identity_without_claiming_project_update(
+    client: httpx.AsyncClient,
+) -> None:
+    path = "/v1/mail-host/actions/execute"
+    action = {"action_id": "a1", "tenant_id": "t", "agent_subject_id": "owner"}
+    first = await client.post(path, headers=_auth(), json={"action": action})
+    assert first.json()["status"] == "recorded"
+    replay = await client.post(path, headers=_auth(), json={"action": action})
+    assert replay.json()["replayed"]
+    assert replay.json()["status"] == "recorded"
+    for bad in (
+        {"action": action, "tenant_id": "other"},
+        {"action": {"action_id": "a"}},
+    ):
+        assert (await client.post(path, headers=_auth(), json=bad)).status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_oauth_state_is_saved_and_consumed_once(
     client: httpx.AsyncClient,
 ) -> None:

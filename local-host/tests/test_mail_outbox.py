@@ -1,0 +1,488 @@
+"""Isolated persistence and SMTP/IMAP tests for the local mail outbox."""
+
+from __future__ import annotations
+
+import base64
+import smtplib
+from email import policy
+from email.parser import BytesParser
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from local_host.config import HostSettings
+from local_host.mail_outbox import MailOutbox, MailOutboxError
+from local_host.resume_screening import ScreeningService
+from local_host.screening_mail import _raw_cache_key
+from local_host.stores import LocalStores
+
+SENDER = "screening@example.test"
+
+
+@pytest.fixture()
+def settings(tmp_path: Path) -> HostSettings:
+    return HostSettings(
+        service_token="screening-test-service-token-0123456789",
+        encryption_secret="screening-test-encryption-secret-0123456789",
+        database_path=tmp_path / "screening.db",
+        mailhub_api_url="http://127.0.0.1:8000",
+        gmail_enabled=False,
+        gmail_client_id="",
+        gmail_client_secret="",
+        gmail_redirect_uri="http://127.0.0.1:8090/oauth/gmail/callback",
+        gmail_scopes=(),
+        ai_gateway_url=None,
+        ai_gateway_model="test-model",
+        ai_gateway_api_key="not-used",
+        smtp_host="smtp.example.test",
+        smtp_port=465,
+    )
+
+
+def _source_message(subject: str = "候选人简历") -> bytes:
+    return (
+        "From: Candidate <candidate@example.test>\r\n"
+        "To: hiring@example.test\r\n"
+        "Date: Sun, 15 Nov 2026 12:00:00 +0000\r\n"
+        f"Subject: {subject}\r\n"
+        "Message-ID: <candidate@example.test>\r\n"
+        "MIME-Version: 1.0\r\n"
+        'Content-Type: multipart/related; boundary="related-boundary"\r\n'
+        "\r\n"
+        "--related-boundary\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "\r\n"
+        '<html><body><img src="cid:logo@example.test">简历内容</body></html>\r\n'
+        "--related-boundary\r\n"
+        "Content-Type: image/png\r\n"
+        "Content-ID: <logo@example.test>\r\n"
+        "Content-Transfer-Encoding: base64\r\n"
+        "Content-Disposition: inline; filename=logo.png\r\n"
+        "\r\n"
+        "aGVsbG8=\r\n"
+        "--related-boundary\r\n"
+        "Content-Type: application/pdf\r\n"
+        "Content-Disposition: attachment; filename=resume.pdf\r\n"
+        "Content-Transfer-Encoding: base64\r\n"
+        "\r\n"
+        "cGRmLXRlc3Q=\r\n"
+        "--related-boundary--\r\n"
+    ).encode("utf-8")
+
+
+class FakeIMAP:
+    def __init__(self, hub: FakeIMAPHub) -> None:
+        self.hub = hub
+        self.selected = ""
+
+    def select(self, folder: str, readonly: bool = False) -> tuple[str, list[bytes]]:
+        del readonly
+        self.selected = folder
+        return "OK", [b"0"]
+
+    def uid(self, *args: Any) -> tuple[str, list[bytes]]:
+        search_id = str(args[-1]).strip('"') if args else ""
+        return "OK", [b"1"] if search_id in self.hub.message_ids else [b""]
+
+    def append(
+        self, folder: str, flags: str, date_time: object, wire: bytes
+    ) -> tuple[str, list[bytes]]:
+        del folder, flags, date_time
+        self.hub.append_calls += 1
+        if self.hub.fail_append:
+            return "NO", [b"append rejected"]
+        parsed = BytesParser(policy=policy.default).parsebytes(wire, headersonly=True)
+        self.hub.message_ids.add(str(parsed.get("Message-ID", "")))
+        return "OK", [b"append complete"]
+
+    def logout(self) -> tuple[str, list[bytes]]:
+        return "BYE", [b"logout"]
+
+
+class FakeIMAPHub:
+    def __init__(self) -> None:
+        self.message_ids: set[str] = set()
+        self.append_calls = 0
+        self.fail_append = False
+
+    def connect(self, _credential: dict[str, str]) -> FakeIMAP:
+        return FakeIMAP(self)
+
+    def _connect(self, credential: dict[str, str]) -> FakeIMAP:
+        return self.connect(credential)
+
+
+class FakeSMTP:
+    def __init__(self, hub: FakeSMTPHub, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        self.hub = hub
+        self.outcome = hub.outcomes.pop(0) if hub.outcomes else "accept"
+
+    def ehlo(self) -> tuple[int, bytes]:
+        return 250, b"hello"
+
+    def has_extn(self, name: str) -> bool:
+        return name.casefold() == "starttls"
+
+    def starttls(self, **kwargs: Any) -> tuple[int, bytes]:
+        del kwargs
+        return 220, b"tls ready"
+
+    def login(self, username: str, password: str) -> tuple[int, bytes]:
+        assert username == SENDER
+        assert password == "smtp-test-password"
+        return 235, b"authenticated"
+
+    def mail(self, _sender: str) -> tuple[int, bytes]:
+        return 250, b"sender accepted"
+
+    def rcpt(self, _recipient: str) -> tuple[int, bytes]:
+        if self.outcome == "rcpt_reject":
+            return 550, b"recipient rejected"
+        return 250, b"recipient accepted"
+
+    def rset(self) -> tuple[int, bytes]:
+        return 250, b"reset"
+
+    def data(self, wire: bytes) -> tuple[int, bytes]:
+        self.hub.wires.append(wire)
+        if self.outcome == "unknown":
+            raise OSError("synthetic disconnect after DATA")
+        if self.outcome == "data_reject":
+            raise smtplib.SMTPDataError(550, b"message rejected")
+        return 250, b"accepted"
+
+    def quit(self) -> tuple[int, bytes]:
+        return 221, b"bye"
+
+
+class FakeSMTPHub:
+    def __init__(self) -> None:
+        self.outcomes: list[str] = []
+        self.wires: list[bytes] = []
+
+    def connect(self, *args: Any, **kwargs: Any) -> FakeSMTP:
+        return FakeSMTP(self, *args, **kwargs)
+
+
+@pytest.fixture()
+def workspace(
+    settings: HostSettings, monkeypatch: pytest.MonkeyPatch
+) -> tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub]:
+    stores = LocalStores(settings.database_path, settings.encryption_secret)
+    stores.initialize()
+    credential_ref = stores.store_imap_credential(
+        tenant_id="b4-tenant",
+        subject_id="b4-user",
+        username=SENDER,
+        password="application-password-test-only",
+    )
+    service = ScreeningService(settings, stores)
+    service.initialize()
+    service.store.set_config(
+        "account",
+        {
+            "email_address": SENDER,
+            "imap_host": "imap.example.test",
+            "imap_port": 993,
+            "credential_ref": credential_ref,
+            "folders": [
+                {"name": "INBOX", "folder_ref": "INBOX"},
+                {"name": "Sent", "folder_ref": "Sent"},
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "credential",
+        lambda _account: {"username": SENDER, "password": "smtp-test-password"},
+    )
+    smtp = FakeSMTPHub()
+    imap = FakeIMAPHub()
+    monkeypatch.setattr("smtplib.SMTP_SSL", smtp.connect)
+    monkeypatch.setattr("smtplib.SMTP", smtp.connect)
+    monkeypatch.setattr(service, "reader", lambda _account: imap)
+    outbox = MailOutbox(service)
+    outbox.initialize()
+    return service, outbox, smtp, imap
+
+
+def _save_job(service: ScreeningService, result_ids: list[str]) -> None:
+    service.store.save_job(
+        {
+            "id": "job-1",
+            "status": "completed",
+            "created_at": "2026-11-15T12:00:00+00:00",
+            "account_email": SENDER,
+            "coverage": [{"folder": "INBOX", "uid_validity": "77"}],
+            "results": [
+                {
+                    "id": result_id,
+                    "source": {"folder": "INBOX", "uid": 100 + index},
+                }
+                for index, result_id in enumerate(result_ids)
+            ],
+        }
+    )
+    for index, result_id in enumerate(result_ids):
+        service.store.cache(
+            _raw_cache_key(SENDER, "INBOX", "77", 100 + index),
+            {"raw_base64": base64.b64encode(_source_message()).decode("ascii")},
+        )
+
+
+@pytest.mark.asyncio
+async def test_compose_draft_wire_send_and_sent_copy_are_persisted(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    _service, outbox, smtp, imap = workspace
+    draft = await outbox.draft(["to@example.test"], "测试主题", "你好，正文")
+    assert draft["status"] == "draft"
+    assert set(draft) == {
+        "id",
+        "kind",
+        "status",
+        "revision",
+        "created_at",
+        "updated_at",
+        "sender",
+        "to",
+        "subject",
+        "body_text",
+        "source_job_id",
+        "source_result_ids",
+        "error_code",
+        "items",
+    }
+    assert set(draft["items"][0]) == {
+        "id",
+        "subject",
+        "status",
+        "source_result_id",
+        "message_id",
+        "error_code",
+        "sent_copy_status",
+    }
+    wire = outbox.raw(draft["id"], draft["items"][0]["id"])
+    parsed = BytesParser(policy=policy.default).parsebytes(wire)
+    assert parsed["To"] == "to@example.test"
+    assert parsed.get_content().replace("\r\n", "\n") == "你好，正文\n"
+    assert "password" not in repr(draft).casefold()
+
+    queued = await outbox.send(draft["id"], draft["revision"])
+    assert queued["status"] == "sending"
+    await outbox.close()
+    sent = outbox.get(draft["id"])
+    assert sent["status"] == "sent"
+    assert sent["items"][0]["sent_copy_status"] == "saved"
+    assert len(smtp.wires) == 1
+    assert imap.append_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_forward_preserves_original_mime_and_duplicate_send_is_idempotent(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    service, outbox, smtp, _imap = workspace
+    _save_job(service, ["result-1"])
+    draft = await outbox.forward(["to@example.test"], "job-1", ["result-1"], "请查看")
+    wire = outbox.raw(draft["id"], draft["items"][0]["id"])
+    parsed = BytesParser(policy=policy.default).parsebytes(wire)
+    assert parsed.get_content_type() == "multipart/mixed"
+    assert any(part.get_content_type() == "text/html" for part in parsed.walk())
+    assert any(
+        part.get("Content-ID") == "<logo@example.test>" for part in parsed.walk()
+    )
+    assert any(part.get_filename() == "resume.pdf" for part in parsed.walk())
+    assert any(part.get_filename() == "原始邮件.eml" for part in parsed.walk())
+
+    await outbox.send(draft["id"], draft["revision"])
+    await outbox.close()
+    duplicate = await outbox.forward(
+        ["to@example.test"], "job-1", ["result-1"], "请查看"
+    )
+    assert duplicate["id"] == draft["id"]
+    assert duplicate["status"] == "sent"
+    assert len(smtp.wires) == 1
+    assert len(outbox.list()) == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_forward_request_reuses_sending_and_unknown_operation(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    service, outbox, smtp, _imap = workspace
+    _save_job(service, ["result-1"])
+    smtp.outcomes = ["unknown"]
+    draft = await outbox.forward(["to@example.test"], "job-1", ["result-1"])
+    await outbox.send(draft["id"], draft["revision"])
+    in_progress = await outbox.forward(["to@example.test"], "job-1", ["result-1"])
+    assert in_progress["id"] == draft["id"]
+    await outbox.close()
+    unresolved = await outbox.forward(["to@example.test"], "job-1", ["result-1"])
+    assert unresolved["id"] == draft["id"]
+    assert unresolved["status"] == "unknown"
+    await outbox.send(unresolved["id"], unresolved["revision"])
+    await outbox.close()
+    assert len(smtp.wires) == 1
+    assert len(outbox.list()) == 1
+
+
+@pytest.mark.asyncio
+async def test_validation_revision_and_account_isolation(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    service, outbox, _smtp, _imap = workspace
+    with pytest.raises(MailOutboxError, match="mail_outbox_recipient_count_invalid"):
+        await outbox.draft([f"u{i}@example.test" for i in range(11)], "s", "b")
+    with pytest.raises(MailOutboxError, match="mail_outbox_recipient_invalid"):
+        await outbox.draft(["a@example.test\r\nBcc: bad@example.test"], "s", "b")
+    with pytest.raises(MailOutboxError, match="mail_outbox_subject_invalid"):
+        await outbox.draft([], "s" * 301, "b")
+    with pytest.raises(MailOutboxError, match="mail_outbox_body_invalid"):
+        await outbox.draft([], "s", "b" * 20_001)
+
+    draft = await outbox.draft([], "", "")
+    with pytest.raises(MailOutboxError, match="mail_outbox_recipient_required"):
+        await outbox.send(draft["id"], draft["revision"])
+    with pytest.raises(MailOutboxError, match="mail_outbox_revision_conflict"):
+        outbox.update(draft["id"], 0, ["to@example.test"], "主题", "正文")
+    updated = outbox.update(draft["id"], 1, ["to@example.test"], "主题", "正文")
+    assert updated["revision"] == 2
+    service.store.set_config(
+        "account", {"email_address": "other@example.test", "folders": []}
+    )
+    assert outbox.list() == []
+    with pytest.raises(MailOutboxError, match="mail_outbox_account_changed"):
+        outbox.get(draft["id"])
+
+
+@pytest.mark.asyncio
+async def test_smtp_data_unknown_is_frozen_and_explicit_rejection_is_failed(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    _service, outbox, smtp, _imap = workspace
+    smtp.outcomes = ["unknown"]
+    draft = await outbox.draft(["to@example.test"], "主题", "正文")
+    await outbox.send(draft["id"], draft["revision"])
+    await outbox.close()
+    unknown = outbox.get(draft["id"])
+    assert unknown["status"] == "unknown"
+    assert unknown["items"][0]["error_code"] == "smtp_data_outcome_unknown"
+    await outbox.send(draft["id"], draft["revision"])
+    await outbox.close()
+    assert len(smtp.wires) == 1
+
+    smtp.outcomes = ["data_reject"]
+    rejected = await outbox.draft(["to@example.test"], "主题", "正文")
+    await outbox.send(rejected["id"], rejected["revision"])
+    await outbox.close()
+    assert outbox.get(rejected["id"])["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_partial_retry_skips_sent_items_and_sent_copy_failure_is_separate(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    service, outbox, smtp, imap = workspace
+    _save_job(service, ["result-1", "result-2"])
+    smtp.outcomes = ["accept", "rcpt_reject", "accept"]
+    draft = await outbox.forward(
+        ["to@example.test"], "job-1", ["result-1", "result-2"], "请查看"
+    )
+    await outbox.send(draft["id"], draft["revision"])
+    await outbox.close()
+    partial = outbox.get(draft["id"])
+    assert partial["status"] == "partial"
+    first_message_id = partial["items"][0]["message_id"]
+    assert partial["items"][0]["status"] == "sent"
+    assert partial["items"][1]["status"] == "failed"
+
+    await outbox.send(draft["id"], draft["revision"])
+    await outbox.close()
+    sent = outbox.get(draft["id"])
+    assert sent["status"] == "sent"
+    assert sent["items"][0]["status"] == "sent"
+    sent_message_ids = [
+        str(
+            BytesParser(policy=policy.default).parsebytes(wire, headersonly=True)[
+                "Message-ID"
+            ]
+        )
+        for wire in smtp.wires
+    ]
+    assert sent_message_ids.count(first_message_id) == 1
+    assert len(smtp.wires) == 2
+
+    imap.fail_append = True
+    failed_copy_draft = await outbox.draft(["to@example.test"], "主题", "正文")
+    await outbox.send(failed_copy_draft["id"], failed_copy_draft["revision"])
+    await outbox.close()
+    failed_copy = outbox.get(failed_copy_draft["id"])
+    assert failed_copy["status"] == "sent"
+    assert failed_copy["items"][0]["status"] == "sent"
+    assert failed_copy["items"][0]["sent_copy_status"] == "failed"
+    data_count = len(smtp.wires)
+    await outbox.send(failed_copy_draft["id"], failed_copy_draft["revision"])
+    await outbox.close()
+    assert len(smtp.wires) == data_count
+    assert imap.append_calls >= 3
+
+
+@pytest.mark.asyncio
+async def test_recovery_marks_sending_unknown_and_imports_accepted_legacy_once(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    service, outbox, _smtp, _imap = workspace
+    draft = await outbox.draft(["to@example.test"], "主题", "正文")
+    record = service.store.outbox_get(draft["id"])
+    assert record is not None
+    record["status"] = "sending"
+    record["items"][0]["status"] = "sending"
+    service.store.outbox_save(record)
+
+    old_wire = outbox.raw(draft["id"], draft["items"][0]["id"])
+    service.store.set_config(
+        "authorized-forward:job-legacy:to@example.test",
+        {
+            "job_id": "job-legacy",
+            "sender": SENDER,
+            "recipient": "to@example.test",
+            "prepared_at": "2026-11-15T12:00:00+00:00",
+            "items": [
+                {
+                    "result_id": "result-legacy",
+                    "message_id": "<legacy@example.test>",
+                    "subject": "历史转发",
+                    "wire": base64.b64encode(old_wire).decode("ascii"),
+                    "bytes": len(old_wire),
+                    "state": "accepted",
+                    "accepted_at": "2026-11-15T12:01:00+00:00",
+                    "sent_folder_verified": True,
+                },
+                {
+                    "result_id": "not-sent",
+                    "message_id": "<prepared@example.test>",
+                    "subject": "未发送",
+                    "wire": base64.b64encode(old_wire).decode("ascii"),
+                    "state": "prepared",
+                },
+            ],
+        },
+    )
+    restored = MailOutbox(service)
+    restored.initialize()
+    recovered = restored.get(draft["id"])
+    assert recovered["status"] == "unknown"
+    imported = [
+        item for item in restored.list() if item["source_job_id"] == "job-legacy"
+    ]
+    assert len(imported) == 1
+    assert imported[0]["status"] == "sent"
+    assert imported[0]["source_result_ids"] == ["result-legacy"]
+    assert imported[0]["items"][0]["sent_copy_status"] == "saved"
+    assert len(restored.list()) == 2
+    restored.initialize()
+    assert len(restored.list()) == 2
+    await restored.close()

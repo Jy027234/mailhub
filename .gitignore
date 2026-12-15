@@ -19,3 +19,10 @@ deepseek-harness/
 
 # Scratch commit-message files.
 .git-msg-*.txt
+
+# Bundled local product UI is reproduced by npm run build:app.
+local-host/local_host/web_dist/
+local-host/data/
+
+# Local mailbox analyses, screenshots, test exports and temporary files.
+/work/

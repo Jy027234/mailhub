@@ -501,20 +501,30 @@ class LocalStores:
         action_id: str,
     ) -> dict[str, object]:
         result: dict[str, object] = {
-            "status": "applied",
+            # This reference host records a command, it does not update a project.
+            "status": "recorded",
             "action_id": action_id,
             "result_ref": f"act_{_token()}",
             "execution_id": f"exec_{_token()}",
             "replayed": False,
         }
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
-                "SELECT result_json FROM host_actions WHERE idempotency_key=?",
+                """SELECT tenant_id, subject_id, action_id, result_json
+                   FROM host_actions WHERE idempotency_key=?""",
                 (idempotency_key,),
             ).fetchone()
             if existing is not None:
+                if (
+                    existing["tenant_id"],
+                    existing["subject_id"],
+                    existing["action_id"],
+                ) != (tenant_id, subject_id, action_id):
+                    raise StoreError("action_idempotency_conflict", status_code=409)
                 loaded: Any = json.loads(str(existing["result_json"]))
                 replay = dict(loaded) if isinstance(loaded, dict) else dict(result)
+                replay["status"] = "recorded"
                 replay["replayed"] = True
                 return replay
             db.execute(
@@ -548,11 +558,19 @@ class LocalStores:
             "created": True,
         }
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
-                "SELECT result_json FROM host_knowledge WHERE idempotency_key=?",
+                """SELECT tenant_id, subject_id, candidate_id, result_json
+                   FROM host_knowledge WHERE idempotency_key=?""",
                 (idempotency_key,),
             ).fetchone()
             if existing is not None:
+                if (
+                    existing["tenant_id"],
+                    existing["subject_id"],
+                    existing["candidate_id"],
+                ) != (tenant_id, subject_id, candidate_id):
+                    raise StoreError("knowledge_idempotency_conflict", status_code=409)
                 loaded = json.loads(str(existing["result_json"]))
                 replay = dict(loaded) if isinstance(loaded, dict) else dict(result)
                 replay["created"] = False
@@ -586,11 +604,20 @@ class LocalStores:
             "reindexed_count": 0,
         }
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
-                "SELECT result_json FROM host_knowledge_revocations WHERE request_id=?",
+                """SELECT tenant_id, subject_id, result_json
+                   FROM host_knowledge_revocations WHERE request_id=?""",
                 (request_id,),
             ).fetchone()
             if existing is not None:
+                if (existing["tenant_id"], existing["subject_id"]) != (
+                    tenant_id,
+                    subject_id,
+                ):
+                    raise StoreError(
+                        "knowledge_revoke_idempotency_conflict", status_code=409
+                    )
                 loaded = json.loads(str(existing["result_json"]))
                 return loaded if isinstance(loaded, dict) else result
             db.execute(
@@ -828,6 +855,7 @@ class LocalStores:
         self, *, credential_ref: str, tenant_id: str, subject_id: str
     ) -> bool:
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 """SELECT encrypted_password FROM host_imap_credentials
                    WHERE credential_ref=? AND tenant_id=? AND subject_id=? AND status='ACTIVE'""",
@@ -836,15 +864,19 @@ class LocalStores:
             if row is None:
                 return False
             stored = bytes(row["encrypted_password"])
+            if is_vault_pointer(stored):
+                if self._vault is None:
+                    raise StoreError("imap_vault_not_configured", status_code=503)
+                # Keep the row active if Vault cannot delete the material. A
+                # later revoke can then retry instead of reporting success
+                # while the secret remains in the external backend.
+                self._vault.delete_secret(pointer=stored.decode("utf-8", "replace"))
             updated = db.execute(
                 """UPDATE host_imap_credentials
                    SET status='REVOKED', version=version+1, revoked_at=?
                    WHERE credential_ref=? AND tenant_id=? AND subject_id=? AND status='ACTIVE'""",
                 (_now().isoformat(), credential_ref, tenant_id, subject_id),
             ).rowcount
-        if updated == 1 and is_vault_pointer(stored) and self._vault is not None:
-            # Revocation must remove the material, not just the local pointer.
-            self._vault.delete_secret(pointer=stored.decode("utf-8", "replace"))
         return updated == 1
 
     def is_imap_credential_ref(self, credential_ref: str) -> bool:

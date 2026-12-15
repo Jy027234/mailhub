@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,screening]"
       - name: Tests
         run: python -m pytest -q --no-header
       - name: Ruff
@@ -47,7 +47,7 @@ jobs:
           python-version: "3.12"
       - name: Install
         run: |
-          pip install -e "../packages/mailhub[dev]"
+          pip install -e "../packages/mailhub[dev,screening]"
           pip install cryptography
       - name: Tests
         run: python -m pytest -q tests --no-header
@@ -65,6 +65,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install pytest pyyaml
       - name: Tests
         run: python -m pytest -q deployment/tests --no-header
         env:

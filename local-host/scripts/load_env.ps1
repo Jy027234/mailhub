@@ -1,7 +1,7 @@
 # Load the local-host/.env file into the current process environment.
 # Skips comments and blank lines; existing environment wins.
 param(
-    [string]$EnvFile = (Join-Path $PSScriptRoot '..' '.env')
+    [string]$EnvFile = (Join-Path (Join-Path $PSScriptRoot '..') '.env')
 )
 
 $ErrorActionPreference = 'Stop'

@@ -22,6 +22,8 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from typing import Any
 
+from mailhub.connectors.imap_inventory import ImapInventoryError, connect_imap
+
 
 def _uids(payload: object) -> list[str]:
     if not isinstance(payload, (list, tuple)) or not payload:
@@ -52,8 +54,9 @@ def observe_outbound_in_mailbox(
     searched: list[str] = []
     unreadable: list[str] = []
     try:
-        client = imaplib.IMAP4_SSL(host, port, timeout=timeout_seconds)
-        client.login(username, password)
+        client = connect_imap(
+            host, port, {"username": username, "password": password}, timeout_seconds
+        )
         for folder in folders:
             status, _ = client.select(folder, readonly=True)
             if status != "OK":
@@ -61,7 +64,7 @@ def observe_outbound_in_mailbox(
                 continue
             try:
                 status, data = client.uid(
-                    "search", None, "HEADER", "Message-ID", internet_message_id
+                    "search", "HEADER", "Message-ID", internet_message_id
                 )
             except imaplib.IMAP4.error:
                 unreadable.append(folder)
@@ -78,7 +81,7 @@ def observe_outbound_in_mailbox(
                     "mailbox": folder,
                     "detail": "uid " + uids[-1],
                 }
-    except (imaplib.IMAP4.error, OSError) as exc:
+    except (ImapInventoryError, imaplib.IMAP4.error, OSError) as exc:
         return {"found": None, "detail": type(exc).__name__}
     finally:
         if client is not None:

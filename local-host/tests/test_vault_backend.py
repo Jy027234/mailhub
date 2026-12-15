@@ -115,14 +115,20 @@ def test_read_failures_are_bounded_and_redacted(status: int) -> None:
 
 
 def test_delete_secret_status_semantics() -> None:
-    ok = _client(
-        httpx.MockTransport(lambda request: httpx.Response(204, request=request))
-    )
+    requests: list[httpx.Request] = []
+
+    def successful_delete(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(204, request=request)
+
+    ok = _client(httpx.MockTransport(successful_delete))
     missing = _client(
         httpx.MockTransport(lambda request: httpx.Response(404, request=request))
     )
 
     assert ok.delete_secret(pointer="vault:secret/mailhub-test/a") is True
+    assert requests[0].method == "DELETE"
+    assert str(requests[0].url) == f"{ADDR}/v1/secret/metadata/mailhub-test/a"
     assert missing.delete_secret(pointer="vault:secret/mailhub-test/a") is False
 
 
@@ -194,6 +200,52 @@ def test_stores_keep_only_a_pointer_and_revoke_deletes_it(tmp_path: Path) -> Non
         )
         is None
     )
+
+
+def test_failed_vault_delete_keeps_credential_revoke_retryable(tmp_path: Path) -> None:
+    state: dict[str, str] = {}
+    fail_delete = True
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal fail_delete
+        name = str(request.url).rsplit("/", 1)[-1]
+        if request.method == "POST":
+            state[name] = json.loads(request.content.decode())["data"]["value"]
+            return httpx.Response(200, json={"data": {}}, request=request)
+        if request.method == "DELETE":
+            if fail_delete:
+                return httpx.Response(503, request=request)
+            state.pop(name, None)
+            return httpx.Response(204, request=request)
+        if name not in state:
+            return httpx.Response(404, request=request)
+        return httpx.Response(
+            200, json={"data": {"data": {"value": state[name]}}}, request=request
+        )
+
+    stores = LocalStores(
+        tmp_path / "host.db",
+        "retryable-revoke-encryption-secret-value",
+        vault=_client(httpx.MockTransport(handle)),
+    )
+    stores.initialize()
+    credential_ref = stores.store_imap_credential(
+        tenant_id="t1", subject_id="u1", username="user@example.test", password="secret"
+    )
+    with pytest.raises(VaultError, match="vault_delete_failed_503"):
+        stores.revoke_imap_credential(
+            credential_ref=credential_ref, tenant_id="t1", subject_id="u1"
+        )
+    assert state == {credential_ref: "secret"}
+    assert stores.resolve_imap_credential(
+        credential_ref=credential_ref, tenant_id="t1", subject_id="u1"
+    ) == {"username": "user@example.test", "password": "secret"}
+
+    fail_delete = False
+    assert stores.revoke_imap_credential(
+        credential_ref=credential_ref, tenant_id="t1", subject_id="u1"
+    )
+    assert state == {}
 
 
 def test_rotation_replaces_material_and_keeps_the_reference(tmp_path: Path) -> None:

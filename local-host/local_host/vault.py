@@ -56,9 +56,9 @@ class VaultKvClient:
     def _path(self, name: str) -> str:
         return f"{self.config.prefix.strip('/')}/{name.strip('/')}"
 
-    def _url(self, name: str) -> str:
+    def _url(self, name: str, *, endpoint: str = "data") -> str:
         path = self._path(name)
-        return f"{self._addr}/v1/{self.config.mount.strip('/')}/data/{path}"
+        return f"{self._addr}/v1/{self.config.mount.strip('/')}/{endpoint}/{path}"
 
     def pointer_for(self, name: str) -> str:
         return f"{POINTER_PREFIX}{self.config.mount.strip('/')}/{self._path(name)}"
@@ -120,13 +120,13 @@ class VaultKvClient:
         return value if isinstance(value, str) else None
 
     def delete_secret(self, *, pointer: str) -> bool:
-        """Delete the secret version's data (revocation must remove material)."""
+        """Permanently remove every KV v2 version and its metadata."""
 
         name = self._name_from_pointer(pointer)
         try:
             response = self._client.request(
                 "DELETE",
-                self._url(name),
+                self._url(name, endpoint="metadata"),
                 headers={"X-Vault-Token": self.config.token},
             )
         except (httpx.TimeoutException, httpx.NetworkError) as exc:

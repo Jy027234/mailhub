@@ -407,15 +407,32 @@ def build_routes(settings: HostSettings, stores: LocalStores, broker: Any) -> AP
         action = body.get("action")
         if not isinstance(action, dict) or not isinstance(action.get("action_id"), str):
             raise HTTPException(status_code=422, detail={"code": "host_action_invalid"})
+        tenant = action.get("tenant_id", body.get("tenant_id"))
+        subject = action.get("agent_subject_id", body.get("subject_id"))
+        if (
+            not isinstance(tenant, str)
+            or not tenant.strip()
+            or not isinstance(subject, str)
+            or not subject.strip()
+            or body.get("tenant_id", tenant) != tenant
+            or body.get("subject_id", subject) != subject
+            or not action["action_id"].strip()
+        ):
+            raise HTTPException(status_code=422, detail={"code": "host_action_invalid"})
         idempotency_key = request.headers.get("Idempotency-Key") or str(
             action["action_id"]
         )
-        return stores.record_action(
-            idempotency_key=idempotency_key,
-            tenant_id=str(body.get("tenant_id", "")),
-            subject_id=str(body.get("subject_id", "")),
-            action_id=str(action["action_id"]),
-        )
+        try:
+            return stores.record_action(
+                idempotency_key=idempotency_key,
+                tenant_id=tenant,
+                subject_id=subject,
+                action_id=str(action["action_id"]),
+            )
+        except StoreError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail={"code": exc.code}
+            ) from exc
 
     @router.post("/v1/mail-host/knowledge/candidates", dependencies=[service_auth])
     async def knowledge_submit(request: Request) -> dict[str, object]:
@@ -429,12 +446,17 @@ def build_routes(settings: HostSettings, stores: LocalStores, broker: Any) -> AP
             request.headers.get("Idempotency-Key")
             or f"mailhub-knowledge:{candidate_id}"
         )
-        return stores.record_knowledge(
-            idempotency_key=idempotency_key,
-            tenant_id=str(body.get("tenant_id", "")),
-            subject_id=str(body.get("subject_id", "")),
-            candidate_id=candidate_id,
-        )
+        try:
+            return stores.record_knowledge(
+                idempotency_key=idempotency_key,
+                tenant_id=str(body.get("tenant_id", "")),
+                subject_id=str(body.get("subject_id", "")),
+                candidate_id=candidate_id,
+            )
+        except StoreError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail={"code": exc.code}
+            ) from exc
 
     @router.post("/v1/mail-host/knowledge/safety/evaluate", dependencies=[service_auth])
     async def knowledge_safety_evaluate(request: Request) -> dict[str, object]:
@@ -475,11 +497,16 @@ def build_routes(settings: HostSettings, stores: LocalStores, broker: Any) -> AP
             raise HTTPException(
                 status_code=422, detail={"code": "knowledge_revoke_request_invalid"}
             )
-        return stores.record_knowledge_revocation(
-            request_id=request_id,
-            tenant_id=str(body.get("tenant_id", "")),
-            subject_id=str(body.get("subject_id", "")),
-        )
+        try:
+            return stores.record_knowledge_revocation(
+                request_id=request_id,
+                tenant_id=str(body.get("tenant_id", "")),
+                subject_id=str(body.get("subject_id", "")),
+            )
+        except StoreError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail={"code": exc.code}
+            ) from exc
 
     # ---- objects / events / telemetry / quota --------------------------------
 

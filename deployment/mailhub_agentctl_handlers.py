@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from datetime import UTC, datetime
 from typing import Any
 from urllib import error, request
@@ -21,6 +22,65 @@ from uuid import UUID
 
 class MailHubHandlerError(RuntimeError):
     """Stable, redacted MailHub handler failure."""
+
+
+def _project_rows(value: object, fields: tuple[str, ...]) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise MailHubHandlerError("mailhub_response_invalid")
+    result = []
+    for item in value:
+        if not isinstance(item, dict) or any(
+            key not in item or not isinstance(item[key], (str, bool, type(None)))
+            for key in fields
+        ):
+            raise MailHubHandlerError("mailhub_response_invalid")
+        result.append({key: item[key] for key in fields})
+    return result
+
+
+async def project_list(invocation: dict[str, Any]) -> dict[str, Any]:
+    """Return only projects visible to the governed caller."""
+    if invocation.get("validated_arguments") != {}:
+        raise MailHubHandlerError("project_arguments_invalid")
+    evidence = _evidence(invocation)
+    payload = await _mailhub_json("GET", "/v1/mail-host/projects", invocation, None)
+    projects = _project_rows(payload.get("data"), ("code", "name", "can_review"))
+    return {"projects": projects, "evidence": evidence}
+
+
+async def project_report(invocation: dict[str, Any]) -> dict[str, Any]:
+    """Expose confirmed facts only, even for a reviewer with wider host access."""
+    arguments = _arguments(invocation)
+    code = arguments.get("code")
+    period = arguments.get("period", "week")
+    if (
+        set(arguments) - {"code", "period"}
+        or not isinstance(code, str)
+        or not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{1,39}", code)
+        or period not in ("day", "week", "all")
+    ):
+        raise MailHubHandlerError("project_arguments_invalid")
+    evidence = _evidence(invocation)
+    payload = await _mailhub_json(
+        "GET", f"/v1/mail-host/projects/{code}/report?period={period}", invocation, None
+    )
+    data = payload.get("data")
+    if not isinstance(data, dict) or data.get("period") != period:
+        raise MailHubHandlerError("mailhub_response_invalid")
+    report = _project_rows([data], ("text", "period", "date"))[0]
+    report["coverage"] = _project_rows(
+        [data.get("coverage")], ("last_sync", "incomplete")
+    )[0]
+    if not isinstance(report["coverage"]["incomplete"], bool) or not isinstance(
+        report["text"], str
+    ):
+        raise MailHubHandlerError("mailhub_response_invalid")
+    fields = ("topic", "owner", "kind", "summary", "due")
+    report["changes"] = _project_rows(data.get("changes"), fields)
+    report["items"] = _project_rows(
+        data.get("items"), (*fields, "due_check", "closed", "risk")
+    )
+    return {"report": report, "evidence": evidence}
 
 
 async def mail_connection_list(invocation: dict[str, Any]) -> dict[str, Any]:
@@ -444,7 +504,10 @@ def _sync_job_filter(arguments: dict[str, Any], mode: str) -> dict[str, Any]:
         if after_dt >= before_dt:
             raise MailHubHandlerError("received_range_invalid")
     bounded = bool(
-        folder_ref.casefold() != "inbox" or labels or after is not None or before is not None
+        folder_ref.casefold() != "inbox"
+        or labels
+        or after is not None
+        or before is not None
     )
     if bounded and mode != "backfill":
         raise MailHubHandlerError("sync_filter_requires_backfill")
@@ -476,11 +539,17 @@ def _optional_sync_datetime(arguments: dict[str, Any], key: str) -> str | None:
 
 
 def _evidence(invocation: dict[str, Any]) -> dict[str, str]:
-    trace_id = str(invocation.get("trace_id") or "").strip()
-    idempotency_key = str(invocation.get("idempotency_key") or "").strip()
-    if not trace_id or not idempotency_key:
-        raise MailHubHandlerError("trace_or_idempotency_missing")
+    trace_id = invocation.get("trace_id")
+    idempotency_key = invocation.get("idempotency_key")
+    for value in (trace_id, idempotency_key):
+        if not isinstance(value, str) or not re.fullmatch(r"[!-~]{1,1024}", value):
+            raise MailHubHandlerError("trace_or_idempotency_missing")
     return {"trace_id": trace_id, "idempotency_key": idempotency_key}
+
+
+class _NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
 
 
 async def _mailhub_json(
@@ -489,15 +558,28 @@ async def _mailhub_json(
     invocation: dict[str, Any],
     body: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    base_url = _validated_base_url(str(os.environ.get("MAILHUB_BASE_URL") or ""))
+    projects = path.startswith("/v1/mail-host/projects")
+    endpoint = "MAILHUB_HOST_BASE_URL" if projects else "MAILHUB_BASE_URL"
+    base_url = _validated_base_url(os.environ.get(endpoint, ""))
     if not path.startswith("/") or "//" in path or ".." in path.split("/"):
         raise MailHubHandlerError("mailhub_endpoint_not_configured")
-    tenant_id = str(invocation.get("tenant_id") or "").strip()
-    subject_id = str(
-        invocation.get("subject_id") or invocation.get("actor_id") or ""
-    ).strip()
-    if not tenant_id or not subject_id:
-        raise MailHubHandlerError("host_identity_missing")
+    if projects or "metadata" in invocation or "schema_version" in invocation:
+        metadata = invocation.get("metadata")
+        if not isinstance(metadata, dict):
+            raise MailHubHandlerError("host_identity_missing")
+        tenant_id = metadata.get("tenant_id")
+        subject_id = metadata.get("actor_user_id")
+    else:
+        # Older non-project bindings passed identity in the envelope itself.
+        tenant_id = invocation.get("tenant_id")
+        subject_id = invocation.get("subject_id") or invocation.get("actor_id")
+    for identity in (tenant_id, subject_id):
+        if not isinstance(identity, str) or not re.fullmatch(
+            r"[a-zA-Z0-9@._:-]{1,128}", identity
+        ):
+            raise MailHubHandlerError("host_identity_missing")
+    if projects and tenant_id != "b4-tenant":
+        raise MailHubHandlerError("project_tenant_denied")
     payload = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {
         "Accept": "application/json",
@@ -507,17 +589,36 @@ async def _mailhub_json(
         "X-Trace-Id": str(invocation.get("trace_id") or ""),
         "Idempotency-Key": str(invocation.get("idempotency_key") or ""),
     }
+    token_env = "MAILHUB_HOST_SERVICE_TOKEN" if projects else "MAILHUB_API_AUTH_TOKEN"
+    api_token = os.environ.get(token_env, "")
+    if projects and (len(api_token) < 32 or not api_token.isascii()):
+        raise MailHubHandlerError("host_service_token_missing")
+    if api_token:
+        if any(ord(char) < 33 or ord(char) == 127 for char in api_token):
+            raise MailHubHandlerError("mailhub_api_auth_token_invalid")
+        headers["Authorization"] = f"Bearer {api_token}"
 
     def call() -> dict[str, Any]:
         try:
-            with request.urlopen(
+            open_url = (
+                request.build_opener(request.ProxyHandler({}), _NoRedirect).open
+                if projects
+                else request.urlopen
+            )
+            with open_url(
                 request.Request(
                     base_url + path, data=payload, headers=headers, method=method
                 ),
                 timeout=30,
             ) as response:
-                raw = response.read(2_000_000)
-        except (error.HTTPError, error.URLError, TimeoutError) as exc:
+                raw = response.read(2_000_001)
+                if len(raw) > 2_000_000:
+                    raise MailHubHandlerError("mailhub_response_invalid")
+        except error.HTTPError as exc:
+            if projects and exc.code in (401, 403, 404):
+                raise MailHubHandlerError("project_access_denied") from None
+            raise MailHubHandlerError("mailhub_request_failed") from None
+        except (error.URLError, TimeoutError) as exc:
             raise MailHubHandlerError("mailhub_request_failed") from exc
         try:
             value = json.loads(raw.decode("utf-8"))

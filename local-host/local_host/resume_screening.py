@@ -1,0 +1,602 @@
+"""Durable, read-only mailbox screening orchestration for the local product."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+from pydantic import ValidationError
+
+from mailhub.connectors.endpoints import imap_endpoint
+from mailhub.connectors.imap_inventory import ImapMailboxReader
+from mailhub.mime import extract_message
+from mailhub.resumes.screening import (
+    HEADER_PROMPT,
+    RESUME_PROMPT,
+    Criteria,
+    group_assessment,
+    model_text,
+    validate_assessment,
+)
+
+from local_host.ai import call_structured_model, gateway_health
+from local_host.config import HostSettings
+from local_host.screening_store import ScreeningStore
+from local_host.stores import LocalStores
+
+TENANT = "b4-tenant"
+SUBJECT = "b4-user"
+PROMPT_VERSION = "resume-evidence-v1"
+
+
+class ScreeningError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+def cache_key(*parts: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str).encode()
+    ).hexdigest()
+
+
+class ScreeningService:
+    def __init__(self, settings: HostSettings, stores: LocalStores) -> None:
+        self.settings = settings
+        self.credentials = stores
+        self.store = ScreeningStore(settings.database_path, settings.encryption_secret)
+        self.tasks: dict[str, asyncio.Task[None]] = {}
+        self.cancelled: set[str] = set()
+        self.start_lock = asyncio.Lock()
+        self.gateway: dict[str, Any] = {
+            "status": "unknown",
+            "model": settings.ai_gateway_model,
+            "code": None,
+        }
+
+    def initialize(self) -> None:
+        self.store.initialize()
+        self.store.recover()
+
+    async def close(self) -> None:
+        for task in self.tasks.values():
+            task.cancel()
+        if self.tasks:
+            await asyncio.gather(*list(self.tasks.values()), return_exceptions=True)
+
+    def active_id(self) -> str | None:
+        return next((key for key, task in self.tasks.items() if not task.done()), None)
+
+    def model_settings(self) -> HostSettings:
+        saved = self.store.config("gateway")
+        if not saved:
+            return self.settings
+        return replace(
+            self.settings,
+            ai_gateway_url=saved["base_url"],
+            ai_gateway_model=saved["model"],
+            ai_gateway_api_key=saved["api_key"],
+        )
+
+    def status(self) -> dict[str, Any]:
+        account = self.store.config("account") or {}
+        config = self.model_settings()
+        gateway = {
+            **self.gateway,
+            "model": config.ai_gateway_model,
+            "base_url": config.ai_gateway_url or "",
+        }
+        if not config.ai_gateway_enabled:
+            gateway.update(status="unconfigured", code="model_gateway_unconfigured")
+        return {
+            "account": {
+                "email_address": account.get("email_address", ""),
+                "connected": bool(account),
+            },
+            "folders": account.get("folders", []),
+            "gateway": gateway,
+            "active_job_id": self.active_id(),
+        }
+
+    async def check_gateway(self) -> dict[str, Any]:
+        self.gateway = await gateway_health(self.model_settings())
+        return self.gateway
+
+    def reader(self, account: dict[str, Any]) -> ImapMailboxReader:
+        return ImapMailboxReader(
+            imap_host=account["imap_host"], imap_port=account["imap_port"]
+        )
+
+    def credential(self, account: dict[str, Any]) -> dict[str, str]:
+        credential = self.credentials.resolve_imap_credential(
+            credential_ref=account["credential_ref"],
+            tenant_id=TENANT,
+            subject_id=SUBJECT,
+        )
+        if credential is None or (
+            credential.get("username", "").casefold()
+            != account["email_address"].casefold()
+        ):
+            raise ScreeningError("mailbox_credential_unavailable")
+        return credential
+
+    async def connect(self, email: str, password: str) -> dict[str, Any]:
+        if self.active_id():
+            raise ScreeningError("screening_job_active")
+        try:
+            host, port = imap_endpoint(
+                email, self.settings.imap_host, self.settings.imap_port
+            )
+        except ValueError as exc:
+            raise ScreeningError(str(exc)) from exc
+        account = {"email_address": email, "imap_host": host, "imap_port": port}
+        folders = await asyncio.to_thread(
+            self.reader(account).list_folders, {"username": email, "password": password}
+        )
+        ref = self.credentials.store_imap_credential(
+            tenant_id=TENANT, subject_id=SUBJECT, username=email, password=password
+        )
+        account.update(
+            credential_ref=ref,
+            folders=[
+                {"name": f.name, "folder_ref": f.folder_ref}
+                for f in folders
+                if f.selectable
+            ],
+        )
+        self.store.set_config("account", account)
+        return self.status()["account"]
+
+    async def start(self, criteria: Criteria) -> dict[str, Any]:
+        async with self.start_lock:
+            return await self._start(criteria)
+
+    async def _start(self, criteria: Criteria) -> dict[str, Any]:
+        if self.active_id():
+            raise ScreeningError("screening_job_active")
+        account = self.store.config("account")
+        if not account:
+            raise ScreeningError("mailbox_not_connected")
+        allowed = {f["folder_ref"] for f in account["folders"]}
+        aliases = {f["name"]: f["folder_ref"] for f in account["folders"]}
+        criteria = criteria.model_copy(
+            update={
+                "folders": list(
+                    dict.fromkeys(
+                        folder if folder in allowed else aliases.get(folder, folder)
+                        for folder in criteria.folders
+                    )
+                )
+            }
+        )
+        if any(folder not in allowed for folder in criteria.folders):
+            raise ScreeningError("folder_not_available")
+        health = await self.check_gateway()
+        if health["status"] != "ready":
+            raise ScreeningError(str(health.get("code") or "model_gateway_unavailable"))
+        job: dict[str, Any] = {
+            "id": str(uuid4()),
+            "status": "queued",
+            "created_at": datetime.now(UTC).isoformat(),
+            "criteria": criteria.model_dump(),
+            "progress": {
+                "stage": "等待扫描",
+                "scanned": 0,
+                "total": 0,
+                "processed": 0,
+                "candidates": 0,
+            },
+            "coverage": [],
+            "results": [],
+            "error_code": None,
+            "model": self.model_settings().ai_gateway_model,
+            "prompt_version": PROMPT_VERSION,
+            "account_email": account["email_address"],
+        }
+        self.store.save_job(job)
+        self._launch(job["id"])
+        return job
+
+    def _launch(self, job_id: str) -> None:
+        self.cancelled.discard(job_id)
+        task = asyncio.create_task(self._run(job_id))
+        self.tasks[job_id] = task
+        task.add_done_callback(lambda _: self.tasks.pop(job_id, None))
+
+    async def retry(self, job_id: str) -> dict[str, Any]:
+        if self.active_id():
+            raise ScreeningError("screening_job_active")
+        job = self.store.job(job_id)
+        if not job:
+            raise ScreeningError("screening_job_not_found")
+        account = self.store.config("account")
+        if not account or job["account_email"] != account["email_address"]:
+            raise ScreeningError("screening_account_changed")
+        # A new run preserves the original result history even if rescanning fails.
+        # Content/model caches reuse successful work with matching inputs.
+        resumed = await self.start(Criteria.model_validate(job["criteria"]))
+        resumed["retry_of"] = job_id
+        self.store.save_job(resumed)
+        return resumed
+
+    def cancel(self, job_id: str) -> dict[str, Any]:
+        job = self.store.job(job_id)
+        if not job:
+            raise ScreeningError("screening_job_not_found")
+        if job_id in self.tasks:
+            self.cancelled.add(job_id)
+            job["progress"]["stage"] = "正在取消"
+        elif job["status"] in {"queued", "running", "interrupted"}:
+            job["status"] = "cancelled"
+        self.store.save_job(job)
+        return job
+
+    def _check_cancel(self, job: dict[str, Any]) -> None:
+        if job["id"] in self.cancelled:
+            raise asyncio.CancelledError
+
+    async def _run(self, job_id: str) -> None:
+        job = self.store.job(job_id)
+        assert job is not None
+        try:
+            await self._process(job)
+        except asyncio.CancelledError:
+            job.update(
+                status="cancelled" if job_id in self.cancelled else "interrupted"
+            )
+            job["progress"]["stage"] = (
+                "已取消" if job_id in self.cancelled else "服务中断，可继续"
+            )
+        except Exception as exc:
+            # Codes only: network/model error bodies can contain credentials or mail.
+            code = getattr(exc, "code", None)
+            if (
+                not code
+                and isinstance(exc, ValueError)
+                and str(exc).startswith("model_")
+            ):
+                code = str(exc)
+            job.update(status="failed", error_code=str(code or "screening_failed"))
+            job["progress"]["stage"] = "筛选中断，可重试"
+        finally:
+            self.store.save_job(job)
+
+    async def _process(self, job: dict[str, Any]) -> None:
+        account = self.store.config("account")
+        if not account:
+            raise ScreeningError("mailbox_not_connected")
+        credential = self.credential(account)
+        reader = self.reader(account)
+        settings = self.model_settings()
+        criteria = Criteria.model_validate(job["criteria"])
+        job.update(status="running", error_code=None, coverage=[])
+        job["progress"] = {
+            "stage": "扫描邮件",
+            "scanned": 0,
+            "total": 0,
+            "processed": 0,
+            "candidates": 0,
+        }
+        self.store.save_job(job)
+        work: list[dict[str, Any]] = []
+        for folder in criteria.folders:
+            self._check_cancel(job)
+            snapshot = await asyncio.to_thread(reader.read_headers, credential, folder)
+            memory_key = "coverage:" + cache_key(account["email_address"], folder)
+            previous = self.store.config(memory_key) or {}
+            reported = max(
+                snapshot.known_total_count or 0, previous.get("reported_total", 0)
+            )
+            gaps = list(snapshot.gaps)
+            if reported > snapshot.headers_fetched_count:
+                gaps.append(
+                    "服务器历史计数高于当前可读数量，请检查客户端收取范围是否为全部邮件。"
+                )
+            coverage = {
+                "folder": folder,
+                "reported_total": reported,
+                "visible_count": snapshot.uid_search_count,
+                "read_count": snapshot.headers_fetched_count,
+                "complete": snapshot.complete
+                and reported <= snapshot.headers_fetched_count,
+                "coverage_scope": "provider_visible",
+                "gaps": list(dict.fromkeys(gaps)),
+                "uid_validity": snapshot.uid_validity,
+            }
+            self.store.set_config(
+                memory_key,
+                {
+                    "reported_total": reported,
+                    "observed_at": datetime.now(UTC).isoformat(),
+                },
+            )
+            job["coverage"].append(coverage)
+            for header in snapshot.headers:
+                work.append(
+                    {
+                        "id": cache_key(folder, snapshot.uid_validity, header.uid)[:24],
+                        "folder": folder,
+                        "validity": snapshot.uid_validity,
+                        "uid": header.uid,
+                        "size": header.size_bytes,
+                        "subject": header.subject,
+                        "date": header.date_header or "",
+                    }
+                )
+            job["progress"].update(scanned=len(work), total=len(work))
+            self.store.save_job(job)
+        # Completed jobs are re-scannable; prior valid model results are reused by source digest.
+        job["results"] = []
+        job["progress"]["stage"] = "识别应聘邮件"
+        candidates: list[dict[str, Any]] = []
+        for start in range(0, len(work), 30):
+            self._check_cancel(job)
+            batch = work[start : start + 30]
+            payload = [
+                {
+                    "id": h["id"],
+                    "subject": model_text(h["subject"], limit=500)[0],
+                    "subject_truncated": len(h["subject"]) > 500,
+                }
+                for h in batch
+            ]
+            key = cache_key(
+                "headers",
+                PROMPT_VERSION,
+                settings.ai_gateway_url,
+                settings.ai_gateway_model,
+                payload,
+            )
+            output = self.store.cached(key)
+            if output is None:
+                output = await call_structured_model(
+                    settings,
+                    system_prompt=HEADER_PROMPT,
+                    payload={"messages": payload},
+                    max_tokens=3500,
+                )
+            items = output.get("items")
+            expected = {h["id"] for h in batch}
+            if (
+                not isinstance(items, list)
+                or len(items) != len(expected)
+                or {x.get("id") for x in items if isinstance(x, dict)} != expected
+            ):
+                raise ScreeningError("model_header_coverage_invalid")
+            mapping = {x["id"]: x.get("category") for x in items}
+            if any(
+                v not in {"accounting", "other_application", "business", "uncertain"}
+                for v in mapping.values()
+            ):
+                raise ScreeningError("model_header_category_invalid")
+            self.store.cache(key, output)
+            for header in batch:
+                if mapping[header["id"]] in {"accounting", "uncertain"}:
+                    candidates.append(header)
+                else:
+                    job["results"].append(
+                        self.other_result(header, mapping[header["id"]])
+                    )
+            job["progress"]["candidates"] = len(candidates)
+            self.store.save_job(job)
+        # Reuse an IMAP session for a batch instead of logging in for every resume.
+        # Model calls may run concurrently, but provider reads stay sequential.
+        fetch_errors: dict[str, str] = {}
+        for header in candidates:
+            header["message_cache_key"] = cache_key(
+                "message",
+                account["email_address"],
+                header["folder"],
+                header["validity"],
+                header["uid"],
+            )
+        pending_messages = [
+            h for h in candidates if self.store.cached(h["message_cache_key"]) is None
+        ]
+        fetched = len(candidates) - len(pending_messages)
+        for folder in criteria.folders:
+            pending = [h for h in pending_messages if h["folder"] == folder]
+            for start in range(0, len(pending), 25):
+                self._check_cancel(job)
+                batch = pending[start : start + 25]
+                job["progress"]["stage"] = f"读取简历（{fetched} / {len(candidates)}）"
+                self.store.save_job(job)
+                bodies = await asyncio.to_thread(
+                    reader.fetch_many_by_uid,
+                    credential,
+                    folder,
+                    batch[0]["validity"],
+                    [h["uid"] for h in batch],
+                )
+                self._check_cancel(job)
+                by_uid = {body.uid: body for body in bodies}
+                for header in batch:
+                    body = by_uid.get(header["uid"])
+                    if body is None or body.raw_message is None or body.error_code:
+                        fetch_errors[header["id"]] = (
+                            body.error_code
+                            if body and body.error_code
+                            else "imap_message_not_returned"
+                        )
+                    else:
+                        extracted: dict[str, Any] = await asyncio.to_thread(
+                            extract_message, body.raw_message
+                        )
+                        self.store.cache(header["message_cache_key"], extracted)
+                    fetched += 1
+        job["progress"]["stage"] = "分析简历"
+        self.store.save_job(job)
+        semaphore = asyncio.Semaphore(3)
+
+        async def analyze(header: dict[str, Any]) -> None:
+            async with semaphore:
+                self._check_cancel(job)
+                source = {k: header[k] for k in ("folder", "uid", "date", "subject")}
+                result: dict[str, Any] = {
+                    "id": header["id"],
+                    "source": source,
+                    "name": "未注明姓名",
+                    "residence": "",
+                    "residence_evidence": "",
+                    "salary_evidence": "",
+                    "cost_evidence": "",
+                    "group": "读取或分析待重试",
+                    "followup": "",
+                    "notes": [],
+                    "status": "error",
+                }
+                try:
+                    if header["id"] in fetch_errors:
+                        raise ScreeningError(fetch_errors[header["id"]])
+                    parsed = self.store.cached(header["message_cache_key"])
+                    if parsed is None:
+                        raise ScreeningError("imap_message_not_returned")
+                    sources = [parsed["body_text"]]
+                    issues = list(parsed["issues"])
+                    for attachment in parsed["attachments"]:
+                        if attachment["text"]:
+                            sources.append(
+                                "附件："
+                                + attachment["name"]
+                                + "\n"
+                                + attachment["text"]
+                            )
+                        if attachment["status"] not in {"ok", "extracted"}:
+                            issues.append(
+                                "附件待确认："
+                                + attachment["name"]
+                                + " ("
+                                + attachment["status"]
+                                + ")"
+                            )
+                    text, truncated = model_text("\n\n".join(sources))
+                    if truncated:
+                        issues.append("简历较长，部分内容尚未纳入分析。")
+                    self._check_cancel(job)
+                    assessment_key = cache_key(
+                        "assessment",
+                        PROMPT_VERSION,
+                        settings.ai_gateway_url,
+                        settings.ai_gateway_model,
+                        criteria.model_dump(),
+                        model_text(header["subject"], limit=500)[0],
+                        text,
+                    )
+                    output = self.store.cached(assessment_key)
+                    for attempt in range(2):
+                        self._check_cancel(job)
+                        if output is None:
+                            output = await call_structured_model(
+                                settings,
+                                system_prompt=RESUME_PROMPT,
+                                payload={
+                                    "criteria": criteria.model_dump(
+                                        exclude={"folders"}
+                                    ),
+                                    "subject": model_text(header["subject"], limit=500)[
+                                        0
+                                    ],
+                                    "text": text,
+                                },
+                                max_tokens=2500,
+                            )
+                        self._check_cancel(job)
+                        try:
+                            assessed = validate_assessment(output, text)
+                            break
+                        except ValueError as exc:
+                            # A bounded regeneration can recover malformed fields or
+                            # non-verbatim evidence; never repair or accept bad evidence.
+                            if attempt:
+                                if isinstance(exc, ValidationError):
+                                    raise ScreeningError(
+                                        "model_assessment_schema_invalid"
+                                    ) from None
+                                raise
+                            output = None
+                    assert output is not None
+                    self.store.cache(assessment_key, output)
+                    group, followup = group_assessment(assessed, criteria)
+                    result.update(
+                        name=assessed.name,
+                        residence=assessed.residence,
+                        residence_evidence=assessed.residence_evidence,
+                        salary_evidence="；".join(
+                            s.role + "：" + s.evidence
+                            for s in assessed.salary_expectations
+                        ),
+                        cost_evidence=assessed.cost_evidence,
+                        group=group,
+                        followup=followup,
+                        notes=assessed.notes + issues,
+                        status="needs_review" if issues else "reviewed",
+                    )
+                    if issues:
+                        result["group"] = "读取或分析待重试"
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    code = getattr(exc, "code", None)
+                    if code in {
+                        "model_gateway_auth_failed",
+                        "model_gateway_unconfigured",
+                        "model_gateway_unreachable",
+                        "model_gateway_tls_error",
+                        "model_gateway_model_invalid",
+                        "model_gateway_endpoint_not_found",
+                        "model_gateway_rate_limited",
+                    }:
+                        raise ScreeningError(code) from None
+                    if (
+                        not code
+                        and isinstance(exc, ValueError)
+                        and str(exc).startswith("model_")
+                    ):
+                        code = str(exc)
+                    result.update(
+                        error_code=str(code or "message_analysis_failed"),
+                        followup="读取或模型分析失败，请重试这次任务。",
+                    )
+                job["results"].append(result)
+                job["progress"].update(
+                    stage="分析简历", processed=job["progress"]["processed"] + 1
+                )
+                self.store.save_job(job)
+
+        children = [asyncio.create_task(analyze(h)) for h in candidates]
+        try:
+            await asyncio.gather(*children)
+        except BaseException:
+            for child in children:
+                child.cancel()
+            await asyncio.gather(*children, return_exceptions=True)
+            raise
+        self._check_cancel(job)
+        partial = any(not c["complete"] for c in job["coverage"]) or any(
+            r["status"] != "reviewed" for r in job["results"]
+        )
+        job["status"] = "partial" if partial else "completed"
+        job["progress"]["stage"] = "筛选完成，部分内容待确认" if partial else "筛选完成"
+        self.store.save_job(job)
+
+    @staticmethod
+    def other_result(header: dict[str, Any], category: str) -> dict[str, Any]:
+        return {
+            "id": header["id"],
+            "source": {k: header[k] for k in ("folder", "uid", "date", "subject")},
+            "name": "其他岗位应聘" if category == "other_application" else "业务邮件",
+            "residence": "",
+            "residence_evidence": "",
+            "salary_evidence": "",
+            "cost_evidence": "",
+            "group": "其他邮件",
+            "followup": "",
+            "notes": ["根据邮件主题识别，未进行会计简历深评。"],
+            "status": "reviewed",
+        }

@@ -45,6 +45,10 @@ class HostSettings:
     # unusable; a product that promises four-eyes turns it on and inherits the
     # enforcement in LocalStores.verify_approval.
     require_four_eyes: bool = False
+    # Outbound SMTP used by the local compose and forward workspace.  An empty
+    # host lets the outbox use the small provider map for common NetEase domains.
+    smtp_host: str = ""
+    smtp_port: int = 465
 
     @property
     def ai_gateway_enabled(self) -> bool:
@@ -83,11 +87,19 @@ class HostSettings:
             vault_mount=os.getenv("HOST_VAULT_MOUNT", "secret"),
             vault_prefix=os.getenv("HOST_VAULT_PREFIX", "mailhub"),
             require_four_eyes=_env_bool("HOST_REQUIRE_FOUR_EYES", default=False),
+            smtp_host=os.getenv("MAILHUB_SMTP_HOST", "").strip(),
+            smtp_port=int(os.getenv("MAILHUB_SMTP_PORT", "465")),
         )
         settings.validate()
         return settings
 
     def validate(self) -> None:
+        if not 1 <= self.smtp_port <= 65535:
+            raise ValueError("MAILHUB_SMTP_PORT invalid")
+        if len(self.smtp_host) > 253 or any(
+            ord(char) < 33 or ord(char) == 127 for char in self.smtp_host
+        ):
+            raise ValueError("MAILHUB_SMTP_HOST invalid")
         if len(self.service_token) < 32 or any(
             ord(char) < 33 or ord(char) == 127 for char in self.service_token
         ):
@@ -119,8 +131,15 @@ class HostSettings:
                 parsed_ai.scheme != "https" and not ai_local_http
             ):
                 raise ValueError("HOST_AI_GATEWAY_URL must be an https or loopback URL")
-            if parsed_ai.query or parsed_ai.fragment:
-                raise ValueError("HOST_AI_GATEWAY_URL must not carry query or fragment")
+            if (
+                parsed_ai.username
+                or parsed_ai.password
+                or parsed_ai.query
+                or parsed_ai.fragment
+            ):
+                raise ValueError(
+                    "HOST_AI_GATEWAY_URL must not carry credentials, query or fragment"
+                )
             if not self.ai_gateway_model or len(self.ai_gateway_model) > 200:
                 raise ValueError("HOST_AI_GATEWAY_MODEL invalid")
             if not self.ai_gateway_api_key:

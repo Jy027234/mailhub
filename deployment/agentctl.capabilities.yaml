@@ -1,0 +1,65 @@
+schema_version: agentctl.product_capabilities.v1
+product_id: mailhub
+display_name: MailHub 项目跟踪
+owner: mailhub
+allowed_tenants: [b4-tenant]
+default_tenant_id: b4-tenant
+capabilities:
+  - capability_id: mailhub.projects.list
+    version: 1.0.0
+    title: 查看授权项目列表
+    description: 查询当前用户有权查看的项目编号、名称和审阅权限。
+    when_to_use: [查看授权项目列表, 我能查看哪些项目]
+    handler: mailhub_agentctl_handlers:project_list
+    input_schema:
+      type: object
+      properties: {}
+      additionalProperties: false
+    output_schema:
+      type: object
+      required: [projects, evidence]
+      properties:
+        projects: {type: array, items: {type: object}}
+        evidence: {type: object}
+      additionalProperties: false
+    result_object_types: [evidence_ref]
+    side_effect_class: none
+    risk_level: R1
+    data_sensitivity: D2
+    required_scopes: [mailhub.projects.read]
+    confirmation_policy: none
+    idempotency: {required: true, scope: tenant_actor_capability}
+    smoke:
+      query: 查看授权项目列表
+      arguments: {}
+  - capability_id: mailhub.projects.report
+    version: 1.0.0
+    title: 查看项目进展报告
+    description: 按授权项目编号读取已确认的日报、周报或全部进展，并保留收件与分析覆盖提示。
+    when_to_use: [查看项目进展报告, 查看项目周报, 查看项目日报]
+    when_not_to_use: [审批项目变更, 查阅邮件原件, 下载附件, 发送邮件]
+    handler: mailhub_agentctl_handlers:project_report
+    input_schema:
+      type: object
+      properties:
+        code: {type: string, pattern: '^[A-Z0-9][A-Z0-9_-]{1,39}$'}
+        period: {type: string, enum: [day, week, all], default: week}
+      required: [code]
+      additionalProperties: false
+    output_schema:
+      type: object
+      required: [report, evidence]
+      properties:
+        report: {type: object, required: [date, period, text, coverage, items, changes]}
+        evidence: {type: object}
+      additionalProperties: false
+    result_object_types: [evidence_ref]
+    side_effect_class: none
+    risk_level: R1
+    data_sensitivity: D2
+    required_scopes: [mailhub.projects.read]
+    confirmation_policy: none
+    idempotency: {required: true, scope: tenant_actor_capability}
+    smoke:
+      query: 查看项目进展报告
+      arguments: {code: DEMO-01, period: week}
