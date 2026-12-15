@@ -1,5 +1,7 @@
+import { ArrowsOutSimpleIcon } from "@phosphor-icons/react/dist/csr/ArrowsOutSimple";
+import { AssistantAnswer } from "./assistant-answer.js";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ProjectSettings, type ProjectSpec } from "./project-settings.js";
+import { ProjectSettings, projectKinds, type ProjectSpec } from "./project-settings.js";
 import { DiscoveryReport, type Discovery, type Tracking, type TrackerTab } from "./discovery-report.js";
 import "./project-panel.css";
 
@@ -24,6 +26,7 @@ interface Dashboard {
   coverage: {running?: boolean; error?: string; last_sync?: string; total?: number; visible?: number;
     has_more?: boolean; counts?: Record<string, number>};
   report: {period: Period; date: string; text: string; items: Item[]; changes: Activity[]; pending: Activity[]; history: Activity[]} | null;
+  scheduled_report?: {period: "day" | "week"; date: string; text: string; generated_at: string} | null;
   partial?: {id: string; subject: string}[];
   unassigned: {id: string; subject: string; sender: string}[];
 }
@@ -45,13 +48,14 @@ interface Props {
 const primary = "resume-screening__button resume-screening__button--primary";
 const secondary = "resume-screening__button resume-screening__button--secondary";
 const link = "resume-screening__link-button";
-const kinds: Record<string, string> = { plan: "计划变更", risk: "风险提示", progress: "进展", done: "完成", cancelled: "取消" };
+const kinds: Record<string, string> = projectKinds;
 const periods = { day: "日报", week: "周报", all: "全部记录" };
 const issues: Record<string, string> = {
   project_account_changed: "当前邮箱已切换，请刷新后再操作。",
   model_gateway_unconfigured: "请先在设置中连接模型。",
   project_task_not_found: "待办记录已变化，请刷新。",
   project_alias_conflict: "这个别名已经被占用。请使用与专用邮箱不同、只属于该项目的地址。",
+  project_sensitive_responsibility: "Agent 职责中可能有敏感信息，请移除联系方式、证件号或凭据后重试。",
   project_connection_failed: "未能连接专用邮箱。请检查 IMAP 服务、服务器地址和授权码。",
   project_revision_conflict: "这条事项已有更新，请核对最新状态后再操作。",
   project_sync_active: "正在收取邮件，完成后可修改设置。",
@@ -138,17 +142,20 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
       window.history.replaceState(window.history.state,"",url.pathname+url.search);
     }
   };
+  const count=data.discovery?.groups.reduce((n,g)=>n+(g.tasks?.filter(t=>!t.done).length??0),0);
   const tabs = personal && <nav className="tracker-tabs" aria-label="项目视图">
     {([["summary","项目汇总"],["tasks","待办"],["calendar","日历"],["dedicated","专用邮箱"]] as const)
       .filter(([key])=>!focusReport || key!=="dedicated")
-      .map(([key,label])=><button type="button" key={key} aria-pressed={key===tab} onClick={()=>switchTab(key)}>{label}</button>)}
-    {!focusReport && tab!=="dedicated" && <a href={"?report=projects&tab="+tab}>展开视图 ↗</a>}
+      .map(([key,label])=><button type="button" key={key} aria-pressed={key===tab} onClick={()=>switchTab(key)}>{label}{key==="tasks"&&!!count&&<span aria-hidden="true"> {count}</span>}</button>)}
+    {!focusReport && tab!=="dedicated" && <a href={"?report=projects&tab="+tab} aria-label="展开视图" title="展开视图"><ArrowsOutSimpleIcon size={20}/></a>}
   </nav>;
   if (focusReport || tab!=="dedicated") return <section className="project-panel" aria-label="项目跟踪">
     {error && <p role="alert" className="project-panel__warning">{error}</p>}
-    {tabs}
     {personal
-      ? <DiscoveryReport key={data.tracking?.scope} report={data.discovery} tracking={data.tracking} tab={tab}
+      ? <DiscoveryReport tabs={tabs} key={data.tracking?.scope} report={data.discovery} tracking={data.tracking} tab={tab}
+          previewCalendar={data.tracking ? text => api("/discovery/calendar-import", {
+            method: "POST", body: {text, scope:data.tracking?.scope},
+          }) : undefined}
           save={(path,body)=>change("/discovery/"+path,{...body,scope:data.tracking?.scope})}
           busy={busy} onGateway={onGateway} model={model} open={id => onSource("discovery", id)}/>
       : <p role="status">请先在工作台设置中连接邮箱，再查看项目汇总和日历。</p>}
@@ -156,6 +163,8 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
   const { account, projects, report, coverage, unassigned } = data;
   const counts = coverage.counts ?? {};
   const selected = data.selected ?? "";
+  const agent = projects.find(project => project.code === selected)?.agent;
+  const scheduled = data.scheduled_report;
   const source = (id: string, label = "查看原件") => <button type="button" className={link} onClick={() => onSource(selected,id)}>{label}</button>;
   const lastSync = coverage.last_sync ? new Date(coverage.last_sync).toLocaleString("zh-CN", { hour12:false }) : "";
   const problem = coverage.error;
@@ -168,7 +177,7 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
     {tabs}
     {error && <p role="alert" className="project-panel__warning">{error}</p>}
     {notice && <p role="status" className="project-panel__notice">{notice}</p>}
-    {editing ? <ProjectSettings account={account} projects={projects} onChange={change} onClose={() => {setEditing(false); setError("");}}/> :
+    {editing ? <ProjectSettings account={account} projects={projects} selectedCode={selected} onChange={change} onClose={() => {setEditing(false); setError("");}}/> :
       !account || !projects.length ?
       <div className="project-panel__intro">
         <svg viewBox="0 0 68 62" width="62" height="58" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -219,8 +228,20 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
               {(Object.keys(periods) as Period[]).map(key => <button key={key} aria-pressed={report.period === key} onClick={()=>onPeriod(key)}>{periods[key]}</button>)}
             </div>
           </div>
+          {agent && <p className="project-panel__meta">
+            {agent.responsibility && <>{agent.responsibility} · </>}
+            跟踪{agent.kinds.map(kind => kinds[kind]).join("、")} · {agent.include_attachments ? "含附件" : "仅主题与正文"} · {" "}
+            {agent.cadence === "manual" ? "手动查看" : (agent.cadence === "day" ? "每日 " : "每周五 ") + agent.report_time + "（北京时间）生成本地" + periods[agent.cadence]}
+          </p>}
+          {scheduled && <details>
+            <summary>上次自动生成的{periods[scheduled.period]} · {scheduled.date} {scheduled.generated_at.slice(11,16)}（北京时间）</summary>
+            <article className="project-panel__report">
+              <AssistantAnswer text={scheduled.text}/>
+              <a className={link} href={"data:text/plain;charset=utf-8," + encodeURIComponent(scheduled.text)} download={selected + "-" + scheduled.date + "-定时" + periods[scheduled.period] + ".txt"}>下载定时报告</a>
+            </article>
+          </details>}
           <article className="project-panel__report">
-            <p>{report.text}</p>
+            <AssistantAnswer text={report.text}/>
             <div className="project-panel__actions">
               <a className={link} href={"data:text/plain;charset=utf-8," + encodeURIComponent(report.text)} download={selected + "-" + report.date + "-" + periods[report.period] + ".txt"}>下载报告</a>
               <span>本地跟踪清单</span>

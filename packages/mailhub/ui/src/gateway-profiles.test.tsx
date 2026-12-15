@@ -7,8 +7,8 @@ afterEach(cleanup);
 const current = { id: "original", current: true, model: "alpha", name: "", base_url: "https://alpha.test/v1" };
 const other = { id: "other", current: false, model: "beta", name: "备选", base_url: "https://beta.test/v1" };
 
-function panel() {
-  const request = vi.fn().mockResolvedValueOnce({ profiles: [current] });
+function panel(profiles = [current], assignments = {}) {
+  const request = vi.fn().mockResolvedValueOnce({ profiles, assignments });
   const onUpdated = vi.fn(async () => {});
   const onUnauthorized = vi.fn();
   render(<GatewayProfiles request={request as WorkspaceRequest} gateway={{ status: "ready" }} onUnauthorized={onUnauthorized} onUpdated={onUpdated}/>);
@@ -53,4 +53,33 @@ it("requires a fresh key on URL changes and handles expired sessions", async () 
   request.mockRejectedValueOnce({status:401});
   fireEvent.click(screen.getByText("测试连接"));
   await waitFor(() => expect(onUnauthorized).toHaveBeenCalledOnce());
+});
+
+it("keeps failed selections for retry and protects assigned profiles until unbound", async () => {
+  const profiles = [current, other];
+  const { request } = panel(profiles);
+  fireEvent.click(await screen.findByText("按用途选择模型"));
+  expect(screen.getAllByRole("combobox")).toHaveLength(5);
+  const writing = screen.getByRole<HTMLSelectElement>("combobox", { name: "邮件写作" });
+  expect(writing.value).toBe("");
+  fireEvent.change(writing, { target: { value: other.id } });
+  request.mockRejectedValueOnce({ code: "model_gateway_unreachable" });
+  fireEvent.click(screen.getByText("测试并保存"));
+  expect((await screen.findByRole("alert")).textContent).toContain("无法连接");
+  expect(writing.value).toBe(other.id);
+  request.mockResolvedValueOnce({ profiles, assignments: { writing: other.id } });
+  fireEvent.click(screen.getByText("测试并保存"));
+  await screen.findByText("指定用于邮件写作");
+  expect(request).toHaveBeenLastCalledWith("/gateway/assignments", {
+    method: "POST", body: { assignments: { writing: other.id } },
+  });
+  expect(screen.getByText<HTMLButtonElement>("删除").disabled).toBe(true);
+  fireEvent.click(screen.getByText("按用途选择模型"));
+  fireEvent.change(screen.getByRole("combobox", { name: "邮件写作" }), { target: { value: "" } });
+  request.mockResolvedValueOnce({ profiles, assignments: {} });
+  fireEvent.click(screen.getByText("测试并保存"));
+  expect((await screen.findByText<HTMLButtonElement>("删除")).disabled).toBe(false);
+  expect(request).toHaveBeenLastCalledWith("/gateway/assignments", {
+    method: "POST", body: { assignments: {} },
+  });
 });

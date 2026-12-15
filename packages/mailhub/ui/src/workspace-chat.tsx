@@ -102,9 +102,9 @@ export function ConversationTools({thread,view,busy,manage,showHistory}:ToolsPro
   return <div className="thread-tools" aria-label="对话操作" role="group">
     <button type="button" disabled={busy} onClick={()=>void manage({action:"new",view})}
       title="开始独立对话，原对话保存在历史中"><Icon name="plus"/>新对话</button>
-    <button type="button" disabled={busy} onClick={showHistory} aria-label="历史对话"><Icon name="history"/>历史</button>
+    <button type="button" disabled={busy} onClick={showHistory} aria-label="历史对话"><Icon name="history"/>历史对话</button>
     <button type="button" disabled={busy || thread.count===thread.hidden}
-      onClick={()=>void manage({action:"clear"})} title="仅隐藏当前消息，保留上下文和历史"><Icon name="clear"/>清屏</button>
+      onClick={()=>void manage({action:"clear"})} aria-label="清屏" title="清屏，保留上下文和历史"><Icon name="clear"/></button>
   </div>;
 }
 

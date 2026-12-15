@@ -3,6 +3,15 @@ import type { FormEvent } from "react";
 
 import "./project-settings.css";
 
+export const projectKinds = { plan: "计划变更", risk: "风险提示", progress: "进展", done: "完成", cancelled: "取消" };
+interface ProjectAgent {
+  responsibility: string;
+  kinds: (keyof typeof projectKinds)[];
+  include_attachments: boolean;
+  cadence: "manual" | "day" | "week";
+  report_time: string;
+}
+
 export interface ProjectSpec {
   code: string;
   name: string;
@@ -10,6 +19,7 @@ export interface ProjectSpec {
   owner: string;
   readers: string[];
   reviewers: string[];
+  agent?: ProjectAgent;
 }
 
 interface ProjectMailbox {
@@ -22,6 +32,7 @@ interface ProjectMailbox {
 interface ProjectSettingsProps {
   account: ProjectMailbox | null;
   projects: ProjectSpec[];
+  selectedCode?: string;
   onChange: (path: string, body: unknown) => Promise<boolean>;
   onClose: () => void;
 }
@@ -51,7 +62,7 @@ function subjects(value: string): string[] {
   return [...new Set(value.split(/[,，]/).map((item) => item.trim()).filter(Boolean))];
 }
 
-export function ProjectSettings({ account, projects, onChange, onClose }: ProjectSettingsProps) {
+export function ProjectSettings({ account, projects, selectedCode, onChange, onClose }: ProjectSettingsProps) {
   const titleId = useId();
   const [working, setWorking] = useState<string | null>(null);
   const [requestError, setRequestError] = useState("");
@@ -84,7 +95,7 @@ export function ProjectSettings({ account, projects, onChange, onClose }: Projec
       </header>
       <MailboxSettings key={mailboxKey} account={account} working={working} change={change} />
       {account?.connected ? (
-        <ProjectEditor key={"project:" + mailboxKey} projects={projects} working={working} change={change} />
+        <ProjectEditor key={"project:" + mailboxKey} projects={projects} selectedCode={selectedCode} working={working} change={change} />
       ) : (
         <section className="project-settings__section">
           <h3>项目设置</h3>
@@ -145,7 +156,7 @@ function MailboxSettings({ account, working, change }: {
           {account?.connected ? "已连接" : "待连接"}
         </span>
       </div>
-      <p className="project-settings__hint">仅读取收件箱。识别项目编号、别名、回复关系或由你认领后，匹配的邮件及附件文本会交给当前模型分析。系统会过滤常见敏感内容，请只接收获准处理的项目邮件。</p>
+      <p className="project-settings__hint">仅读取收件箱。通过项目编号、别名、回复关系或手工认领确定归属后，按各项目设置将邮件内容交给模型分析。系统会过滤常见敏感内容，请只接收获准处理的项目邮件。</p>
       {account?.connected ? (
         <>
           <div className="project-settings__account">
@@ -218,18 +229,70 @@ function MailboxSettings({ account, working, change }: {
   );
 }
 
-function ProjectEditor({ projects, working, change }: {
+function AgentFields({ agent }: { agent?: ProjectAgent }) {
+  const [cadence, setCadence] = useState(agent?.cadence ?? "manual");
+  return <details className="project-settings__details">
+    <summary>项目 Agent 职责与汇报</summary>
+    <div className="project-settings__agent">
+      <label className="project-settings__field">
+        Agent 职责
+        <textarea name="responsibility" rows={2} maxLength={300} defaultValue={agent?.responsibility}
+          placeholder="例如，重点跟踪设备验收、交期变化和供应商延期风险" />
+      </label>
+      <p className="project-settings__hint">职责会随本项目邮件交给模型，请勿填写敏感信息。留空时按下方范围分析。</p>
+      <fieldset>
+        <legend>跟踪范围</legend>
+        <div className="project-settings__actions">
+          {(Object.keys(projectKinds) as ProjectAgent["kinds"]).map(kind => (
+            <label key={kind} className="project-settings__check">
+              <input type="checkbox" name="kinds" value={kind} defaultChecked={agent?.kinds.includes(kind) ?? true} />
+              {projectKinds[kind]}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <label className="project-settings__check">
+        <input type="checkbox" name="include_attachments" defaultChecked={agent?.include_attachments ?? true} />
+        将附件提取文本交给模型分析
+      </label>
+      <p className="project-settings__hint">仅影响后续分析。附件仍在本机用于归属和敏感内容检查。建议需经人工确认，历史记录保留。</p>
+      <div className="project-settings__grid">
+        <label className="project-settings__field">
+          汇报节奏
+          <select name="cadence" value={cadence} onChange={event => setCadence(event.target.value as ProjectAgent["cadence"])}>
+            <option value="manual">仅手动查看</option>
+            <option value="day">每日生成日报</option>
+            <option value="week">每周五生成周报</option>
+          </select>
+        </label>
+        {cadence !== "manual" && <label className="project-settings__field">
+          生成时间（北京时间）
+          <input name="report_time" type="time" required defaultValue={agent?.report_time ?? "18:00"} />
+        </label>}
+      </div>
+      {cadence !== "manual" && <p className="project-settings__hint">本机服务运行时定时汇总已确认事项，只保留最新一期，不自动发信。邮件同步需单独开启。</p>}
+    </div>
+  </details>;
+}
+
+function ProjectEditor({ projects, selectedCode, working, change }: {
   projects: ProjectSpec[];
+  selectedCode?: string;
   working: string | null;
   change: Change;
 }) {
-  const [selected, setSelected] = useState(projects.length ? "" : NEW_PROJECT);
+  const [selected, setSelected] = useState(projects.length ? selectedCode ?? "" : NEW_PROJECT);
   const [validation, setValidation] = useState("");
   const selectedProject = projects.find((project) => project.code === selected);
 
   async function saveProject(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
+    const kinds = data.getAll("kinds") as ProjectAgent["kinds"];
+    if (!kinds.length) {
+      setValidation("请在项目 Agent 设置中至少选择一种跟踪范围。");
+      return;
+    }
     const project: ProjectSpec = {
       code: selectedProject?.code ?? field(data, "code").toUpperCase(),
       name: field(data, "name"),
@@ -237,6 +300,13 @@ function ProjectEditor({ projects, working, change }: {
       alias: field(data, "alias"),
       readers: subjects(field(data, "readers")),
       reviewers: subjects(field(data, "reviewers")),
+      agent: {
+        responsibility: field(data, "responsibility"),
+        kinds,
+        include_attachments: data.has("include_attachments"),
+        cadence: field(data, "cadence") as ProjectAgent["cadence"],
+        report_time: field(data, "report_time") || selectedProject?.agent?.report_time || "18:00",
+      },
     };
     if (!PROJECT_CODE.test(project.code)) {
       setValidation("项目编号应为 2–40 个字符，以字母或数字开头，可包含字母、数字、下划线和连字符。");
@@ -286,6 +356,7 @@ function ProjectEditor({ projects, working, change }: {
                 <input name="name" defaultValue={selectedProject?.name} maxLength={80} required />
               </label>
             </div>
+            <AgentFields agent={selectedProject?.agent} />
             <details className="project-settings__details">
               <summary>负责人、别名与访问权限</summary>
               <div className="project-settings__grid">

@@ -34,20 +34,21 @@
   min-height:42px;
   padding:6px 12px;
 }
+.mb-tools button {display:grid;place-items:center}
 .mb-tools select {max-width:40%;text-overflow:ellipsis}
-.mb-tools label {flex:1; min-width:175px; color:var(--rs-muted)}
+.mb-tools label {flex:1; min-width:min(235px,100%); color:var(--rs-muted)}
 .mb-tools label:focus-within {outline:2px solid var(--rs-focus)}
 .mb-tools input {flex:1;min-width:0;border:0;outline:none!important;background:transparent;color:var(--rs-ink);padding:0}
 .mb-tools input::placeholder {color:var(--rs-muted)}
 .mb-list button:hover:not(:disabled),.mb-tools select:hover {background:var(--rs-soft)}
 .mb-list button:disabled {cursor:default;opacity:.48}
-.mb-info,.mb-foot {font-size:14px;color:var(--rs-muted);justify-content:space-between;min-height:48px;flex-wrap:wrap;padding:8px 0}
+.mb-view {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:14px}
+.mb-info,.mb-foot {font-size:14px;color:var(--rs-muted);justify-content:space-between;flex-wrap:wrap;gap:4px 12px;padding:10px 0}
 .mb-foot {justify-content:flex-end}
-.mb-pager {font-variant-numeric:tabular-nums}
+.mb-pager {font-size:14px;margin-left:auto;font-variant-numeric:tabular-nums}
 .mb-pager button {font-size:22px;min-height:32px;min-width:34px;padding:0 8px;line-height:1}
 .mb-warning {color:var(--rs-muted);font-size:14px;line-height:1.6;margin:0 0 12px}
-.mb-warning summary {color:var(--rs-accent-text);cursor:pointer;width:fit-content}
-.mb-warning p {margin:6px 0}
+.mb-list [role=alert] {border-left:3px solid var(--rs-warm);padding-left:10px;color:var(--rs-ink)}
 .mb-rows {border-top:1px solid var(--rs-border)}
 .mb-list .mb-row {
   text-align:left;
@@ -63,38 +64,60 @@
 }
 .mb-row:focus-visible {outline-offset:-2px!important}
 .mb-row span {text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
-.mb-sender {grid-area:sender;font-weight:650}
+.mb-sender {grid-area:sender;font-weight:650;font-size:17px}
 .mb-subject {grid-area:subject}
-.mb-folder {grid-area:folder;color:var(--rs-accent-text);font-size:13px;background:var(--rs-soft);border-radius:5px;padding:1px 7px;max-width:130px}
+.mb-subject small {display:block;font-size:14px;color:var(--rs-muted);overflow:hidden;text-overflow:ellipsis}
+.mb-hint {font-size:14px;color:var(--rs-muted);line-height:1.55;margin:7px 0 0}
+.mb-index {min-width:0;font-variant-numeric:tabular-nums}
+.mb-index summary,.mb-issue,.mb-progress {display:flex;align-items:center;gap:5px}
+.mb-index summary {flex-wrap:wrap;gap:4px 12px;cursor:pointer;list-style:none;min-height:32px}
+.mb-index summary::-webkit-details-marker {display:none}
+.mb-index summary:hover {color:var(--rs-accent-text)}
+.mb-index[open] {flex-basis:100%}
+.mb-index[open] summary > svg {transform:rotate(180deg)}
+.mb-issue {color:var(--rs-ink)}
+.mb-issue svg {color:color-mix(in srgb,var(--rs-warm) 65%,var(--rs-ink));font-size:18px}
+.mb-details {display:grid;gap:5px;padding:12px 16px;margin-top:6px;background:var(--rs-soft);border-radius:8px;overflow-wrap:anywhere}
+.mb-details strong {color:var(--rs-ink)}
+.mb-details strong:not(:first-child) {margin-top:6px}
+.mb-progress {flex-wrap:wrap;font-size:14px;margin-bottom:8px}
+.mb-details button,.mb-progress button {justify-self:start;color:var(--rs-accent-text);padding:5px 0;font-weight:600}
+.mb-folder {grid-area:folder;color:var(--rs-muted);font-size:14px;max-width:130px}
 .mb-row time {grid-area:date;font-size:14px;color:var(--rs-muted);font-variant-numeric:tabular-nums}
 .mb-empty {padding:42px 12px;color:var(--rs-muted);text-align:center}
 @container (min-width: 900px) {
-  .mb-list .mb-row {grid-template-areas:"sender subject folder date";grid-template-columns:minmax(0,1fr) minmax(0,3fr) 110px 95px;padding-block:16px}
-  .mb-folder {justify-self:start}
+  .mb-list .mb-row {grid-template-areas:"sender subject folder date";grid-template-columns:minmax(0,1fr) minmax(0,3fr) 110px 100px;padding-block:16px}
+  .mb-folder {justify-self:start;max-width:100%}
   .mb-row time {justify-self:end}
 }
-@container (max-width: 450px) {
+@container (max-width: 510px) {
   .mb-tools label {order:3;flex-basis:100%}
   .mb-tools select {flex:1;max-width:calc(100% - 80px)}
-  .mb-row .mb-folder {max-width:85px}
+  .mb-view .mb-modes button {padding-inline:5px}
 }
 .mb-modes,.mb-selection,.mb-entry {display:flex;align-items:center}
-.mb-modes,.mb-selection {flex-wrap:wrap;gap:4px;margin-top:10px;font-size:14px}
+.mb-modes,.mb-selection {flex-wrap:wrap;gap:4px}
+.mb-selection {margin-top:10px;font-size:14px}
 .mb-selection {background:var(--rs-soft);padding:5px 10px;border-radius:8px}
 .mb-selection span {flex:1 1 170px}
-.mb-modes button,.mb-selection button {padding:7px 10px;border-radius:6px;color:var(--rs-accent-text)}
+.mb-management {display:flex;flex-wrap:wrap;align-items:center;gap:5px;min-width:0;max-width:100%}
+.mb-management span {flex:1 1 100%;line-height:1.6;overflow-wrap:anywhere}
+.mb-management select {background:var(--mh-surface);border:1px solid var(--rs-border);border-radius:6px;max-width:100%;padding:6px;color:var(--rs-ink)}
+.mb-management button:not(:disabled) {background:var(--mh-surface)}
+.mb-modes button,.mb-selection button {padding:6px 10px;border-radius:6px}
+.mb-selection button {color:var(--rs-accent-text)}
 .mb-modes button[aria-pressed=true],.mb-entry[data-selected=true] {background:var(--rs-soft)}
-.mb-modes button[aria-pressed=true] {font-weight:650;box-shadow:inset 0 -2px currentColor}
+.mb-modes button[aria-pressed=true] {font-weight:650;color:var(--rs-accent-text)}
 .mb-entry {border-bottom:1px solid var(--rs-border)}
 .mb-entry .mb-row,.mb-entry .mb-group {flex:1;min-width:0;border:0}
 .mb-check {align-self:stretch;display:grid;place-items:center;width:34px;cursor:pointer}
 .mb-check input {width:17px;height:17px;accent-color:var(--rs-accent);cursor:pointer;margin:0}
 .mb-group {display:flex;align-items:center;gap:10px;padding:12px 6px;text-align:left}
-.mb-group time,.mb-description span {color:var(--rs-muted);font-size:14px}
+.mb-group time,.mb-group > span:not(.mb-description),.mb-description span {color:var(--rs-muted);font-size:14px}
 .mb-description {flex:1;min-width:0}
 .mb-description > * {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mb-members {margin-inline-start:15px;border-inline-start:2px solid var(--rs-border);padding-left:6px}
-@container (max-width: 450px) {
+@container (max-width: 510px) {
   .mb-group time {display:none}
   .mb-members {margin-inline-start:5px;padding-left:0}
   .mb-entry .mb-row {column-gap:5px;grid-template-areas:"sender sender date" "subject subject subject" "folder folder folder"}

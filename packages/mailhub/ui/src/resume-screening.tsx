@@ -1,3 +1,12 @@
+import { GearSixIcon } from "@phosphor-icons/react/dist/csr/GearSix";
+import { BellIcon } from "@phosphor-icons/react/dist/csr/Bell";
+import { SidebarSimpleIcon } from "@phosphor-icons/react/dist/csr/SidebarSimple";
+import { PaperPlaneTiltIcon } from "@phosphor-icons/react/dist/csr/PaperPlaneTilt";
+import { XIcon } from "@phosphor-icons/react/dist/csr/X";
+import { PaperclipIcon } from "@phosphor-icons/react/dist/csr/Paperclip";
+import { ArrowUpRightIcon } from "@phosphor-icons/react/dist/csr/ArrowUpRight";
+import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
+import { AssistantAnswer } from "./assistant-answer.js";
 import {WorkspaceSearch,type Search,type Hit} from "./workspace-search.js";
 import {Desk,type Focus} from "./workday.js";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -101,10 +110,13 @@ interface FocusedMail {
   origin: string;
   ids: string[];
   action?: MailAction;
+  request_id?:string;
 }
 
 export interface ResumeScreeningChatMessage {
-  mail_sources?: Array<{origin:string;id:string;subject:string}>;
+  steps?: Array<{kind:"task"|"event"|"progress";number:number;project:string;text:string;day:string;clock:string;quote:string}>;
+  resolution?:string;
+  mail_sources?: Array<{origin:string;id:string;subject:string;number?:number}>;
   id: string;
   role: "user" | "assistant";
   content: string;
@@ -133,6 +145,10 @@ export interface OutboxRecord {
   updated_at: string;
   sender: string;
   to: string[];
+  cc?: string[];
+  bcc?: string[];
+  has_source?: boolean;
+  requires_review?: boolean;
   subject: string;
   body_text: string;
   source_job_id: string | null;
@@ -166,6 +182,10 @@ export interface ResumeScreeningChatResponse {
 }
 
 export interface ResumeScreeningAttachment {
+  inline?: boolean;
+  engine?: string;
+  pages?: number;
+  tables?: number;
   name: string;
   mime: string;
   text: string;
@@ -209,7 +229,7 @@ export interface ResumeScreeningClient {
   sendChat(input: { message: string; context?: ResumeScreeningChatContext; conversation_id?: string }): Promise<ResumeScreeningChatResponse>;
   listOutbox(): Promise<{ items: OutboxRecord[] }>;
   getOutbox(id: string): Promise<OutboxRecord>;
-  updateOutbox(id: string, input: { revision: number; to: string[]; subject: string; body_text: string }): Promise<OutboxRecord>;
+  updateOutbox(id: string, input: { revision: number; to: string[]; cc?: string[]; bcc?: string[]; subject: string; body_text: string }): Promise<OutboxRecord>;
   sendOutbox(id: string, input: { revision: number }): Promise<OutboxRecord>;
   getFullMessage(jobId: string, resultId: string): Promise<ResumeScreeningFullMessage>;
 }
@@ -302,10 +322,16 @@ export interface ResumeScreeningWorkspaceProps {
 }
 
 export function ResumeScreeningWorkspace(props: ResumeScreeningWorkspaceProps) {
-  return <WorkspaceAppearanceProvider><WorkspaceContent {...props} /></WorkspaceAppearanceProvider>;
+  // Keep account-specific state and pending responses in the old component tree.
+  const [accountVersion, setAccountVersion] = useState(0);
+  return <WorkspaceAppearanceProvider>
+    <WorkspaceContent {...props} key={accountVersion} afterSwitch={accountVersion > 0}
+      onSwitch={() => setAccountVersion(version => version + 1)} />
+  </WorkspaceAppearanceProvider>;
 }
 
-function WorkspaceContent({ client = resumeScreeningApi, className = "" }: ResumeScreeningWorkspaceProps) {
+function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSwitch, onSwitch }:
+  ResumeScreeningWorkspaceProps & { afterSwitch: boolean; onSwitch: () => void }) {
   const [sessionState, setSessionState] = useState<"loading" | "ready" | "unauthenticated" | "failed">("loading");
   const [status, setStatus] = useState<ResumeScreeningStatus | null>(null);
   const [jobs, setJobs] = useState<ResumeScreeningJob[]>([]);
@@ -350,6 +376,20 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
     if (isUnauthorized(e)) setSessionState("unauthenticated");
   },[]);
   const [chatLoading, setChatLoading] = useState(false);
+  const [reviewId,setReviewId]=useState("");
+  const [reviewStatus,setReviewStatus]=useState("");
+  useEffect(()=>{
+    const request=client.workspace;
+    if(!request||!reviewId)return;
+    let active=true;
+    const timer=window.setInterval(async()=>{
+      try {
+        const data=await request<{stage?:string;done:number;total:number}>(`/chat/review/${reviewId}/status`,{method:"POST",body:{}});
+        if(active && data.stage)setReviewStatus(data.stage+(data.total?" · "+data.done+"/"+data.total:""));
+      }catch { /* The chat response remains authoritative. */ }
+    },1500);
+    return ()=>{active=false;window.clearInterval(timer);};
+  },[reviewId,client]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [readingExpanded, setReadingExpanded] = useState(false);
   const [emailView, setEmailView] = useState<{ jobId: string; resultId: string; state: "loading" | "ready" | "failed"; message?: ResumeScreeningFullMessage } | null>(null);
@@ -587,7 +627,13 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
       if (alive) {
         const initialEmailJob = new URLSearchParams(window.location.search).get("email_job");
         const nextStatus = await refreshDashboard(initialEmailJob==="mailbox" || initialEmailJob?.startsWith("project:") || initialEmailJob?.startsWith("organize:") ? null : initialEmailJob);
-        if (alive && nextStatus) syncEmailViewFromLocation();
+        if (alive && nextStatus) {
+          syncEmailViewFromLocation();
+          if (afterSwitch) {
+            setSettingsOpen(true);
+            setActionNotice(mailboxNotice(nextStatus));
+          }
+        }
       }
     })();
     return () => {
@@ -645,7 +691,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
   useEffect(() => {
     const log = chatLog.current;
     const latest = log?.lastElementChild;
-    if (log && latest && !chatLoading && chatMessages.at(-1)?.mail_sources?.length && latest.clientHeight > log.clientHeight) {
+    if (log && latest && !chatLoading && chatMessages.at(-1)?.role==="assistant" && latest.clientHeight > log.clientHeight) {
       log.scrollTop += latest.getBoundingClientRect().top - log.getBoundingClientRect().top - 8;
       return;
     }
@@ -751,14 +797,20 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
     setPageError("");
     setActionNotice("");
     try {
-      await client.connectMailbox({ email_address: mailAddress.trim(), authorization_code: authorizationCode.trim() });
+      const address = mailAddress.trim();
+      await client.connectMailbox({ email_address: address, authorization_code: authorizationCode.trim() });
+      if (!status?.account.connected || address.toLowerCase() !== status.account.email_address?.toLowerCase()) {
+        clearFullMessage();
+        onSwitch();
+        return;
+      }
       if (emailView) clearFullMessage();
       selectMailIds([]);
       setMailboxVersion(v=>v+1);
       setAuthorizationCode("");
       setMailAddress("");
       const nextStatus = await refreshDashboard(selectedJob?.id);
-      setActionNotice(nextStatus?.account.connected ? "邮箱连接已更新。" : "邮箱连接请求已提交，但暂时无法确认连接状态。请刷新工作台后核对。");
+      setActionNotice(mailboxNotice(nextStatus));
     } catch (error) {
       setAuthorizationCode("");
       showActionError(error, setActionNotice, setSessionState, "邮箱未能连接。请检查邮箱地址和授权码后重试。");
@@ -895,6 +947,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
     void sendScreeningRequest(undefined,action);
   };
   function chooseHit(hit:Hit) {
+    if(hit.origin==="mailbox"){switchView("mailbox");openFullMessage("mailbox",hit.id);return;}
     if(hit.kind==="对话"){fold(false);void manageConversation({action:"open",target:hit.id});return;}
     if(hit.kind==="发件"){switchView("outbox");void selectOutbox(hit.id);return;}
     switchView("projects");
@@ -912,6 +965,16 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
     if(view!=="projects"&&view!=="assistant") refer(undefined);
   }
 
+  async function resolvePlan(messageId:string, action:"apply"|"dismiss") {
+    if(busy || !client.workspace)return;
+    setBusy(true);
+    try{
+      const snapshot=await client.workspace<ChatSnapshot>(`/chat/plan/${messageId}/${action}`,{method:"POST",body:{}});
+      setChatMessages(snapshot.messages);
+      if(action==="apply")refreshProjects(n=>n+1);
+    }catch(error){showActionError(error,setActionNotice,setSessionState,"项目或对话状态有变化，请稍后重试。");}
+    finally{setBusy(false);}
+  }
   const sendScreeningRequest = async (event?: FormEvent<HTMLFormElement>, action?: MailAction) => {
     event?.preventDefault();
     const message = action==="reply" ? "创建回复草稿" : action==="forward" ? "创建转发草稿" :
@@ -932,7 +995,13 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
         : workspaceView === "screening" && selectedJob
           ? { job_id: selectedJob.id }
           : workspaceView === "projects" && projectCode ? {project_code: projectCode} : undefined;
+      if(context?.mail && (!action || action==="summary")){
+        const id=crypto.randomUUID().replaceAll("-","");
+        context.mail.request_id=id;
+        setReviewId(id);
+      }
       const response = await client.sendChat({ message, ...(thread ? {context:{...context,view:workspaceView}} : context ? { context } : {}), ...(thread ? {conversation_id:thread.id} : {}) });
+      if(response.frontdesk==="cancelled"){setActionNotice("已停止分析。已完成的批次可在重试时复用。");return;}
       cite(response.evidence);
       if (response.outbox) refer(undefined);
       if (response.conversation) setThread(response.conversation);
@@ -948,7 +1017,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
         setJobs((current) => replaceJob(current, response.job!));
         setWorkspaceView("screening");
       }
-      const latestOutboxMessage = [...response.messages].reverse().find((item) => item.outbox_id);
+      const latestOutboxMessage = response.messages[response.messages.length - 1];
       if(response.frontdesk==="followup"&&!response.outbox) { focusComposer(); } else if (response.view==="assistant") {
         setAssistantTab(response.frontdesk==="learn_style"?1:response.frontdesk==="reminders"?2:response.frontdesk==="references"?3:0);
         setWorkspaceView("assistant");
@@ -967,9 +1036,9 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
         void refreshOutboxList();
       } else if (response.view === "outbox" || (!response.view && !response.job && latestOutboxMessage?.outbox_id)) {
         setWorkspaceView("outbox");
-        const targetId = latestOutboxMessage?.outbox_id ?? context?.outbox_id;
+        const targetId = latestOutboxMessage?.outbox_id;
         if (targetId) void selectOutbox(targetId);
-        else void refreshOutboxList();
+        else { setSelectedOutbox(null); void refreshOutboxList(); }
       } else if (response.view === "screening") {
         setWorkspaceView("screening");
       }
@@ -978,6 +1047,8 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
     } finally {
       setBusy(false);
       setChatLoading(false);
+      setReviewId("");
+      setReviewStatus("");
     }
   };
 
@@ -1061,17 +1132,18 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
           <span>MailHub</span>
         </a>
         <h1 className="resume-screening__workspace-title">邮件工作台</h1>
+          {!focusReport && <WorkspaceNavigation mailbox={!!client.workspace} view={workspaceView} projects={!!client.projects} organize={!!client.organize} busy={busy} go={switchView}/>}
         <div className="resume-screening__topbar-right">
           {!focusReport&&client.search&&account?.connected&&<WorkspaceSearch key={account.email_address} search={client.search} choose={chooseHit}/>}
-          {!focusReport&&<button type="button" className="fd-entry desk-fold" onClick={()=>fold(!folded)}>{folded?"展开对话":"收起对话"}</button>}
+          {!focusReport&&<button type="button" className="fd-entry desk-fold" aria-label={folded?"展开对话":"收起对话"} title={folded?"展开对话":"收起对话"} onClick={()=>fold(!folded)}><SidebarSimpleIcon size={22} weight={folded?"regular":"duotone"}/></button>}
           {!projectMode && <span className={"resume-screening__account-pill " + (account?.connected ? "is-connected" : "is-disconnected")}>
             <span aria-hidden="true" />
             {account?.connected ? account.email_address : "邮箱未连接"}
           </span>}
-          {!focusReport&&assistantApi&&account?.connected&&<button type="button" className="fd-entry" disabled={busy} aria-pressed={assistantMode} onClick={()=>{setAssistantTab(!assistantMode&&reminderCount?2:0); switchView("assistant")}}>我的助理{!!reminderCount&&<> <b aria-label={reminderCount+" 条提醒"}>{reminderCount}</b></>}</button>}
+          {!focusReport&&assistantApi&&account?.connected&&<button type="button" className="fd-entry" disabled={busy} aria-pressed={assistantMode} onClick={()=>{setAssistantTab(!assistantMode&&reminderCount?2:0); switchView("assistant")}} title="我的助理" aria-label={reminderCount?"我的助理 "+reminderCount+" 条提醒":"我的助理"}><BellIcon size={22}/><span className="desk-assistant-label">我的助理</span>{!!reminderCount&&<> <b aria-label={reminderCount+" 条提醒"}>{reminderCount}</b></>}</button>}
           {focusReport && <a className="resume-screening__link-button" href="/workspace/">返回工作台</a>}
-          <button className="resume-screening__button resume-screening__button--secondary" type="button" onClick={() => { setActionNotice(""); setSettingsOpen(true); }}>
-            设置
+          <button className="fd-entry desk-settings" type="button" aria-label="设置" title="设置" onClick={() => { setActionNotice(""); setSettingsOpen(true); }}>
+            <GearSixIcon size={23}/>
           </button>
         </div>
       </header>
@@ -1081,28 +1153,27 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
 
       <div className={"resume-screening__conversation-layout"+(folded?" desk-folded":"")} style={width?{"--desk-width":width+"%"} as React.CSSProperties:undefined}>
         {!focusReport && <section className="resume-screening__panel resume-screening__chat" aria-labelledby="resume-screening-chat-heading">
-          <div role="separator" aria-label="调整对话栏宽度" aria-orientation="vertical" aria-valuemin={27} aria-valuemax={55} aria-valuenow={width??35} className="desk-resizer" tabIndex={0}
+          <div role="separator" aria-label="调整对话栏宽度" aria-orientation="vertical" aria-valuemin={27} aria-valuemax={55} aria-valuenow={width??38} className="desk-resizer" tabIndex={0}
             onPointerDown={e=>e.currentTarget.setPointerCapture(e.pointerId)}
             onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){const rect=e.currentTarget.parentElement!.parentElement!.getBoundingClientRect();resize(Math.max(27,Math.min(55,Math.round((e.clientX-rect.left)*100/rect.width))))}}}
             onDoubleClick={()=>resize(undefined)}
-            onKeyDown={e=>{if(["ArrowLeft","ArrowRight"].includes(e.key)){e.preventDefault();resize(Math.max(27,Math.min(55,(width??35)+(e.key==="ArrowRight"?2:-2))))}}}/>
+            onKeyDown={e=>{if(["ArrowLeft","ArrowRight"].includes(e.key)){e.preventDefault();resize(Math.max(27,Math.min(55,(width??38)+(e.key==="ArrowRight"?2:-2))))}}}/>
           {showHistory && thread && client.history ? <ConversationHistory active={thread.id} busy={busy}
             search={client.history} manage={manageConversation} close={closeHistory} onError={showHistoryError}/> : <>
           <div className="resume-screening__chat-heading">
             <div><h2 id="resume-screening-chat-heading">{personal.data&&gateway?.status==="ready"?"Frontdesk":client.projects ? "工作台对话" : "邮件与简历对话"}</h2></div>
+            {thread&&client.manageChat&&client.history&&
+            <ConversationTools thread={thread} view={workspaceView} busy={busy} manage={manageConversation} showHistory={()=>setShowHistory(true)}/>
+            }
             <span className={"resume-screening__chat-readiness " + (configured ? "ready" : "warning")}>
               {assistantMode&&configured?(personal.data?.temporary?"记忆已停用":"个人助理"):organizing && configured ? "只读整理" : projectMode ? "项目查询" : hasActiveJob && workspaceView === "screening" ? "筛选进行中" : configured ? "可以开始" : "需要完成设置"}
             </span>
           </div>
 
-          {thread && client.manageChat && client.history && <>
-            <ConversationTools thread={thread} view={workspaceView} busy={busy} manage={manageConversation} showHistory={()=>setShowHistory(true)}/>
-            {thread.count>0 && !thread.hidden && <div className="thread-active" title={thread.title}>{thread.title}</div>}
-          </>}
           <div ref={chatLog} className="resume-screening__chat-history" role="log" aria-label={client.projects ? "工作台对话记录" : "邮件与简历对话记录"} aria-live="polite"
             onScroll={e=>{const el=e.currentTarget;setAwayFromEnd(el.scrollHeight-el.scrollTop-el.clientHeight>120);}}>
-            {thread?.hidden ? <div className="thread-restore">
-              <p>已清屏，仍会沿用本次对话的上下文。</p>
+            {thread?.hidden ? <div className="thread-restore" title="之前的消息已隐藏，仍会沿用本次对话的上下文">
+              {!chatMessages.length&&<p>已清屏，仍会沿用本次对话的上下文。</p>}
               <button type="button" disabled={busy} onClick={()=>void manageConversation({action:"reveal"})}>显示之前的 {thread.hidden} 条消息</button>
             </div> : null}
             {!chatMessages.length && !thread?.hidden ? (
@@ -1122,20 +1193,37 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
             ) : chatMessages.map((message) => (
               <article className={"resume-screening__chat-message " + message.role} key={message.id}>
                 <span className="resume-screening__chat-role">{message.role === "user" ? "你" : "MailHub"}</span>
-                <p>{message.organize_id && message.organize_id===organizationNotice?.id ? organizationNotice.text : message.content}</p>
+                {message.role==="assistant"
+                  ? <AssistantAnswer text={message.organize_id && message.organize_id===organizationNotice?.id ? organizationNotice.text : message.content}/>
+                  : <p>{message.content}</p>}
                 <time dateTime={message.created_at}>{formatDate(message.created_at)}</time>
                 {message.job_id ? <button type="button" className="resume-screening__link-button" onClick={() => void selectJob(message.job_id!)}>查看这轮结果</button> : null}
                 {message.organize_id && client.organize && <button type="button" className="resume-screening__link-button"
                   onClick={()=>{clearFullMessage();setWorkspaceView("organize");setOrganizationId(message.organize_id!);}}>查看这轮整理</button>}
-                {message.mail_sources?.map((source,index)=><button type="button" className="resume-screening__link-button mail-source-link" key={source.id}
+                {!!message.mail_sources?.length && <details className="message-sources"><summary><PaperclipIcon size={18}/>查看 {message.mail_sources.length} 封原件<CaretDownIcon size={15}/></summary>
+                {message.mail_sources.map((source,index)=><button type="button" className="resume-screening__link-button mail-source-link" key={source.id}
                   disabled={busy} onClick={()=>{
                     if(source.origin==="mailbox" && workspaceView!=="mailbox")switchView("mailbox");
                     openFullMessage(source.origin,source.id);
-                  }}>查看原件 {index+1} · {source.subject} ↗</button>)}
+                  }}>查看原件 {source.number??index+1} · {source.subject} <ArrowUpRightIcon size={16}/></button>)}
+                </details>}
                 {message.outbox_id ? <button type="button" className="resume-screening__link-button" onClick={() => void selectOutbox(message.outbox_id!)}>查看邮件</button> : null}
+                {!!message.steps?.length && <div className="mail-plan">
+                  <strong>{message.resolution||"待确认的操作"}</strong>
+                  {message.steps.map((step,i)=><details key={i}>
+                    <summary>{({task:"待办",progress:"进展",event:"日程"})[step.kind]} · {[step.project,step.day,step.clock,step.text].filter(Boolean).join(" ")}</summary>
+                    <small>原件 {step.number} · {step.quote}</small>
+                  </details>)}
+                  {!message.resolution && <div>
+                    <button type="button" disabled={busy} onClick={()=>void resolvePlan(message.id,"apply")}>应用 {message.steps.length} 项</button>
+                    <button type="button" disabled={busy} onClick={()=>void resolvePlan(message.id,"dismiss")}>忽略</button>
+                  </div>}
+                </div>}
               </article>
             ))}
-            {chatLoading ? <div className="resume-screening__chat-pending" role="status"><span className="resume-screening__spinner" aria-hidden="true" />{focusedMail?"正在核对邮件和附件…":"正在处理请求…"}</div> : null}
+            {chatLoading ? <div className="resume-screening__chat-pending" role="status"><span className="resume-screening__spinner" aria-hidden="true" />{reviewStatus||(focusedMail?"正在核对邮件和附件…":"正在处理请求…")}
+              {reviewId&&<button type="button" className="resume-screening__link-button" onClick={()=>void client.workspace?.(`/chat/review/${reviewId}/cancel`,{method:"POST",body:{}}).catch(()=>setActionNotice("未能停止分析，请重试。"))}>停止分析</button>}
+            </div> : null}
           </div>
 
           {awayFromEnd && <button type="button" className="thread-jump" onClick={jumpToLatest}>↓ 回到最新消息</button>}
@@ -1151,7 +1239,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
           <form className="resume-screening__composer" onSubmit={(event) => void sendScreeningRequest(event)}>
             {focusedMail && <div className="mail-focus">
               <div className="work-chip"><span title={mailLabel}>{mailLabel}</span>
-                <button type="button" disabled={busy} aria-label="取消邮件引用" onClick={()=>{if(emailView){detach(true);refer(undefined)}else selectMailIds([])}}>✕</button>
+                <button type="button" disabled={busy} aria-label="取消邮件引用" onClick={()=>{if(emailView){detach(true);refer(undefined)}else selectMailIds([])}}><XIcon size={16}/></button>
               </div>
               <div className="mail-quick">
                 <button type="button" disabled={busy||gateway?.status!=="ready"} onClick={()=>quickMail("summary")}>总结邮件</button>
@@ -1162,7 +1250,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
               </div>
             </div>}
             {detached && emailView?.state==="ready" && <button type="button" className="resume-screening__link-button" onClick={()=>detach(false)}>引用当前邮件</button>}
-            {!focusedMail&&reference&&(projectMode||assistantMode)&&<div className="work-chip"><span title={reference.label}>引用 · {reference.label}</span><button type="button" aria-label="移除引用" onClick={()=>refer(undefined)}>✕</button></div>}
+            {!focusedMail&&reference&&(projectMode||assistantMode)&&<div className="work-chip"><span title={reference.label}>引用 · {reference.label}</span><button type="button" aria-label="移除引用" onClick={()=>refer(undefined)}><XIcon size={16}/></button></div>}
             {!focusedMail&&evidence&&<button className="resume-screening__link-button" type="button" onClick={()=>openFullMessage("project:discovery",evidence)}>查看核对依据 ↗</button>}
             <label htmlFor="resume-screening-chat-input">消息<small aria-hidden="true">Ctrl + Enter 发送</small></label>
             <textarea
@@ -1176,15 +1264,15 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
               id="resume-screening-chat-input"
               value={chatDraft}
               onChange={(event) => setChatDraft(event.target.value)}
-              placeholder={focusedMail?"询问邮件内容、附件或下一步行动…":assistantMode?"告诉我你的职责，或询问最近需要跟进的事…":organizing ? "例如，找出本周需要我回复的邮件，按客户分组…" : projectMode ? "询问项目进展、风险或到期事项…" : workspaceView==="screening" ? "描述岗位、技能和工作地点…" : "描述你想撰写、转发或查找的邮件…"}
-              rows={3}
+              placeholder={reference&&projectMode?"继续追问…":focusedMail?"询问邮件内容、附件或下一步行动…":assistantMode?"告诉我你的职责，或询问最近需要跟进的事…":organizing ? "例如，找出本周需要我回复的邮件，按客户分组…" : projectMode ? "询问项目进展、风险或到期事项…" : workspaceView==="screening" ? "描述岗位、技能和工作地点…" : "描述你想撰写、转发或查找的邮件…"}
+              rows={2}
               maxLength={2000}
               readOnly={busy}
             />
             <div className="resume-screening__composer-footer">
               <span>{focusedMail?"仅引用当前邮件范围":assistantMode?(personal.data?.temporary?"个人记忆已停用":personal.data?.paused?"已暂停学习":"直接说出变化，随时纠正我的理解"):organizing ? "只读整理，不发送或移动邮件" : projectMode ? "自动跟踪仅更新本机记录" : "草稿仅在你明确发送后寄出"}</span>
-              <button className="resume-screening__button resume-screening__button--primary" type="submit" disabled={!canSend || !chatDraft.trim()}>
-                {chatLoading ? "正在处理…" : "发送消息"}
+              <button className="resume-screening__button resume-screening__button--primary" type="submit" disabled={!canSend || !chatDraft.trim()} aria-label={chatLoading?"正在处理…":"发送消息"} title="发送消息 · Ctrl + Enter">
+                <PaperPlaneTiltIcon size={22} weight="bold"/>
               </button>
             </div>
           </form>
@@ -1192,7 +1280,6 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
         </section>}
 
         <section ref={results} className="resume-screening__results-column" aria-label="邮件与简历工作区">
-          {!focusReport && <WorkspaceNavigation mailbox={!!client.workspace} view={workspaceView} projects={!!client.projects} organize={!!client.organize} busy={busy} go={switchView}/>}
           {!focusReport && client.workspace && (mailboxMode || workspaceView === "outbox") && !emailView &&
             <nav className="mb-tabs" aria-label="邮件视图">
               <button type="button" aria-pressed={mailboxMode} disabled={busy} onClick={()=>switchView("mailbox")}>全部邮件</button>
@@ -1298,6 +1385,10 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "" }: Resum
     </main></Desk.Provider>
   );
 }
+function mailboxNotice(status: ResumeScreeningStatus | null) {
+  return status?.account.connected ? "邮箱连接已更新。" : "邮箱连接请求已提交，但暂时无法确认连接状态。请刷新工作台后核对。";
+}
+
 function SettingsDialog(props: {
   workspace?: WorkspaceRequest;
   onUpdated: () => Promise<void>;
@@ -1423,10 +1514,10 @@ function EmailDetailView({ className, view, expanded, onToggleExpanded, onBack, 
         {message.truncated ? <p className="resume-screening__email-warning" role="status">邮件内容未能完整展示，请下载原始邮件查看。</p> : null}
         {message.issues.length ? <div className="resume-screening__email-warning" role="status"><strong>邮件内容提示</strong><ul>{message.issues.map((issue, index) => <li key={index}>{mailIssueLabel(issue)}</li>)}</ul></div> : null}
         <EmailBody key={view.jobId + ":" + view.resultId} html={message.body_html} text={message.body_text} inlineImages={message.inline_images} />
-        <section className="resume-screening__email-attachments" aria-labelledby="resume-screening-attachments-heading"><h2 id="resume-screening-attachments-heading">附件内容 <span>{message.attachments.length}</span></h2>
+        <section className="resume-screening__email-attachments" aria-labelledby="resume-screening-attachments-heading"><h2 id="resume-screening-attachments-heading">附件内容 <span>{message.attachments.filter(a=>!a.inline).length}</span>{message.attachments.some(a=>a.inline) && <> · 内嵌图 <span>{message.attachments.filter(a=>a.inline).length}</span></>}</h2>
           {message.attachments.length ? message.attachments.map((attachment, index) => (
             <article className="resume-screening__attachment" key={index}>
-              <div className="resume-screening__attachment-heading"><div><h3>{attachment.name || "未命名附件"}</h3><p>{attachmentTypeLabel(attachment.mime)}</p></div><span>{attachmentStatusLabel(attachment.status)}</span></div>
+              <div className="resume-screening__attachment-heading"><div><h3>{attachment.name || "未命名附件"}</h3><p>{attachment.inline && "正文内嵌图 · "}{attachmentTypeLabel(attachment.mime)}{attachment.engine==="parsecore" && " · 深度解析"}{attachment.pages ? " · "+attachment.pages+" 页" : ""}{attachment.tables ? " · "+attachment.tables+" 个表格" : ""}</p></div><span>{attachmentStatusLabel(attachment.status)}</span></div>
               {attachment.text ? <pre>{attachment.text}</pre> : <p className="resume-screening__attachment-empty">没有可显示的附件提取文本。下载原始邮件以查看附件。</p>}
             </article>
           )) : <p className="resume-screening__attachment-empty">这封邮件没有附件。</p>}
@@ -1454,6 +1545,8 @@ function mailIssueLabel(issue: string | { code: string; message?: string }): str
   if (code === "screening_html_body_unreadable") return "原始排版无法读取，已提供纯文字内容。";
   if (code.startsWith("screening_inline_image_")) return "部分内嵌图片无法显示，可下载原始邮件查看。";
   if (code === "text_truncated_size_limit") return "邮件正文超过展示长度，已截断；请下载原始邮件核对完整内容。";
+  if (code === "parsecore_fallback") return "部分附件深度解析未完成，已尝试基础提取。请核对附件状态。";
+  if (code === "attachment_partial") return "部分附件未完整提取，请核对原件。";
   if (code.startsWith("excel_")) return code.endsWith("_limit")?"Excel 表格超出读取范围，请下载原件核对。":"未能读取 Excel 表格中的文字，请下载原件核对。";
   if (code === "needs_ocr" || code.endsWith("_needs_ocr")) return "附件是扫描件或图片，未提取出可搜索的文字。";
   if (code === "unsupported") return "部分附件格式暂不支持文字提取。";
@@ -1465,6 +1558,8 @@ function attachmentStatusLabel(status: string): string {
   const normalized = status.toLowerCase();
   if (["read", "ready", "available", "success", "completed", "text_extracted", "extracted"].includes(normalized)) return "已提取附件文字";
   if (normalized === "needs_ocr") return "扫描件或图片，未提取文字";
+  if (normalized === "partial") return "仅提取部分内容";
+  if (normalized === "unreadable") return "未识别到可用文字";
   if (normalized === "truncated" || normalized === "text_truncated_size_limit") return "附件文字过长，已截断";
   if (["failed", "error", "unavailable"].includes(normalized)) return "未能提取附件文字";
   if (["unsupported", "not_supported"].includes(normalized)) return "暂不支持提取文字";

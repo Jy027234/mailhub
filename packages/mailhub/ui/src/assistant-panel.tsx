@@ -1,4 +1,5 @@
 import {Desk} from "./workday.js";
+import {calendarDownload} from "./project-calendar.js";
 import { useContext,useEffect, useState, useRef } from "react";
 import "./assistant-panel.css";
 
@@ -11,12 +12,15 @@ const kinds = {
   preference: "个人偏好",
 };
 type Kind = keyof typeof kinds;
+const ownershipLabels = { unknown: "分工未明确", owner: "本人负责", observer: "已交接或仅关注" };
 interface Memory {
   id: string;
   availability: string;
   expires?: string | null;
   disabled?: boolean;
   kind: Kind;
+  ownership?: keyof typeof ownershipLabels;
+  risks_only?: boolean;
   text: string;
   confirmed: boolean;
   confidence?: "high" | "medium" | "low";
@@ -29,8 +33,16 @@ interface Memory {
   evidence: string[];
   updated: string;
 }
+type MemoryDraft = Pick<Memory, "id" | "kind" | "project" | "text" | "expires" | "ownership" | "risks_only">;
+
+function roleSettings(m: Memory) {
+  if (m.kind !== "role" || !m.project) return "";
+  return " · " + ownershipLabels[m.ownership ?? "unknown"] + (m.risks_only ? " · 只提醒重大风险" : "");
+}
 interface Reminder {
   task:string;group:string;snooze?:string;
+  high?: boolean;
+  overdue?: boolean;
   id: string;
   project: string;
   due: string;
@@ -47,7 +59,8 @@ interface Personal {
   research_status?:Record<string,{day:string;result:string}>;
   channels?:string[];
   channel?:string;
-  notification?:{day:string;result:string};
+  delivery?: "daily" | "urgent" | "overdue" | "both";
+  notification?: { day: string; clock?: string; result: string; channel: string; count?: number; incremental?: boolean };
   tracking_scope?:string;
   engine: string;
   version: number;
@@ -64,6 +77,10 @@ interface Personal {
   sample_count?: number;
   reminders: Reminder[];
   references: {
+    source_date?: string;
+    date_label?: string;
+    reliability?: string;
+    reliability_reason?: string;
     project: string;
     title: string;
     source: string;
@@ -152,37 +169,13 @@ export function usePersonal(api: AssistantRequest | undefined, account: string, 
 }
 
 function calendar(r: Reminder) {
-  const escape = (s: string) =>
-    s
-      .replace(/\\/g, "\\\\")
-      .replace(/\r?\n|\r/g, "\\n")
-      .replace(/[,;]/g, "\\$&");
   const start = new Date(Math.max(new Date(r.due+"T09:00:00+08:00").getTime(),Date.now()+30*60000));
-  const date=start.toISOString().replace(/[-:]/g,"").split(".")[0]+"Z";
-  const title = escape((r.estimated ? "[预估] " : "") + r.project + " · " + r.text);
-  const stamp = new Date().toISOString().replace(/[-:]/g, "").split(".")[0] + "Z";
-  const lines = [
-    "BEGIN:VCALENDAR",
-    "VERSION:2.0",
-    "PRODID:-//MailHub//Frontdesk//ZH",
-    "BEGIN:VEVENT",
-    "UID:" + r.id + "@mailhub.local",
-    "DTSTAMP:" + stamp,
-    "DTSTART:" + date,
-    "DURATION:PT30M",
-    "SUMMARY:" + title,
-    "BEGIN:VALARM",
-    "ACTION:DISPLAY",
-    "DESCRIPTION:" + title,
-    "TRIGGER:-PT15M",
-    "END:VALARM",
-    "END:VEVENT",
-    "END:VCALENDAR",
-    "",
-  ];
-  return "data:text/calendar;charset=utf-8," + encodeURIComponent(lines.join("\r\n"));
+  const title = (r.estimated ? "[预估] " : "") + r.project + " · " + r.text;
+  return calendarDownload([{ id: r.id, title, start, alarm: true }]);
 }
 const tabs = ["个人画像", "记忆", "提醒", "项目参考"] as const;
+const robotName = (channel: string) => channel === "wecom" ? "企业微信" : "钉钉";
+const reminderStatus = (r: Reminder) => !r.dismissed ? "待处理" : r.snooze ? "稍后提醒" : "已处理提醒";
 const usable = (m: Memory) => ["已确认", "自动生效", "暂定参考"].includes(m.availability);
 const conflict = (m: Memory) => m.availability === "待核实";
 const stamp = (s: string) =>
@@ -208,9 +201,10 @@ export function AssistantPanel({
   const [tab, setTab] = useState(initialTab);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
+  const [reminderFilter, filterReminders] = useState("全部提醒");
   const [project, pick] = useState("");
   const [note, write] = useState("");
-  const [editing, edit] = useState<Pick<Memory, "id" | "kind" | "project" | "text" | "expires">>();
+  const [editing, edit] = useState<MemoryDraft & Pick<Personal, "scope" | "version">>();
   const [notice, say] = useState("");
   const [confirm, setConfirm] = useState("");
   if (!d)
@@ -227,6 +221,8 @@ export function AssistantPanel({
   );
   const question = d.items.find(conflict);
   const reminders = d.reminders.filter((r) => !r.dismissed);
+  const visibleReminders = d.reminders.filter((r) => reminderFilter === "全部提醒" || reminderStatus(r) === reminderFilter);
+  const receipt = d.notification;
   const locked = d.temporary || d.paused;
   const selected =
     project ||
@@ -255,8 +251,8 @@ export function AssistantPanel({
     say("");
     setConfirm("");
   }
-  function modify({ id, project, kind, text, expires }: Memory) {
-    edit({ id, project, kind, text, expires });
+  function modify({ id, project, kind, text, expires, ownership, risks_only }: MemoryDraft) {
+    edit({ id, project, kind, text, expires, ownership, risks_only, scope: d!.scope, version: d!.version });
   }
   function basis(m: Memory) {
     return (
@@ -311,13 +307,17 @@ export function AssistantPanel({
   }
   function editor() {
     if (!editing) return null;
+    const { scope, version, ownership = "unknown", risks_only = false, ...values } = editing;
+    if (scope !== d!.scope) return null;
+    const stale = version !== d!.version;
+    const role = values.kind === "role" && values.project ? { ownership, risks_only } : null;
     return (
       <div className="fd-edit">
         <div className="fd-row">
           <select
             aria-label="记忆类型"
             value={editing.kind}
-            onChange={(e) => edit({ ...editing, kind: e.target.value as Kind })}
+            onChange={(e) => edit({ ...editing, kind: e.target.value as Kind, ownership: undefined, risks_only: undefined })}
           >
             {Object.entries(kinds).map(([k, v]) => (
               <option key={k} value={k}>
@@ -328,7 +328,7 @@ export function AssistantPanel({
           <select
             aria-label="关联项目"
             value={editing.project}
-            onChange={(e) => edit({ ...editing, project: e.target.value })}
+            onChange={(e) => edit({ ...editing, project: e.target.value, ownership: undefined, risks_only: undefined })}
           >
             <option value="">所有项目</option>
             {d!.projects.map((g) => (
@@ -338,6 +338,29 @@ export function AssistantPanel({
             ))}
           </select>
         </div>
+        {role && (
+          <div className="fd-row">
+            <label>
+              项目角色{" "}
+              <select
+                value={role.ownership}
+                onChange={(e) => edit({ ...editing, ownership: e.target.value as Memory["ownership"] })}
+              >
+                {Object.entries(ownershipLabels).map(([key, label]) => (
+                  <option key={key} value={key}>{label}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={role.risks_only}
+                onChange={(e) => edit({ ...editing, risks_only: e.target.checked })}
+              />{" "}
+              只提醒重大风险
+            </label>
+          </div>
+        )}
         <textarea
           aria-label="记忆内容"
           rows={3}
@@ -356,11 +379,12 @@ export function AssistantPanel({
           </label>
           <span>留空长期有效</span>
         </div>
+        {stale && <p role="alert">资料已更新，请取消后重新核对记忆。</p>}
         <div className="fd-row">
           <button
             className="primary"
-            disabled={!editing.text.trim()}
-            onClick={() => run("save", editing, "记忆已保存")}
+            disabled={stale || !editing.text.trim()}
+            onClick={() => run("save", { ...values, ...role }, "记忆已保存")}
           >
             保存并确认
           </button>
@@ -396,7 +420,7 @@ export function AssistantPanel({
             }}
           >
             {title}
-            {i === 2 && reminders.length ? " " + reminders.length : ""}
+            {i === 2 && !d.muted && reminders.length ? " " + reminders.length : ""}
           </button>
         ))}
       </nav>
@@ -441,7 +465,7 @@ export function AssistantPanel({
                     <span className="fd-preview">
                       {m.project && <b>{name(m.project)} · </b>}
                       {m.availability === "暂定参考" && <em>初步判断 · </em>}
-                      {m.text}
+                      {m.text}{roleSettings(m)}
                     </span>
                   </summary>
                   {basis(m)}
@@ -484,7 +508,7 @@ export function AssistantPanel({
               </select>
               <button
                 className="primary"
-                onClick={() => edit({ id: "", project: "", text: "", kind: "preference" })}
+                onClick={() => modify({ id: "", project: "", text: "", kind: "preference" })}
               >
                 新增记忆
               </button>
@@ -531,7 +555,7 @@ export function AssistantPanel({
                 {conflict(m) && m.question && <strong>{m.question}</strong>}
                 {m.replaces && d.items.some((r) => r.id === m.replaces) &&
                   <p>原记忆 · {d.items.find((r) => r.id === m.replaces)?.text}</p>}
-                <div>{m.text}</div>
+                <div>{m.text}{roleSettings(m)}</div>
                 <details>
                   <summary>查看依据{m.history?.length ? "与修改记录" : ""}</summary>
                   {basis(m)}
@@ -560,29 +584,58 @@ export function AssistantPanel({
             <div className="fd-note">
               <label>
                 <input type="checkbox" checked={!d.muted} onChange={() => run(d.muted ? "unmute" : "mute")} />{" "}
-                工作台显示提醒
+                工作台显示提醒（关闭后同时暂停第三方推送）
               </label>
               <p>
                 显示已逾期及未来三天的项目待办，优先列出你关注或负责的项目。导入日历后，按北京时间当天 9
                 点安排，若已过提醒时间则安排在半小时后，提前 15 分钟提醒。
               </p>
             </div>
-            {(!!d.channels?.length||d.channel)&&<div className="fd-note"><label>第三方提醒
-              <select value={d.channel||""} onChange={e=>run("channel",{id:e.target.value})}>
-                <option value="">不推送</option>
-                {d.channels?.map(key=><option key={key} value={key}>{key==="wecom"?"企业微信":"钉钉"}</option>)}
-              </select></label>
-              <p>开启后，在自动跟踪期间每天 9 点后推送一次近期提醒数量，不含项目名和正文。{d.notification&&d.notification.day+" · "+d.notification.result}</p>
+            {(!!d.channels?.length || d.channel || receipt) && <div className="fd-note">
+              <div className="fd-row">
+                <label>第三方提醒{" "}
+                  <select value={d.channel || ""} onChange={e => run("channel", { id: e.target.value })}>
+                    <option value="">不推送</option>
+                    {d.channel && !d.channels?.includes(d.channel) &&
+                      <option disabled value={d.channel}>{robotName(d.channel)}（配置不可用）</option>}
+                    {d.channels?.map(key => <option key={key} value={key}>{robotName(key)}</option>)}
+                  </select>
+                </label>
+                {d.channel && <label>推送频率{" "}
+                  <select value={d.delivery ?? "daily"} onChange={e => run("delivery", { id: e.target.value })}>
+                    <option value="daily">仅每日汇总</option>
+                    <option value="urgent">汇总后加推新增高优先级</option>
+                    <option value="overdue">汇总后加推新增逾期</option>
+                    <option value="both">汇总后加推新增高优先级和逾期</option>
+                  </select>
+                </label>}
+              </div>
+              <p>自动跟踪期间，北京时间每天 9 点后汇总一次。仅推送数量，不含项目名和正文。预估日期不触发逾期加推。</p>
+              {d.channel && (d.muted || d.temporary) && <p>推送已暂停，需启用记忆并打开工作台提醒。</p>}
+              {receipt && <p>
+                上次推送 · {receipt.day} {receipt.clock} · {robotName(receipt.channel)} · {receipt.incremental ? "加推" : "汇总"}
+                {receipt.count && " " + receipt.count + " 项"} · {receipt.result}
+                {receipt.result !== "机器人已接收" && "。为防重复，当天不自动重试本次推送。"}
+              </p>}
+            </div>}
+            {!!d.reminders.length && <div className="fd-row">
+              <select aria-label="筛选提醒" value={reminderFilter} onChange={e => filterReminders(e.target.value)}>
+                {["全部提醒", "待处理", "稍后提醒", "已处理提醒"].map(s => <option key={s}>{s}</option>)}
+              </select>
+              <span>忽略仅处理本次提醒，待办仍保留。</span>
             </div>}
             {undo&&<button type="button" onClick={()=>void complete(undo,false)}>撤销完成 · {undo.project}</button>}
-            {d.reminders.map((r) => (
+            {visibleReminders.map((r) => (
               <article key={r.id}>
                 <div className="fd-row">
                   <strong>{r.project}</strong>
-                  <span>
+                  {r.high && <span className="pending">高优先级</span>}
+                  <span className={r.overdue && !r.dismissed ? "pending" : ""}>
                     {r.estimated ? "预估 " : "到期 "}
                     {r.due}
-                    {r.dismissed ? r.snooze&&Date.parse(r.snooze)>Date.now()?" · 延至 "+r.snooze.slice(5,16).replace("T"," "):" · 已忽略" : ""}
+                    {r.overdue && " · 已逾期"}
+                    {" · " + reminderStatus(r)}
+                    {r.dismissed && r.snooze && " · " + r.snooze.slice(5,16).replace("T"," ")}
                   </span>
                 </div>
                 <div>{r.text}</div>
@@ -591,9 +644,13 @@ export function AssistantPanel({
                   {desk&&d.tracking_scope&&r.task&&<>
                     <button onClick={()=>desk.ask({scope:d.tracking_scope!,group:r.group,source:r.source,task:r.task,label:r.project+" · "+r.text})}>交给 Frontdesk</button>
                     <button onClick={()=>void complete(r,true)}>完成</button>
-                    {!r.dismissed&&<button onClick={()=>run("snooze",{id:r.id},"已延后两小时")}>两小时后提醒</button>}
-                    {!locked&&<button onClick={()=>{setTab(1);edit({id:"",kind:"role",project:r.group,text:""});}}>填写我的分工</button>}
+                    {!locked && <button onClick={() => {
+                      manage();
+                      modify(active.find((m) => m.kind === "role" && m.project === r.group)
+                        ?? { id: "", kind: "role", project: r.group, text: "" });
+                    }}>填写我的分工</button>}
                   </>}
+                  {!r.dismissed && <button onClick={() => run("snooze", { id: r.id }, "已延后两小时")}>两小时后提醒</button>}
                   {r.source && <button onClick={() => open(r.source)}>查看原件 ↗</button>}
                   <a href={calendar(r)} download={"MailHub-" + r.due + ".ics"}>
                     导入日历
@@ -605,6 +662,7 @@ export function AssistantPanel({
               </article>
             ))}
             {!d.reminders.length && <p>近期没有到期待办。</p>}
+            {!!d.reminders.length && !visibleReminders.length && <p>没有符合条件的提醒。</p>}
           </>
         )}
         {tab === 3 && (
@@ -661,8 +719,10 @@ export function AssistantPanel({
                     )}
                   </strong>
                   <p>
-                    {r.source} · {stamp(r.at)}
+                    {r.source} · 采集于 {stamp(r.at)}
+                    {r.date_label && <> · {r.date_label} {r.source_date}</>}
                   </p>
+                  {r.reliability && <small>{r.reliability} · {r.reliability_reason}</small>}
                   <div>{r.summary}</div>
                   <blockquote>{r.quote}</blockquote>
                 </article>

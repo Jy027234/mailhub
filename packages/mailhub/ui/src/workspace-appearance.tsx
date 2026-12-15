@@ -1,10 +1,11 @@
 import { createContext, useContext, useState, type CSSProperties, type ReactNode } from "react";
 
 const STORAGE_KEY = "mailhub.workspace.appearance.v1";
-const DEFAULT_ACCENT = "#385b89";
+const DEFAULT_ACCENT = "#1b50ed";
 
 const PRESETS = [
-  { label: "雾霭蓝", color: DEFAULT_ACCENT },
+  { label: "明澈蓝", color: DEFAULT_ACCENT },
+  { label: "雾霭蓝", color: "#385b89" },
   { label: "海湾蓝", color: "#245ad5" },
   { label: "鸢尾紫", color: "#7452a3" },
   { label: "石墨灰", color: "#475569" },

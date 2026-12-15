@@ -135,12 +135,12 @@ describe("ResumeScreeningWorkspace", () => {
     await screen.findByRole("region",{name:"完整邮件视图"});
     fireEvent.click(screen.getByRole("button",{name:"总结邮件"}));
     await screen.findByText("本次核实完毕");
-    expect(sendChat).toHaveBeenCalledWith(expect.objectContaining({context:{view:"mailbox",mail:{origin:"mailbox",ids:["two"],action:"summary"}}}));
+    expect(sendChat).toHaveBeenCalledWith(expect.objectContaining({context:{view:"mailbox",mail:{origin:"mailbox",ids:["two"],action:"summary",request_id:expect.stringMatching(/^[0-9a-f]{32}$/)}}}));
     fireEvent.click(screen.getByRole("button",{name:"返回邮件列表"}));
     await screen.findByText("已选 2 封邮件");
     fireEvent.change(screen.getByRole("textbox",{name:/消息/}),{target:{value:"请对比"}})
     fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
-    await waitFor(()=>expect(sendChat).toHaveBeenLastCalledWith({message:"请对比",context:{view:"mailbox",mail:{origin:"mailbox",ids:["one","two"]}}}));
+    await waitFor(()=>expect(sendChat).toHaveBeenLastCalledWith({message:"请对比",context:{view:"mailbox",mail:{origin:"mailbox",ids:["one","two"],request_id:expect.any(String)}}}));
   });
 
   it("browses all folders without AI, then returns to the selected folder from the original", async () => {
@@ -532,6 +532,37 @@ describe("ResumeScreeningWorkspace", () => {
     expect(screen.queryByLabelText("期望居住区域")).toBeNull();
   });
 
+  it("discards the previous mailbox's job, chat draft and late message response on switch", async () => {
+    let finishReading!: (message: ResumeScreeningFullMessage) => void;
+    const pending = new Promise<ResumeScreeningFullMessage>(resolve => { finishReading = resolve; });
+    const client = makeClient({ getFullMessage: vi.fn(() => pending) });
+    vi.mocked(client.listJobs).mockResolvedValueOnce({ items: [makeJob()] });
+    vi.mocked(client.getChat).mockResolvedValueOnce({ messages: chatMessages });
+    render(<ResumeScreeningWorkspace client={client} />);
+    await screen.findByRole("heading", { name: "筛选已完成" });
+    fireEvent.change(screen.getByRole("textbox", { name: "消息" }), { target: { value: "旧邮箱未发送内容" } });
+    fireEvent.click(screen.getByText("查看原始邮件依据"));
+    fireEvent.click(screen.getByRole("button", { name: "查看完整邮件" }));
+    expect(client.getFullMessage).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(screen.getByText("更换邮箱连接"));
+    const account = { connected: true, email_address: "new@example.test" };
+    vi.mocked(client.getStatus).mockResolvedValue({ ...readyStatus, account });
+    fireEvent.change(screen.getByLabelText("邮箱地址"), { target: { value: account.email_address } });
+    fireEvent.change(screen.getByLabelText("IMAP 客户端授权码"), { target: { value: "test-code" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存邮箱连接" }));
+    await screen.findByText("邮箱连接已更新。");
+    fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
+    await act(async () => { finishReading(fullMessage); });
+    expect(screen.getByText(account.email_address)).toBeTruthy();
+    expect(window.location.search).toBe("");
+    expect(client.getJob).toHaveBeenCalledOnce();
+    expect(screen.queryByText(fullMessage.subject)).toBeNull();
+    expect(screen.queryByText(chatMessages[1].content)).toBeNull();
+    expect(screen.queryByText("筛选已完成")).toBeNull();
+    expect((screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement).value).toBe("");
+  });
+
   it("offers a recovery path when the local service is unavailable", async () => {
     const client = makeClient({ getStatus: vi.fn(async () => { throw new Error("offline"); }) });
     render(<ResumeScreeningWorkspace client={client} />);
@@ -701,6 +732,9 @@ describe("ResumeScreeningWorkspace", () => {
     fireEvent.change(screen.getByLabelText("正文"), { target: { value: "请于周五参加面试。" } });
     fireEvent.click(screen.getByRole("button", { name: "发送邮件" }));
 
+    const confirm = await screen.findByRole("button", { name: "确认发送" });
+    expect(client.sendOutbox).not.toHaveBeenCalled();
+    fireEvent.click(confirm);
     await waitFor(() => expect(client.sendOutbox).toHaveBeenCalledWith("outbox-1", { revision: 2 }));
     expect(client.updateOutbox).toHaveBeenCalledWith("outbox-1", {
       revision: 1,

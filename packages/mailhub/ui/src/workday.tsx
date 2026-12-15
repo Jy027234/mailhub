@@ -1,3 +1,9 @@
+import { EnvelopeSimpleIcon } from "@phosphor-icons/react/dist/csr/EnvelopeSimple";
+import { ClockIcon } from "@phosphor-icons/react/dist/csr/Clock";
+import { CaretRightIcon } from "@phosphor-icons/react/dist/csr/CaretRight";
+import { ArrowsClockwiseIcon } from "@phosphor-icons/react/dist/csr/ArrowsClockwise";
+import { CalendarBlankIcon } from "@phosphor-icons/react/dist/csr/CalendarBlank";
+import { WarningCircleIcon } from "@phosphor-icons/react/dist/csr/WarningCircle";
 import {createContext, useContext, useState} from "react";
 import type {usePersonal} from "./assistant-panel.js";
 import type {Task} from "./discovery-report.js";
@@ -35,30 +41,79 @@ export function TaskTools({task,name}:{task:Task;name?:string}) {
     </select>}
   </div>;
 }
-export function WorkBrief({agenda,open}:{agenda:Agenda;open:(id:string)=>void}) {
+
+// The persisted brief is plain text. Only split unambiguous project headings and
+// action markers, keeping every original date, qualification and project name.
+export function WeeklyDigest({text}:{text:string}) {
+  const rows=text.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
+  return <div className="weekly-digest">
+    {rows.map((line,i)=>{
+      const heading=line.match(/^(?:[-*•]\s*|\d+[.、]\s*)?(?:\*\*)?([^：:。\n]{1,35}?)(?:\*\*)?[：:](?!\d{2}(?:\s|$))(?:\*\*)?\s*(.+)$/);
+      const content=heading?heading[2]:line;
+      const next=content.search(/(?:^|[；;。]\s*)下一步/);
+      const split=next<0 ? -1 : content.indexOf("下一步",next);
+      return <section key={i}>
+        {heading&&<h3>{heading[1]}</h3>}
+        {split!==0&&<p>{split<0?content:content.slice(0,split).trim().replace(/[;；]$/,"")}</p>}
+        {split>=0&&<p className="weekly-next"><b>下一步</b>{content.slice(split+3).replace(/^[：: ]+/,"")}</p>}
+      </section>
+    })}
+  </div>
+}
+
+export function WorkBrief({agenda,open,projects,actions,weekly,onWeekly,children}:{
+  agenda?:Agenda; open:(id:string)=>void; projects:number; actions:number;
+  weekly:boolean; onWeekly:(weekly:boolean)=>void; children:React.ReactNode;
+}) {
   const desk=useContext(Desk);
-  const [weekly,setWeekly]=useState(false);
-  if(!desk) return null;
-  const {personal}=desk;
-  const change=async(action:string)=>{if(await personal.change(action))desk.refresh()};
-  const waiting=Object.values(agenda.meta).filter(m=>m.waiting).length;
+  const personal=desk?.personal;
+  const change=async(action:string)=>{if(await personal?.change(action))desk?.refresh()};
+  const waiting=Object.values(agenda?.meta??{}).filter(m=>m.waiting).length;
+  const parts=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"numeric",day:"numeric",weekday:"short"}).formatToParts(new Date());
+  const date=(type:string)=>parts.find(p=>p.type===type)?.value;
+  const [feed,setFeed]=useState<"news"|"stalled">();
+  const news=agenda?.news??[], stalled=agenda?.stalled??[];
   return <section className="work-brief" aria-label="今日工作摘要">
-    <div className="work-brief-head"><h2>{weekly?"近七天进展":"今日工作"}</h2>
-      {agenda.week&&<button type="button" onClick={()=>setWeekly(!weekly)}>{weekly?"返回今日":"查看周报"}</button>}
-      {!agenda.paused&&<button disabled={!!personal.busy} type="button" onClick={()=>void change("brief")}>{personal.busy==="brief"?"正在分析…":"更新摘要"}</button>}
+    <div className="work-brief-head">
+      <div className="work-date" aria-hidden="true">
+        <b>{date("weekday")}</b><strong>{date("day")}</strong><span>{date("month")}月 {date("year")}</span>
+      </div>
+      <div className="work-title">
+        <h2>{weekly?"近七天进展":"今日工作"}</h2>
+        {weekly?<span>{agenda?.at&&"更新于 "+agenda.at.slice(5,16).replace("T"," ")}</span>:
+          projects&&actions?<span>{projects} 个重点项目　·　{actions} 项优先任务</span>:
+          projects?<span>{projects} 个项目建议跟进</span>:
+          <span>{agenda?.paused?"已暂停个人分析":agenda?.summary?"暂无高优先级事项":"按待办日期列出跟进建议"}</span>}
+      </div>
+      <div className="work-brief-actions">
+        {agenda?.week&&<button type="button" onClick={()=>onWeekly(!weekly)}><CalendarBlankIcon size={20}/>{weekly?"返回今日":"查看周报"}</button>}
+        {personal&&agenda&&!agenda.paused&&<button type="button" disabled={!!personal.busy}
+          title={agenda.at?"更新摘要 · 上次 "+agenda.at.slice(11,16):"更新摘要"} aria-label="更新摘要" onClick={()=>void change("brief")}>
+          <ArrowsClockwiseIcon size={20}/>{(!agenda.week||personal.busy==="brief")&&(personal.busy==="brief"?"正在分析…":"更新摘要")}
+        </button>}
+      </div>
     </div>
-    <p>{weekly?agenda.week:agenda.summary||(agenda.paused?"已暂停个人分析":"摘要待更新，当前按日期列出建议。")}</p>
-    {!weekly&&agenda.risk&&<p className="work-risk"><b>留意　</b>{agenda.risk}</p>}
-    <div className="work-stats">
-      {agenda.at&&<span>更新于 {agenda.at.slice(11,16)}</span>}
-      {!!agenda.summary&&<span>等待回复 {waiting}</span>}
-      <span>新增往来 {agenda.news.length}</span><span>一周未更新 {agenda.stalled.length}</span>
-    </div>
-    {!!agenda.news.length&&<details><summary>查看新增往来</summary>
-      {agenda.news.map(s=><button type="button" className="work-news" key={s.source} onClick={()=>open(s.source)}>{s.at.slice(5,10)} · {s.project}　{s.text} ↗</button>)}
-      <button type="button" disabled={!!personal.busy} onClick={()=>void change("read_news")}>标为已查看</button>
-    </details>}
-    {!!agenda.stalled.length&&<details><summary>有未完成事项且七天没有新邮件</summary>{agenda.stalled.join("、")}</details>}
-    {personal.error&&<p role="alert">{personal.error}</p>}
+    {personal?.error&&<p className="project-panel__warning" role="alert">{personal.error}</p>}
+    {weekly&&agenda?.week?<WeeklyDigest text={agenda.week}/>:children}
+    {agenda&&<>
+      <div className="work-stats">
+        <button type="button" aria-expanded={feed==="news"} disabled={!news.length} onClick={()=>setFeed(feed==="news"?undefined:"news")}>
+          <EnvelopeSimpleIcon size={23}/>新增往来 <b>{news.length}</b><CaretRightIcon size={17}/></button>
+        <button type="button" aria-expanded={feed==="stalled"} disabled={!stalled.length} onClick={()=>setFeed(feed==="stalled"?undefined:"stalled")}>
+          <ClockIcon size={23}/>一周未更新 <b>{stalled.length}</b><CaretRightIcon size={17}/></button>
+      </div>
+      {feed==="news"&&!!news.length&&<section className="work-feed" aria-label="新增往来">
+        {news.map(s=><button type="button" className="work-news" key={s.source} onClick={()=>open(s.source)}>
+          <time>{s.at.slice(5,10)}</time><strong>{s.project}</strong><span>{s.text}</span>
+        </button>)}
+        {personal&&<button type="button" disabled={!!personal.busy} onClick={()=>void change("read_news")}>标为已查看</button>}
+      </section>}
+      {feed==="stalled"&&!!stalled.length&&<section className="work-feed"><strong>有未完成事项且七天没有新邮件</strong><ul>{stalled.map(s=><li key={s}>{s}</li>)}</ul></section>}
+      {!weekly&&(agenda.summary||agenda.risk)&&<details className="work-notes">
+        <summary><WarningCircleIcon size={18}/>今日摘要{agenda.risk?"与风险":""}{!!waiting&&" · 等待回复 "+waiting}{agenda.at&&<time>更新于 {agenda.at.slice(11,16)}</time>}<CaretRightIcon size={17}/></summary>
+        {agenda.summary&&<p>{agenda.summary}</p>}
+        {agenda.risk&&<ul>{agenda.risk.split(/[；\n]/).filter(Boolean).map((line,i)=><li key={i}>{line}</li>)}</ul>}
+      </details>}
+    </>}
   </section>
 }

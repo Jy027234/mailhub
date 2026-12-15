@@ -93,6 +93,7 @@
 }
 
 .project-settings__field input,
+.project-settings__field textarea,
 .project-settings__field select {
   box-sizing: border-box;
   width: 100%;
@@ -105,6 +106,21 @@
   color: inherit;
   font: inherit;
   font-weight: 400;
+}
+
+.project-settings__field textarea {
+  resize: vertical;
+}
+
+.project-settings__agent {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.project-settings__agent legend {
+  margin-bottom: 6px;
+  font-weight: 600;
 }
 
 .project-settings__field input:read-only {
@@ -132,8 +148,8 @@
   font-weight: 600;
 }
 
-.project-settings__details[open] .project-settings__grid,
-.project-settings__details[open] .project-settings__hint {
+.project-settings__details[open] > .project-settings__grid,
+.project-settings__details[open] > .project-settings__hint {
   margin-top: 8px;
 }
 
@@ -153,7 +169,7 @@
   font-size: .875rem;
 }
 
-.project-settings :is(input, select, summary):focus-visible {
+.project-settings :is(input, textarea, select, summary):focus-visible {
   outline: 2px solid var(--rs-focus, #385b89);
   outline-offset: 2px;
 }

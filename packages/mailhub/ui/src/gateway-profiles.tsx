@@ -9,6 +9,18 @@ interface Profile {
   base_url: string;
   current: boolean;
 }
+const purposes = [
+  ["chat", "对话"],
+  ["analysis", "邮件分析"],
+  ["writing", "邮件写作"],
+  ["projects", "项目分析"],
+  ["screening", "简历筛选"],
+] as const;
+type Assignments = Partial<Record<typeof purposes[number][0], string>>;
+interface ProfileResponse {
+  profiles: Profile[];
+  assignments?: Assignments;
+}
 interface Props {
   request: WorkspaceRequest;
   gateway: ResumeScreeningGateway;
@@ -28,10 +40,15 @@ const errors: Record<string, string> = {
   model_gateway_unreachable: "无法连接，请检查网络和基础地址。",
   model_gateway_profiles_changed: "配置已变化，请重新打开设置。",
   model_gateway_profile_missing: "配置已删除，请重新打开设置。",
+  model_gateway_profile_in_use: "请先在「按用途选择模型」中移除此模型的绑定。",
+  screening_job_active: "简历筛选正在运行，请在结束后修改模型。",
+  project_sync_active: "项目同步正在运行，请在结束后修改模型。",
 };
 
 export function GatewayProfiles({ request, gateway, onUpdated, onUnauthorized }: Props) {
   const [items, setItems] = useState<Profile[]>();
+  const [assignments, setAssignments] = useState<Assignments>({});
+  const [pending, setPending] = useState<Assignments>();
   const [draft, setDraft] = useState<Profile>();
   const [key, setKey] = useState("");
   const [deleting, setDeleting] = useState("");
@@ -40,14 +57,16 @@ export function GatewayProfiles({ request, gateway, onUpdated, onUnauthorized }:
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   const original = items?.find(item => item.id === draft?.id);
+  const current = items?.find(item => item.current);
   const needsKey = !original || original.base_url !== draft?.base_url.trim();
 
   useEffect(() => {
     let live = true;
     setError("");
-    request<{ profiles: Profile[] }>(endpoint).then(({ profiles }) => {
+    request<ProfileResponse>(endpoint).then(({ profiles, assignments }) => {
       if (!live) return;
       setItems(profiles);
+      setAssignments(assignments ?? {});
       if (!profiles.length) setDraft(blank);
     }).catch(e => {
       if (!live) return;
@@ -59,31 +78,38 @@ export function GatewayProfiles({ request, gateway, onUpdated, onUnauthorized }:
 
   function edit(profile?: Profile) {
     setDraft(profile);
+    setPending(undefined);
     setKey("");
     setDeleting("");
     setError("");
     setNotice("");
   }
 
-  async function run(action: "save" | "activate" | "check" | "delete", profile: Profile) {
+  async function run(action: "save" | "activate" | "check" | "delete" | "assign", profile: Profile = blank) {
     setBusy(action);
     setError("");
     setNotice("");
     setKey("");
     const path = endpoint + "/" + encodeURIComponent(profile.id);
     try {
-      const options = action === "save" ? {
-        method: "POST", body: {
+      let result: ProfileResponse;
+      if (action === "assign") {
+        result = await request("/gateway/assignments", { method: "POST", body: { assignments: pending } });
+      } else if (action === "save") {
+        result = await request(endpoint, { method: "POST", body: {
           id: profile.id || undefined, name: profile.name.trim(), model: profile.model.trim(),
           base_url: profile.base_url.trim(), api_key: key,
-        },
-      } : { method: action === "delete" ? "DELETE" : "POST" };
-      const result = await request<{ profiles: Profile[] }>(
-        action === "save" ? endpoint : action === "delete" ? path : path + "/" + action, options,
-      );
+        } });
+      } else if (action === "delete") {
+        result = await request(path, { method: "DELETE" });
+      } else {
+        result = await request(path + "/" + action, { method: "POST" });
+      }
       setItems(result.profiles);
+      setAssignments(result.assignments ?? {});
       edit();
       setNotice({
+        assign: "已保存各用途的模型选择。",
         save: !items?.length || profile.current ? "测试通过，已保存并启用。" : "测试通过，已保存。当前模型未变。",
         activate: "测试通过，已切换模型。",
         check: (profile.name || profile.model) + " 连接正常。",
@@ -104,25 +130,55 @@ export function GatewayProfiles({ request, gateway, onUpdated, onUnauthorized }:
 
   return <div className="gateway-profiles">
     <div className="resume-screening__settings-section-head">
-      <div><h3 id="resume-screening-ai-settings-heading">AI 服务</h3><p>用于项目分析、对话和简历筛选</p></div>
-      {items && !draft && <button className={link} type="button" disabled={!!busy} onClick={() => edit(blank)}>新增模型</button>}
+      <div><h3 id="resume-screening-ai-settings-heading">AI 服务</h3><p>用于对话、邮件分析与写作、项目分析和简历筛选</p></div>
+      {items && !draft && !pending && <button className={link} type="button" disabled={!!busy} onClick={() => edit(blank)}>新增模型</button>}
     </div>
     {!items && !error && <span role="status">正在读取配置…</span>}
-    {items?.map(item => <div key={item.id} className="gateway-profiles__item" data-current={item.current}>
-      <strong>{item.name || item.model}</strong>
-      {item.current && <b>当前 · {({ready:"已连接", unknown:"待测试", unavailable:"连接失败", unconfigured:"未配置"})[gateway.status]}</b>}
-      <small>{item.name && item.model + " · "}{item.base_url}</small>
-      {!draft && (deleting === item.id ? <div className="gateway-profiles__actions">
-        确认删除此配置和密钥？
-        <button type="button" disabled={!!busy} className={link} onClick={() => void run("delete", item)}>确认删除</button>
-        <button type="button" disabled={!!busy} className={link} onClick={() => setDeleting("")}>取消</button>
-      </div> : <div className="gateway-profiles__actions">
-        {!item.current && <button type="button" disabled={!!busy} className={link} onClick={() => void run("activate", item)}>测试并切换</button>}
-        <button type="button" disabled={!!busy} className={link} onClick={() => void run("check", item)}>测试连接</button>
-        <button type="button" disabled={!!busy} className={link} onClick={() => edit(item)}>编辑</button>
-        {!item.current && <button type="button" disabled={!!busy} className={link} onClick={() => { edit(); setDeleting(item.id); }}>删除</button>}
-      </div>)}
-    </div>)}
+    {!pending && items?.map(item => {
+      const bound = purposes.filter(([purpose]) => assignments[purpose] === item.id);
+      return <div key={item.id} className="gateway-profiles__item" data-current={item.current}>
+        <strong>{item.name || item.model}</strong>
+        {item.current && <b>当前 · {({ready:"已连接", unknown:"待测试", unavailable:"连接失败", unconfigured:"未配置"})[gateway.status]}</b>}
+        <small>{item.name && item.model + " · "}{item.base_url}</small>
+        {!!bound.length && <small>指定用于{bound.map(([, label]) => label).join("、")}</small>}
+        {!draft && (deleting === item.id ? <div className="gateway-profiles__actions">
+          确认删除此配置和密钥？
+          <button type="button" disabled={!!busy} className={link} onClick={() => void run("delete", item)}>确认删除</button>
+          <button type="button" disabled={!!busy} className={link} onClick={() => setDeleting("")}>取消</button>
+        </div> : <div className="gateway-profiles__actions">
+          {!item.current && <button type="button" disabled={!!busy} className={link} onClick={() => void run("activate", item)}>测试并切换</button>}
+          <button type="button" disabled={!!busy} className={link} onClick={() => void run("check", item)}>测试连接</button>
+          <button type="button" disabled={!!busy} className={link} onClick={() => edit(item)}>编辑</button>
+          {!item.current && <button type="button" disabled={!!busy || !!bound.length} title={bound.length ? errors.model_gateway_profile_in_use : undefined} className={link} onClick={() => { edit(); setDeleting(item.id); }}>删除</button>}
+        </div>)}
+      </div>;
+    })}
+    {!!items?.length && !draft && !pending && <button className={link} type="button" disabled={!!busy}
+      onClick={() => { edit(); setPending(assignments); }}>按用途选择模型</button>}
+    {pending && <form className="resume-screening__form-stack gateway-profiles__assignments"
+      onSubmit={event => { event.preventDefault(); void run("assign"); }}>
+      <strong>按用途选择模型</strong>
+      <small>未指定的用途跟随当前模型。指定后，切换当前模型不会改变该用途的选择。</small>
+      {purposes.map(([purpose, label]) => <label key={purpose} className="resume-screening__history-label">
+        {label}
+        <select disabled={!!busy} value={pending[purpose] ?? ""} onChange={event => {
+          const next = { ...pending };
+          if (event.target.value) next[purpose] = event.target.value;
+          else delete next[purpose];
+          setPending(next);
+        }}>
+          <option value="">跟随当前模型 · {current?.name || current?.model}</option>
+          {items?.map(item => <option key={item.id} value={item.id}>
+            {item.name && item.name + " · "}{item.model} · {item.base_url}
+          </option>)}
+        </select>
+      </label>)}
+      <div className="gateway-profiles__actions">
+        <button type="submit" className="resume-screening__button resume-screening__button--secondary"
+          disabled={!!busy || purposes.every(([purpose]) => pending[purpose] === assignments[purpose])}>测试并保存</button>
+        <button type="button" disabled={!!busy} className={link} onClick={() => edit()}>取消</button>
+      </div>
+    </form>}
     {draft && <form className="resume-screening__form-stack" onSubmit={e => { e.preventDefault(); void run("save", draft); }}>
       <strong>{draft.id ? "编辑模型" : "新增模型"}</strong>
       <small>仅支持兼容 OpenAI Chat Completions、可返回 JSON 的服务。填写基础地址，系统会追加 /chat/completions。密钥在本机加密保存。</small>

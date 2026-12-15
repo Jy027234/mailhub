@@ -48,6 +48,7 @@
   },
   "license": "UNLICENSED",
   "dependencies": {
+    "@phosphor-icons/react": "^2.1.10",
     "dompurify": "^3.4.18"
   }
 }

@@ -68,11 +68,11 @@ describe("workspace appearance", () => {
     expect(window.localStorage.getItem(STORAGE_KEY)).toBe("#f4c542");
   });
 
-  it("switches backgrounds, text, borders and controls together and restores blue-grey", () => {
+  it("switches backgrounds, text, borders and controls together and restores the default blue", () => {
     renderAppearance();
     const palette = () => ["ink","muted","surface","canvas","divider","soft","soft-strong","border","accent","accent-text"].map(k => getVariable("--mh-"+k));
     const original = palette();
-    expect(screen.getAllByRole("button", {name: /#[a-f0-9]{6}$/})).toHaveLength(8);
+    expect(screen.getAllByRole("button", {name: /#[a-f0-9]{6}$/})).toHaveLength(9);
     fireEvent.click(screen.getByRole("button", { name: "桑葚红 #99385f" }));
     expect(palette().every((value,i)=>value && value !== original[i])).toBe(true);
     fireEvent.click(screen.getByRole("button",{name:"恢复默认"}));
@@ -93,11 +93,11 @@ describe("workspace appearance", () => {
   it("ignores invalid stored values and does not apply invalid hex input", () => {
     window.localStorage.setItem(STORAGE_KEY, "green");
     renderAppearance();
-    expect(getAccent()).toBe("#385b89");
+    expect(getAccent()).toBe("#1b50ed");
 
     const input = screen.getByRole("textbox", { name: "十六进制颜色值" });
     fireEvent.change(input, { target: { value: "#12ab" } });
-    expect(getAccent()).toBe("#385b89");
+    expect(getAccent()).toBe("#1b50ed");
     expect(input.getAttribute("aria-invalid")).toBe("true");
     expect(window.localStorage.getItem(STORAGE_KEY)).toBe("green");
   });

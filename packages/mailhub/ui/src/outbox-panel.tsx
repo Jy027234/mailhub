@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { OutboxRecord, ResumeScreeningClient } from "./resume-screening.js";
+import type { OutboxRecord, ResumeScreeningClient, ResumeScreeningFullMessage, WorkspaceRequest } from "./resume-screening.js";
+import "./outbox-panel.css";
 
-type OutboxClient = Pick<ResumeScreeningClient, "getOutbox" | "updateOutbox" | "sendOutbox">;
+type OutboxClient = Pick<ResumeScreeningClient, "getOutbox" | "updateOutbox" | "sendOutbox" | "workspace">;
 
 export function OutboxPanel(props: {
   records: OutboxRecord[];
@@ -17,6 +18,9 @@ export function OutboxPanel(props: {
 }) {
   const { record } = props;
   const [toText, setToText] = useState("");
+  const [ccText, setCcText] = useState("");
+  const [bccText, setBccText] = useState("");
+  const [review, setReview] = useState<Pick<OutboxRecord, "id" | "revision"> | null>(null);
   const [subject, setSubject] = useState("");
   const [bodyText, setBodyText] = useState("");
   const [working, setWorking] = useState<"save" | "send" | "refresh" | null>(null);
@@ -27,23 +31,34 @@ export function OutboxPanel(props: {
   const previousRecordId = useRef<string | undefined>(undefined);
 
   const savedRecipients = record?.to.join(", ") ?? "";
+  const savedCc = record?.cc?.join(", ") ?? "";
+  const savedBcc = record?.bcc?.join(", ") ?? "";
   // Hydrate the editor before input is possible. A list refresh can recreate the
   // recipients array without changing the draft, and must not reset local edits.
   useLayoutEffect(() => {
     const idChanged = previousRecordId.current !== record?.id;
     setToText(savedRecipients);
+    setCcText(savedCc);
+    setBccText(savedBcc);
     setSubject(record?.subject ?? "");
     setBodyText(record?.body_text ?? "");
     if (idChanged) {
+      setReview(null);
       setNotice("");
       setError("");
       setUncertain(false);
     }
     previousRecordId.current = record?.id;
-  }, [record?.id, record?.revision, savedRecipients, record?.subject, record?.body_text]);
+  }, [record?.id, record?.revision, savedRecipients, savedCc, savedBcc, record?.subject, record?.body_text]);
 
   const recipients = useMemo(() => parseRecipients(toText), [toText]);
-  const changed = Boolean(record && (recipients.join("\0") !== record.to.join("\0") || subject !== record.subject || bodyText !== record.body_text));
+  const cc = useMemo(() => parseRecipients(ccText), [ccText]);
+  const bcc = useMemo(() => parseRecipients(bccText), [bccText]);
+  const ccChanged = cc.join(", ") !== savedCc;
+  const bccChanged = bcc.join(", ") !== savedBcc;
+  const addressesChanged = recipients.join(", ") !== savedRecipients || ccChanged || bccChanged;
+  const changed = Boolean(record && (addressesChanged || subject !== record.subject || bodyText !== record.body_text));
+  const reviewing = record && review && record.id === review.id && record.revision === review.revision && !changed;
   const displayStatus: OutboxRecord["status"] = record?.status === "draft" && uncertain ? "unknown" : record?.status ?? "draft";
   const historyVisible = historyOpen || (!record && props.records.length > 0);
 
@@ -106,6 +121,8 @@ export function OutboxPanel(props: {
       const next = await props.client.updateOutbox(record.id, {
         revision: record.revision,
         to: recipients,
+        ...(ccChanged ? { cc } : {}),
+        ...(bccChanged ? { bcc } : {}),
         subject,
         body_text: bodyText,
       });
@@ -138,6 +155,11 @@ export function OutboxPanel(props: {
       if (!saved) return;
       current = saved;
     }
+    if (!reviewing && (addressesChanged || current.requires_review || current.cc?.length || current.bcc?.length || current.kind !== "compose")) {
+      setReview({ id: current.id, revision: current.revision });
+      return;
+    }
+    setReview(null);
     setWorking("send");
     try {
       const next = await props.client.sendOutbox(current.id, { revision: current.revision });
@@ -168,6 +190,14 @@ export function OutboxPanel(props: {
       setWorking(null);
     }
   };
+
+  const reviewPanel = reviewing && record ? (
+    <section className="outbox-panel__review" aria-label="发送前核对">
+      <strong role="status">请核对以下地址，确认后才会发送</strong>
+      <RecipientSummary record={record} />
+      {record.bcc?.length ? <p>密送地址不会显示在收件人收到的邮件头中。</p> : null}
+    </section>
+  ) : null;
 
   return (
     <section className={"resume-screening__panel outbox-panel" + (historyVisible ? " has-history" : "")} aria-labelledby="outbox-panel-heading">
@@ -223,35 +253,53 @@ export function OutboxPanel(props: {
                 {record.status === "sent" && record.items.length === 1 && record.items[0].status === "sent" ? <a className="resume-screening__button resume-screening__button--secondary" href={rawUrl(record.id, record.items[0].id)} download="mailhub-sent-message.eml">下载已发邮件 (.eml)</a> : null}
               </div>
               {record.sender ? <p className="outbox-panel__sender">发件人：{record.sender}</p> : null}
+              {record.has_source && props.client.workspace ? (
+                <OriginalPreview key={record.id} id={record.id} request={props.client.workspace} onUnauthorized={props.onUnauthorized} />
+              ) : null}
 
               {record.status === "draft" ? (
-                <form className="outbox-panel__editor" onSubmit={(event) => { event.preventDefault(); void saveDraft(); }}>
+                <form className="outbox-panel__editor" onChange={() => setReview(null)} onSubmit={(event) => { event.preventDefault(); void saveDraft(); }}>
                   {record.kind === "reply" ? <p className="outbox-panel__muted">回复不附带原邮件和附件。请核对收件人并补充正文，点击“发送邮件”后才会发送。</p> : null}
                   {record.kind === "forward" ? <p className="outbox-panel__muted">转发会包含原邮件（.eml）及其附件。请核对收件人和转发内容，点击“发送邮件”后才会发送。</p> : null}
-                  <label htmlFor="outbox-recipients">收件人 <span>多个地址用逗号分隔</span></label>
+                  <label htmlFor="outbox-recipients">收件人 <span>多个地址用逗号分隔，三栏合计最多 10 人</span></label>
                   <input id="outbox-recipients" type="text" autoComplete="email" value={toText} onChange={(event) => setToText(event.target.value)} disabled={working !== null} />
+                  <div className="outbox-panel__copies">
+                    <div>
+                      <label htmlFor="outbox-cc">抄送</label>
+                      <input id="outbox-cc" type="text" autoComplete="off" value={ccText} onChange={(event) => setCcText(event.target.value)} disabled={working !== null} />
+                    </div>
+                    <div>
+                      <label htmlFor="outbox-bcc">密送</label>
+                      <input id="outbox-bcc" type="text" autoComplete="off" value={bccText} onChange={(event) => setBccText(event.target.value)} disabled={working !== null} />
+                    </div>
+                  </div>
                   <label htmlFor="outbox-subject">主题</label>
                   <input id="outbox-subject" type="text" value={subject} onChange={(event) => setSubject(event.target.value)} disabled={working !== null} />
                   <label htmlFor="outbox-body">正文</label>
                   <textarea id="outbox-body" rows={10} value={bodyText} onChange={(event) => setBodyText(event.target.value)} disabled={working !== null} />
+                  {reviewPanel}
                   {uncertain ? <p className="outbox-panel__warning" role="alert">发送结果尚不明确。为避免重复发送，请先核对邮箱中的发件记录；刷新确认状态前不能再次发送。</p> : null}
                   <div className="outbox-panel__actions">
-                    <button type="submit" className="resume-screening__button resume-screening__button--secondary" disabled={!changed || working !== null}>{working === "save" ? "正在保存…" : "保存草稿"}</button>
-                    <button type="button" className="resume-screening__button resume-screening__button--primary" onClick={() => void send()} disabled={working !== null || !recipients.length || uncertain}>{working === "send" ? "正在提交…" : "发送邮件"}</button>
+                    {reviewing ? <button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={() => setReview(null)}>继续编辑</button> :
+                      <button type="submit" className="resume-screening__button resume-screening__button--secondary" disabled={!changed || working !== null}>{working === "save" ? "正在保存…" : "保存草稿"}</button>}
+                    <button type="button" className="resume-screening__button resume-screening__button--primary" onClick={() => void send()} disabled={working !== null || !recipients.length || uncertain}>{working === "send" ? "正在提交…" : reviewing ? "确认发送" : "发送邮件"}</button>
                   </div>
                 </form>
               ) : (
                 <>
-                  <dl className="outbox-panel__meta">
-                    <div><dt>收件人</dt><dd>{record.to.length ? record.to.join("、") : "尚未填写"}</dd></div>
-                    {record.items.length <= 1 ? <div><dt>主题</dt><dd>{record.subject || "（无主题）"}</dd></div> : null}
-                  </dl>
+                  <RecipientSummary record={record} />
                   {record.status === "sending" ? <p className="outbox-panel__progress" role="status"><span className="resume-screening__spinner" aria-hidden="true" />正在查询服务器发送状态…</p> : null}
                   {record.status === "unknown" || uncertain ? <p className="outbox-panel__warning" role="alert">发送结果尚不明确。为避免重复发送，请先核对邮箱中的发件记录；确认状态前不能再次发送。</p> : null}
                   {record.status === "partial" ? <p className="outbox-panel__warning">部分邮件未能发送。重试时只会处理后端确认尚未成功的邮件。</p> : null}
                   {record.error_code && (record.status === "failed" || record.status === "partial") ? <p className="outbox-panel__warning">发送过程中遇到问题。请查看下方逐封状态，必要时重试未成功邮件。</p> : null}
                   {record.body_text || record.kind !== "forward" ? <pre className="outbox-panel__body">{record.body_text || "（正文为空）"}</pre> : null}
-                  {record.status === "failed" || record.status === "partial" ? <div className="outbox-panel__actions"><button type="button" className="resume-screening__button resume-screening__button--primary" onClick={() => void send()} disabled={working !== null || uncertain}>{working === "send" ? "正在提交…" : record.status === "partial" ? "重试未完成的邮件" : "重试发送"}</button></div> : null}
+                  {record.status === "failed" || record.status === "partial" ? <>
+                    {reviewPanel}
+                    <div className="outbox-panel__actions">
+                      {reviewing ? <button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={() => setReview(null)}>取消</button> : null}
+                      <button type="button" className="resume-screening__button resume-screening__button--primary" onClick={() => void send()} disabled={working !== null || uncertain}>{working === "send" ? "正在提交…" : reviewing ? "确认发送" : record.status === "partial" ? "重试未完成的邮件" : "重试发送"}</button>
+                    </div>
+                  </> : null}
                 </>
               )}
 
@@ -285,8 +333,68 @@ export function OutboxPanel(props: {
   );
 }
 
+function RecipientSummary({ record }: { record: OutboxRecord }) {
+  return (
+    <dl className="outbox-panel__meta">
+      <div><dt>收件人</dt><dd>{record.to.length ? record.to.join("、") : "尚未填写"}</dd></div>
+      {record.cc?.length ? <div><dt>抄送</dt><dd>{record.cc.join("、")}</dd></div> : null}
+      {record.bcc?.length ? <div><dt>密送</dt><dd>{record.bcc.join("、")}</dd></div> : null}
+      {record.items.length <= 1 ? <div><dt>主题</dt><dd>{record.subject || "（无主题）"}</dd></div> : null}
+    </dl>
+  );
+}
+
+function OriginalPreview({ id, request, onUnauthorized }: { id: string; request: WorkspaceRequest; onUnauthorized: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [message, setMessage] = useState<ResumeScreeningFullMessage | null>(null);
+  const [error, setError] = useState("");
+
+  const toggle = async () => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    setOpen(true);
+    setMessage(null);
+    setError("");
+    try {
+      setMessage(await request<ResumeScreeningFullMessage>(`/outbox/${encodeURIComponent(id)}/source`));
+    } catch (cause) {
+      if (isUnauthorized(cause)) onUnauthorized();
+      setError(outboxErrorMessage(cause, "暂时无法读取原邮件。请核对邮箱连接后重试。"));
+    }
+  };
+
+  return (
+    <section className="outbox-panel__source" aria-label="原邮件与附件">
+      <button type="button" className="resume-screening__link-button" aria-expanded={open} disabled={open && !message && !error} onClick={() => void toggle()}>
+        {open ? "收起原邮件" : "查看原邮件与附件"}
+      </button>
+      {open && (error ? <p role="alert" className="outbox-panel__error">{error}</p> : !message ?
+        <p role="status" className="outbox-panel__muted">正在读取原邮件…</p> :
+        <div className="outbox-panel__original">
+          <strong>{message.subject || "（无主题）"}</strong>
+          <dl className="outbox-panel__meta">
+            <div><dt>发件人</dt><dd>{message.sender || "未知"}</dd></div>
+            <div><dt>收件人</dt><dd>{(Array.isArray(message.to) ? message.to.join("、") : message.to) || "未显示"}</dd></div>
+            {message.date && <div><dt>时间</dt><dd>{message.date}</dd></div>}
+          </dl>
+          <strong>原件附件（{message.attachments.length}）</strong>
+          {message.attachments.length > 0 && <ul>
+            {message.attachments.map((attachment, index) => (
+              <li key={index}>{attachment.name || "未命名附件"} <span className="outbox-panel__muted">{attachment.mime}</span></li>
+            ))}
+          </ul>}
+          {message.truncated || message.issues.length ? <p className="outbox-panel__warning">部分原件内容可能未完整显示，请在邮箱中核对。</p> : null}
+          <pre className="outbox-panel__body">{message.body_text || "（无可显示的纯文本正文）"}</pre>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function parseRecipients(value: string): string[] {
-  return [...new Set(value.split(/[\n,;，；]+/).map((address) => address.trim()).filter(Boolean))];
+  return value.split(/[\n,;，；、]+/).map((address) => address.trim()).filter(Boolean);
 }
 
 function recordTitle(record: OutboxRecord): string {

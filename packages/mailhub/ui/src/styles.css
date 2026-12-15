@@ -1,5 +1,6 @@
 @import "./resume-screening.css";
 @import "./workspace-appearance.css";
+@import "./workspace-reading.css";
 
 .mailhub-workspace { --mailhub-border: #dbe3ed; --mailhub-ink: #172033; --mailhub-muted: #627089; --mailhub-accent: #155eef; color: var(--mailhub-ink); font: 14px/1.5 system-ui, sans-serif; }
 .mailhub-workspace *, .mailhub-workspace *::before, .mailhub-workspace *::after { box-sizing: border-box; }

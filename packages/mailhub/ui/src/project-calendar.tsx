@@ -1,13 +1,59 @@
+import { FlagIcon } from "@phosphor-icons/react/dist/csr/Flag";
 import {TaskTools} from "./workday.js";
-import { useState } from "react";
-import type { CalendarEvent, Discovery, Save, Task } from "./discovery-report.js";
+import { useMemo, useState } from "react";
+import { ArrowUpRightIcon } from "@phosphor-icons/react/dist/csr/ArrowUpRight";
+import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
+import { CaretLeftIcon } from "@phosphor-icons/react/dist/csr/CaretLeft";
+import { CaretRightIcon } from "@phosphor-icons/react/dist/csr/CaretRight";
+import { CaretUpIcon } from "@phosphor-icons/react/dist/csr/CaretUp";
+import { EnvelopeSimpleIcon } from "@phosphor-icons/react/dist/csr/EnvelopeSimple";
+import { PlusIcon } from "@phosphor-icons/react/dist/csr/Plus";
+import type { CalendarEvent, Discovery, Save, Source, Task } from "./discovery-report.js";
 import "./project-calendar.css";
 
 interface Controls { save: Save; busy: boolean; open: (id: string) => void; }
 const todayInShanghai = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" }).format(new Date());
 
+interface CalendarEntry { id: string; title: string; start: Date | string; alarm?: boolean }
+const utcDateTime = (value: Date) => value.toISOString().replace(/[-:]/g, "").split(".")[0] + "Z";
+
+// RFC 5545 counts UTF-8 octets, including the leading space on continuation lines.
+const encoder = new TextEncoder();
+function foldLine(line: string) {
+  if (encoder.encode(line).length <= 75) return line;
+  let size = 0;
+  let result = "";
+  for (const char of line) {
+    const bytes = encoder.encode(char).length;
+    if (size + bytes > 75) {
+      result += "\r\n ";
+      size = 1;
+    }
+    result += char;
+    size += bytes;
+  }
+  return result;
+}
+
+export function calendarDownload(entries: CalendarEntry[]) {
+  const stamp = utcDateTime(new Date());
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//MailHub//Frontdesk//ZH"];
+  for (const { id, title, start, alarm } of entries) {
+    const summary = title.replace(/\\/g, "\\\\").replace(/\r\n?|\n/g, "\\n")
+      .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").replace(/[,;]/g, "\\$&");
+    lines.push("BEGIN:VEVENT", "UID:" + id + "@mailhub.local", "DTSTAMP:" + stamp,
+      typeof start === "string" ? "DTSTART;VALUE=DATE:" + start.replaceAll("-", "") : "DTSTART:" + utcDateTime(start),
+      "SUMMARY:" + summary);
+    if (alarm) lines.push("DURATION:PT30M", "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:" + summary,
+      "TRIGGER:-PT15M", "END:VALARM");
+    lines.push("END:VEVENT");
+  }
+  lines.push("END:VCALENDAR", "");
+  return "data:text/calendar;charset=utf-8," + encodeURIComponent(lines.map(foldLine).join("\r\n"));
+}
+
 export function PriorityBadge() {
-  return <span className="project-priority">高优先级</span>;
+  return <span className="project-priority"><FlagIcon weight="fill" size={16} aria-hidden="true"/>高优先级</span>;
 }
 
 export function TaskLine({task, name, priority, open, save, busy}: Controls & {task: Task; name?: string; priority: boolean}) {
@@ -42,19 +88,115 @@ function daysOfMonth(day:string) {
     new Date(Date.UTC(year,month-1,1-offset+i)).toISOString().slice(0,10));
 }
 
-interface Props extends Controls { selectedDay?:string; setDay:(day:string)=>void; report?: Discovery; tasks: {name:string; t:Task; priority:boolean}[]; }
+interface Preview {
+  revision: string;
+  rows: {action: "新增" | "更新" | "跳过"; title:string; before?:string; day?:string; clock?:string; reason?:string}[];
+}
+export type PreviewCalendar = (text:string) => Promise<Preview>;
 
-export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:select}:Props) {
+function CalendarImport({preview, save, busy}: {preview: PreviewCalendar; save: Save; busy:boolean}) {
+  const [plan, setPlan] = useState<(Preview & {text:string}) | null>(null);
+  const [reading, setReading] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const changes = plan?.rows.filter(row => !row.reason).length ?? 0;
+  async function read(file: File) {
+    setPlan(null);
+    setNotice("");
+    setError("");
+    if (!file.size || file.size > 524288) return setError("请选择非空且不超过 512 KB 的 ICS 文件。");
+    setReading(true);
+    try {
+      const text = new TextDecoder("utf-8", {fatal:true}).decode(await file.arrayBuffer());
+      setPlan({...await preview(text), text});
+    } catch (err) {
+      setError(err instanceof Error && err.message === "unauthorized" ? "登录已过期，请重新登录。" :
+        "无法预览。请检查本机连接，并选择包含 1 至 500 项日程的 UTF-8 ICS 2.0 文件。");
+    } finally {
+      setReading(false);
+    }
+  }
+  async function apply() {
+    if (!plan || busy) return;
+    if (await save("calendar-import", {text:plan.text, revision:plan.revision})) {
+      setNotice("已写入本机日历 " + changes + " 项，跳过 " + (plan.rows.length - changes) + " 项。");
+      setPlan(null);
+    } else setError("请重新选择文件并核对最新预览。");
+  }
+  return <details className="calendar-import">
+    <summary>导入或更新日程（ICS）</summary>
+    <p>仅在本机按 UID 同步名称和开始时间，保留本地编辑和删除记录。支持全天、UTC 和 Asia/Shanghai 整分钟日程，跳过重复日程。不会删除文件中缺少的日程。</p>
+    <input type="file" aria-label="选择 ICS 文件" accept=".ics,text/calendar" disabled={busy || reading}
+      onChange={e=>{const file=e.target.files?.[0]; e.target.value=""; if(file) void read(file);}}/>
+    {reading && <p role="status">正在预览…</p>}
+    {notice && <p role="status">{notice}</p>}
+    {error && <p role="alert">{error}</p>}
+    {plan && <div>
+      <ol>{plan.rows.map((row,i)=><li key={i}>
+        <b>{row.action}</b> · {row.before && <del>{row.before} </del>}
+        {row.day && row.day + " " + (row.clock || "全天") + " "}{row.title}{row.reason && " · " + row.reason}
+      </li>)}</ol>
+      <button type="button" className="calendar-add" disabled={busy || !changes || !!error} onClick={()=>void apply()}>确认写入 {changes} 项</button>
+      <button type="button" disabled={busy} onClick={()=>{setPlan(null);setError("");}}>取消导入</button>
+    </div>}
+  </details>;
+}
+
+interface Props extends Controls { previewCalendar?:PreviewCalendar; selectedDay?:string; setDay:(day:string)=>void; report?: Discovery; tasks: {name:string; t:Task; priority:boolean}[]; }
+
+function CalendarMail({source, open}: {source: Source; open: Controls["open"]}) {
+  const [expanded, setExpanded] = useState(false);
+  const time = source.date.slice(6);
+  const title = source.subject?.trim() || "无主题";
+  const summary = source.progress?.trim() || source.label;
+  const chars = Array.from(summary || "");
+  const long = chars.length > 54;
+  const Caret = expanded ? CaretUpIcon : CaretDownIcon;
+  return <li className="calendar-mail">
+    <time dateTime={source.at || time}>{time}</time>
+    <div>
+      <h5>{title}</h5>
+      {summary && summary !== title && <p>
+        {long && !expanded ? chars.slice(0, 54).join("") + "…" : summary}
+        {long && <button type="button" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
+          {expanded ? "收起" : "展开全文"}<Caret aria-hidden size={14}/>
+        </button>}
+      </p>}
+    </div>
+    <button type="button" aria-label={"查看原件 · "+time+" "+title} onClick={()=>open(source.id)}>
+      查看原件<ArrowUpRightIcon aria-hidden size={15}/>
+    </button>
+  </li>;
+}
+
+export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:select,previewCalendar}:Props) {
   const today = todayInShanghai();
   const day=selectedDay??today;
   const [draft,setDraft] = useState<CalendarEvent|null>(null);
   const [confirmRemove,confirm] = useState(false);
   const [year,month] = day.split("-").map(Number);
-  const mail = (report?.groups ?? []).flatMap(g=>g.sources.map(s=>({name:g.name,s,
-    day:s.at?.slice(0,10) || g.latest.slice(0,5)+s.date.slice(0,5)})));
+  const mailCounts = new Map<string, number>();
+  const mailGroups = (report?.groups ?? []).map(group=>{
+    const sources = group.sources.filter(source=>{
+      const date = source.at?.slice(0,10) || group.latest.slice(0,5)+source.date.slice(0,5);
+      mailCounts.set(date, (mailCounts.get(date) ?? 0) + 1);
+      return date === day;
+    }).sort((a,b)=>a.date.localeCompare(b.date));
+    return {group, sources};
+  }).filter(item=>item.sources.length).sort((a,b)=>a.sources[0].date.localeCompare(b.sources[0].date));
   const events = [...(report?.events ?? [])].sort((a,b)=>a.clock.localeCompare(b.clock));
+  const slot = (e: CalendarEvent) => e.day + "T" + e.clock;
+  const counts = new Map<string, number>();
+  for (const event of events) counts.set(slot(event), (counts.get(slot(event)) ?? 0) + 1);
+  const conflicts = (e: CalendarEvent) => (counts.get(slot(e)) ?? 0) > 1;
+  const clashes = draft ? events.filter(e => e.id !== draft.id && slot(e) === slot(draft)) : [];
+  const download = useMemo(() => {
+    const saved = (report?.events ?? []).flatMap(e => e.id ? [{
+      id: e.id, title: e.title, start: e.clock ? new Date(e.day + "T" + e.clock + ":00+08:00") : e.day,
+    }] : []);
+    return saved.length ? { count: saved.length, href: calendarDownload(saved) } : null;
+  }, [report?.events]);
   const dated = tasks.filter(({t})=>t.due && !t.done);
-  const byDate = mail.filter(x=>x.day===day).sort((a,b)=>a.s.date.localeCompare(b.s.date));
   const schedule = events.filter(e=>e.day===day);
   const due = dated.filter(({t})=>t.due===day);
   const changeMonth = (step:number) => select(new Date(Date.UTC(year,month-1+step,1)).toISOString().slice(0,10));
@@ -75,28 +217,35 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
     <header>
       <h2>{year} 年 {month} 月</h2>
       <div className="project-calendar__nav">
-        <button type="button" aria-label="上个月" onClick={()=>changeMonth(-1)}>‹</button>
+        <button type="button" aria-label="上个月" onClick={()=>changeMonth(-1)}><CaretLeftIcon aria-hidden/></button>
         <button type="button" onClick={()=>select(today)}>今天</button>
-        <button type="button" aria-label="下个月" onClick={()=>changeMonth(1)}>›</button>
+        <button type="button" aria-label="下个月" onClick={()=>changeMonth(1)}><CaretRightIcon aria-hidden/></button>
       </div>
     </header>
-    <div className="project-calendar__legend"><span>北京时间</span><span>待办 · ! 含高优先级</span><span>日程</span><span>邮件</span></div>
+    <div className="project-calendar__legend">
+      <span>北京时间</span><span>待办 · ! 含高优先级</span><span>日程</span><span>邮件</span>
+      {download && <a href={download.href} download="MailHub-calendar.ics">
+        导出全部日程（{download.count} 项，ICS）
+      </a>}
+    </div>
+    {previewCalendar && <CalendarImport preview={previewCalendar} save={save} busy={busy || !!draft}/>}
     <div className="project-calendar__layout">
       <div className="project-calendar__grid">
         {Array.from("一二三四五六日").map(d=><span key={d}>周{d}</span>)}
         {daysOfMonth(day).map(d=>{
-          const m = mail.filter(x=>x.day===d).length;
+          const m = mailCounts.get(d) ?? 0;
           const t = dated.filter(x=>x.t.due===d);
           const e = events.filter(x=>x.day===d);
           const hasPriority = t.some(item=>item.priority);
-          const text = [hasPriority && "高优先级",t.length && t.length+" 项待办",e.length && e.length+" 项日程",m && m+" 封邮件"].filter(Boolean).join("，");
+          const clash = e.some(conflicts);
+          const text = [hasPriority && "高优先级",t.length && t.length+" 项待办",e.length && e.length+" 项日程",clash && "时间冲突",m && m+" 封邮件"].filter(Boolean).join("，");
           return <button type="button" key={d} aria-pressed={day===d} aria-label={d+" "+text}
             aria-current={d===today ? "date" : undefined} onClick={()=>select(d)}
             className={d.slice(0,7)===day.slice(0,7)?"":"other-month"}>
             <strong>{Number(d.slice(8))}</strong>
             <span className="project-calendar__dots">
               {!!t.length && <i className={hasPriority ? "has-priority" : "has-task"}>{hasPriority && "!"}{t.length}</i>}
-              {!!e.length && <i className="has-event">{e.length}</i>}
+              {!!e.length && <i className={clash ? "has-conflict" : "has-event"}>{clash && "!"}{e.length}</i>}
               {!!m && <i className="has-mail">{m}</i>}
             </span>
           </button>;
@@ -104,12 +253,15 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
       </div>
       <aside>
         <header><h3>{month} 月 {Number(day.slice(8))} 日{day===today && " · 今天"}</h3>
-          <button type="button" className="calendar-add" disabled={!!draft} onClick={()=>{confirm(false);setDraft({day,title:"",clock:""});}}>＋ 新建日程</button>
+          <button type="button" className="calendar-add" disabled={!!draft} onClick={()=>{confirm(false);setDraft({day,title:"",clock:""});}}><PlusIcon aria-hidden/> 新建日程</button>
         </header>
         {draft && <form className="calendar-editor" onSubmit={e=>{e.preventDefault();void submit();}}>
           <label>日程名称<input autoFocus required maxLength={100} value={draft.title} onChange={e=>setDraft({...draft,title:e.target.value})}/></label>
           <label>日期<input required type="date" min="1900-01-01" max="9999-12-31" value={draft.day} onChange={e=>setDraft({...draft,day:e.target.value})}/></label>
           <label>时间（留空为全天）<input type="time" value={draft.clock} onChange={e=>setDraft({...draft,clock:e.target.value})}/></label>
+          {!!clashes.length && <small className="calendar-conflict" role="alert">
+            时间冲突 · {draft.clock || "全天"} 已有「{clashes.map(e => e.title).join("」「")}」。可修改时间或继续保存。
+          </small>}
           <small>仅保存在当前邮箱的本机日历中。</small>
           <div>
             <button type="submit" disabled={busy || !draft.title.trim()}>保存</button>
@@ -117,14 +269,18 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
             {draft.id && <button type="button" disabled={busy} onClick={()=>confirmRemove ? void submit(true) : confirm(true)}>{confirmRemove ? "确认删除" : "删除"}</button>}
           </div>
         </form>}
-        {!draft && !byDate.length && !due.length && !schedule.length && <p className="tracker-empty">当天没有日程、待办或项目邮件。</p>}
+        {!draft && !mailGroups.length && !due.length && !schedule.length && <p className="tracker-empty">当天没有日程、待办或项目邮件。</p>}
         {schedule.map(e=><button type="button" key={e.id} className="calendar-item" disabled={!!draft} onClick={()=>{confirm(false);setDraft(e);}}>
-          <strong>{e.clock || "全天"} · 编辑日程</strong>{e.title}
+          <strong>{e.clock || "全天"} · 编辑日程 {conflicts(e) && <span className="calendar-conflict">· 时间冲突</span>}</strong> {e.title}
         </button>)}
         {due.map(({name,t,priority})=><TaskLine key={t.id} task={t} priority={priority} name={name} open={open} busy={busy} save={save}/>)}
-        {byDate.map(({name,s})=><button key={s.id} type="button" onClick={()=>open(s.id)} className="calendar-item">
-          <strong>{s.date.slice(6)} · {name} ↗</strong>{s.progress || s.label || s.subject || "无主题"}
-        </button>)}
+        {mailGroups.map(({group,sources})=><section key={group.id || sources[0].id} className="calendar-mails">
+          <header>
+            <h4>{group.name}</h4>
+            <span><EnvelopeSimpleIcon aria-hidden size={18}/>{sources.length} 封邮件</span>
+          </header>
+          <ol>{sources.map(source=><CalendarMail key={source.id} source={source} open={open}/>)}</ol>
+        </section>)}
       </aside>
     </div>
     {tasks.some(x=>!x.t.done&&!x.t.due)&&<details className="desk-unscheduled"><summary>未排期 · {tasks.filter(x=>!x.t.done&&!x.t.due).length} 项</summary>

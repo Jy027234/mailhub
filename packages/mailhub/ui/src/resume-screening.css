@@ -2888,3 +2888,7 @@
   text-overflow:ellipsis;
   white-space:nowrap;
 }
+.mail-plan { border-top:1px solid var(--rs-border);margin-top:.7rem;padding-top:.75rem;display:grid;gap:.6rem; }
+.mail-plan summary { cursor:pointer;line-height:1.6; }
+.mail-plan small { display:block;margin:.4rem 0;color:var(--rs-muted);overflow-wrap:anywhere; }
+.mail-plan button { padding:.4rem .7rem;background:var(--rs-soft-strong);color:var(--rs-accent-text);border:1px solid currentColor;border-radius:.45rem;margin-right:.6rem;cursor:pointer; }

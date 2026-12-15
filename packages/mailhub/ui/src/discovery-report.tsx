@@ -1,3 +1,10 @@
+import { ArrowClockwiseIcon } from "@phosphor-icons/react/dist/csr/ArrowClockwise";
+import { DotsThreeIcon } from "@phosphor-icons/react/dist/csr/DotsThree";
+import { ArrowRightIcon } from "@phosphor-icons/react/dist/csr/ArrowRight";
+import { ArrowUpRightIcon } from "@phosphor-icons/react/dist/csr/ArrowUpRight";
+import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/csr/DownloadSimple";
+import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
+import { CaretRightIcon } from "@phosphor-icons/react/dist/csr/CaretRight";
 import {Plan,Desk,WorkBrief,type Agenda} from "./workday.js";
 import { useContext,useEffect,useRef,useState } from "react";
 import { PriorityBadge, ProjectCalendar, TaskLine } from "./project-calendar.js";
@@ -36,6 +43,8 @@ export type Save = (path: string, body: Record<string, unknown>) => Promise<bool
 export type TrackerTab = "summary" | "tasks" | "calendar" | "dedicated";
 
 interface Props {
+  tabs?: React.ReactNode;
+  previewCalendar?: import("./project-calendar.js").PreviewCalendar;
   report?: Discovery;
   tracking?: Tracking;
   tab: TrackerTab;
@@ -46,8 +55,9 @@ interface Props {
   model: string;
 }
 
-function TrackerActions({report,tracking,save,busy,model,onGateway}: Props) {
-  if (!tracking) return null;
+function TrackerActions({tabs,report,tracking,save,busy,model,onGateway}: Props) {
+  const menu=useRef<HTMLDetailsElement>(null);
+  if (!tracking) return <>{tabs}</>;
   const time = tracking.last_sync && new Date(tracking.last_sync).toLocaleString("zh-CN", {
     month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",timeZone:"Asia/Shanghai",hour12:false,
   });
@@ -56,17 +66,26 @@ function TrackerActions({report,tracking,save,busy,model,onGateway}: Props) {
     : tracking.error === "project_analysis_failed" ? "部分邮件的分析未通过原文核对。"
     : "邮件检查未完成，请检查网络和邮箱连接。";
   return <>
-    <div className="tracker-status">
-      <span className={enabled && !tracking.error ? "is-live" : ""}>
-        <b>{tracking.running ? "正在检查邮件…" : enabled ? "自动跟踪中" : "自动跟踪已关闭"}</b>
-        {time && <span>上次检查 {time}</span>}
-        {enabled && <span>每 {tracking.interval} 分钟</span>}
-      </span>
-      <div>
-        {report?.events && <button type="button" disabled={busy || tracking.running || !model} onClick={() => void save("sync",{})}>立即检查</button>}
-        {model || enabled
-          ? <button type="button" disabled={busy} onClick={() => void save("automation",{enabled:!enabled})}>{enabled ? "暂停跟踪" : "开启自动跟踪"}</button>
-          : <button type="button" onClick={onGateway}>连接模型</button>}
+    <div className="tracker-bar">
+      {tabs}
+      <div className="tracker-status">
+        <span className={enabled && !tracking.error ? "is-live" : ""} title={time?"上次检查 "+time:""}>
+          <b>{tracking.running?"正在检查…":enabled?"自动跟踪中":"跟踪已暂停"}</b>
+          {time&&<time> · {time.slice(-5)}</time>}
+        </span>
+        {report?.events && <button type="button" title="立即检查" aria-label="立即检查" disabled={busy || tracking.running || !model} onClick={() => void save("sync",{})}><ArrowClockwiseIcon size={21}/></button>}
+        <details ref={menu} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))e.currentTarget.open=false}}
+          onKeyDown={e=>{if(e.key==="Escape"){e.currentTarget.open=false;e.currentTarget.querySelector("summary")?.focus()}}}>
+          <summary aria-label="跟踪设置" title="跟踪设置"><DotsThreeIcon size={23} weight="bold"/></summary>
+          <div>
+            {time&&<span>上次检查 {time}</span>}
+            {enabled&&<span>每 {tracking.interval} 分钟检查</span>}
+            <button type="button" disabled={busy} onClick={()=>{
+              if(menu.current) menu.current.open=false;
+              if(model||enabled) void save("automation",{enabled:!enabled}); else onGateway();
+            }}>{enabled?"暂停跟踪":model?"开启自动跟踪":"连接模型"}</button>
+          </div>
+        </details>
       </div>
     </div>
     {!enabled && <p className="project-panel__meta">开启后，本机服务每 {tracking.interval} 分钟只读检查{tracking.folders.join("和")}，将业务邮件和附件的脱敏节选交给所配置的模型，自动归类并更新待办。</p>}
@@ -75,6 +94,60 @@ function TrackerActions({report,tracking,save,busy,model,onGateway}: Props) {
     </p>}
     {tracking.remaining > 0 && <p className="project-panel__meta">还有 {tracking.remaining} 封待处理，已保存当前进度。</p>}
   </>;
+}
+
+type Group = Discovery["groups"][number];
+type Priority = Discovery["priorities"][number];
+
+// Preserve the model's ordering and distinct actions, even if they share a source.
+function focusProjects(report?:Discovery) {
+  const projects = new Map<Group, Priority[]>();
+  if (!report) return projects;
+  for (const item of report.priorities) {
+    const named = report.groups.filter(g=>g.name===item.title);
+    const group = named.find(g => g.tasks?.some(t => item.id ? t.id===item.id : t.source===item.source && t.text===item.text))
+      ?? named.find(g=>g.sources.some(s=>s.id===item.source)) ?? named[0];
+    if (!group) continue;
+    const items = projects.get(group) ?? [];
+    if (!items.some(p=>item.id && p.id ? p.id===item.id : p.text===item.text && p.source===item.source))
+      items.push(item);
+    projects.set(group,items);
+  }
+  return projects;
+}
+
+// Prefer a complete opening clause over cutting through a model number or date.
+function actionPreview(text:string) {
+  if (text.length <= 35) return text;
+  const clause = text.match(/^([^。；]{13,44}?)[，；](?=.{10})/u)?.[1];
+  return clause && !/^(如果|若|除非|仅当|如未|一旦|待.+后)/.test(clause) ? clause + "…" : text;
+}
+
+function FocusActions({group,items,open}:{group:Group;items:Priority[];open:Props["open"]}) {
+  const {scope,agenda}=useContext(Plan);
+  const desk=useContext(Desk);
+  const [choice,select]=useState<Priority>();
+  const active=items.find(p=>choice && (p.id ? p.id===choice.id : p.source===choice.source && p.text===choice.text));
+  const current=active??items[0];
+  return <div className="work-actions">
+    {group.status&&<p className="work-subject">{group.status}</p>}
+    <ol>{items.map((item,i)=><li key={item.id||item.source+i}>
+      <button type="button" aria-expanded={item===active} aria-current={item===current} aria-label={"任务 "+(i+1)+" · "+item.text}
+        onClick={()=>select(item===active?undefined:item)} title="查看完整任务与跟进依据">
+        <b>{i+1}</b>
+        <span><span className="work-preview">{item===active?item.text:actionPreview(item.text)}</span>
+          {item.due&&<time>{item.estimated?"预计 ":"到期 "}{item.due}</time>}
+          {item===active&&item.reason&&<small>{item.reason}</small>}
+        </span>
+      </button>
+    </li>)}</ol>
+    <div className="work-links">
+      <button type="button" aria-label={(current.high===false?"建议跟进":"高优先级")+" · "+group.name+" · 查看原件 "+(items.indexOf(current)+1)}
+        onClick={()=>open(current.source)}>查看原件<ArrowUpRightIcon size={17}/></button>
+      {desk&&agenda&&<button type="button" onClick={()=>desk.ask({label:group.name+" · "+current.text,scope,source:current.source,task:current.id})}>
+        交给 Frontdesk<ArrowRightIcon size={18}/></button>}
+    </div>
+  </div>
 }
 
 export function DiscoveryReport(props: Props) {
@@ -87,12 +160,14 @@ export function DiscoveryReport(props: Props) {
   const [filter,filterBy]=useState("全部");
   const root=useRef<HTMLElement>(null);
   const jump=desk?.jump;
+  const [weekly,setWeekly]=useState(false);
   const lastJump=useRef<typeof jump>(undefined);
   useEffect(()=>{
     if(tab!=="summary"||!jump||jump===lastJump.current)return;
+    if(weekly){setWeekly(false);return;}
     const found=Array.from(root.current?.querySelectorAll<HTMLDetailsElement>("details[data-group]")??[]).find(d=>d.dataset.group===jump.id);
-    if(found){lastJump.current=jump;found.open=true;found.scrollIntoView?.({block:"start"});}
-  },[jump,tab]);
+    if(found){lastJump.current=jump;const category=found.closest<HTMLDetailsElement>(".work-category");if(category)category.open=true;found.open=true;found.scrollIntoView?.({block:"start"});}
+  },[jump,tab,weekly,report]);
   const [showDone, setShowDone] = useState(false);
   // Use the report's selection, including any changes after a task is completed or rescheduled.
   const priorityFor = (group: Discovery["groups"][number], task?: Task) =>
@@ -114,79 +189,39 @@ export function DiscoveryReport(props: Props) {
       default:return true;
     }
   });
-  const categories = [...new Set(report?.groups.map(group => group.category))];
-  return <Plan.Provider value={{agenda,scope}}><article ref={root} className="discovery" aria-label="项目汇总报告">
-    <TrackerActions {...props}/>
-    {tab === "calendar" ? <ProjectCalendar selectedDay={calendarDay} setDay={changeDay} report={report} tasks={tasks} save={save} open={open} busy={busy}/> :
-     tab === "tasks" ? <>
-       <div className="project-panel__row">
-         <h2>项目待办 · {openTasks.length}</h2>
-         <label><input type="checkbox" checked={showDone} onChange={e => setShowDone(e.target.checked)}/> 显示已完成</label>
-       </div>
-       <p className="project-panel__meta">可调整日期或勾选完成。日期按北京时间显示，推算的期限标记为预计。</p>
-       <div className="desk-filters">{["全部","只看高优先级",...(agenda?["我负责的项目","待确认","等待回复"]:[]),"已逾期","未排期"].map(f=><button type="button" key={f} aria-pressed={filter===f} onClick={()=>filterBy(f)}>{f}</button>)}</div>
-       {shown.map(({name,t,priority}) => <TaskLine key={t.id} task={t} priority={priority} name={name} save={save} busy={busy} open={open}/>)}
-       {!shown.length && <p className="tracker-empty">目前没有待办事项。</p>}
-     </> : !report ? <p className="tracker-empty">开启跟踪后，系统会从当前邮箱发现项目，也会将后续回复归入已有项目。</p> : <>
-    {agenda&&<WorkBrief agenda={agenda} open={open}/>}
-    <header>
-      <div>
-        <p className="discovery__date">{report.period}　·　邮箱分析</p>
-        <h2>{report.title}</h2>
-      </div>
-      <a className="resume-screening__button resume-screening__button--secondary"
-        href={"data:text/markdown;charset=utf-8," + encodeURIComponent(report.markdown)}
-        download={"项目汇总报告-" + report.as_of.replaceAll("-", "") + ".md"}>下载报告</a>
-    </header>
-    <p className="discovery__lead">{report.summary}</p>
-    <details className="discovery__scope">
-      <summary>可见 {report.visible} 封，累计归档 {report.business} 封业务邮件 · {!report.coverage_gap && report.total === report.visible ? "查看分析范围" : "仅覆盖部分历史"}</summary>
-      <p>{report.scope}</p>
-      {tracking && <p>已排除 {tracking.excluded} 封 · 重复 {tracking.duplicates} 封 · 超出大小限制 {tracking.oversize} 封</p>}
-      <p>{report.model}　·　{report.limits}</p>
-    </details>
-    {report.priorities.length>0 && <section className="discovery__priorities" aria-label="优先跟进">
-      {report.priorities.map((item,i) => <div className={"work-card"+(item.high===false?" is-suggestion":"")} key={item.id||item.source+i}>
-        <button type="button" className="work-source" onClick={() => open(item.source)}>
-          <span className="discovery__priority-header">{item.high===false?"建议跟进":<PriorityBadge/>}<span>查看原件 ↗</span></span>
-          <strong>{item.title}</strong>
-          <span>{item.due && <b>{item.estimated ? "预计 " : "到期 "}{item.due}　</b>}{item.text}</span>
-          {item.reason&&<small>{item.reason}</small>}
-        </button>
-        {agenda&&desk&&<button type="button" className="work-follow" onClick={()=>desk.ask({label:item.title+" · "+item.text,scope,source:item.source,task:item.id})}>交给 Frontdesk →</button>}
-      </div>)}
-    </section>}
-    {!!report.review?.length && <details className="discovery__archive">
-      <summary>归属待核对 · {report.review.length} 封</summary>
-      {report.review.map(s => <button type="button" key={s.id} onClick={()=>open(s.id)}>{s.date}　{s.label} · {s.subject || "无主题"}</button>)}
-    </details>}
-    {categories.map(category => <section className="discovery__section" key={category}>
-      <h3>{category}</h3>
-      {report.groups.filter(group => group.category === category).map(group =>
+  const priorities=focusProjects(report);
+  const others=(report?.groups??[]).filter(group=>!priorities.has(group));
+  const categories=[...new Set(others.map(group=>group.category))];
+  const renderGroup=(group:Group,items?:Priority[])=>(
         <details open={expanded.current.has(group.id||group.name)} onToggle={e=>{
           const key=group.id||group.name;
           if(e.currentTarget.open)expanded.current.add(key);else expanded.current.delete(key);
-        }} data-group={group.id} className="discovery__group" key={group.id || group.name}>
+        }} data-group={group.id} className={"discovery__group"+(items?" work-feature":"")} key={group.id || group.name}>
           <summary onClick={e=>{
             const data=desk?.personal.data;
             if(group.id&&data?.auto&&!data.paused&&!data.temporary&&!(e.currentTarget.parentElement as HTMLDetailsElement).open)
               void desk?.observe?.(data.scope,group.id).catch(()=>{/* Optional interaction counts must not interrupt opening a project. */});
           }}>
+
+            {items?<><span className="work-badge-row">{items.some(i=>i.high!==false)?<PriorityBadge/>:<span>建议跟进</span>}<CaretDownIcon size={18}/></span>
+              <strong>{group.name}</strong></>:<>
             <span className="discovery__row">
               <strong>{priorityFor(group) && <PriorityBadge/>}{group.name}</strong>
               <span>{group.latest.slice(5).replace("-", "/")} · {group.sources.length} 封{group.tasks && " · "+group.tasks.filter(t=>!t.done).length+" 项待办"}</span>
             </span>
             <span className="discovery__status">{group.status}</span>
+
+            <CaretDownIcon className="project-caret" size={19}/></>}
           </summary>
           <div className="discovery__body">
-            <p>{group.summary}</p>
-            {desk&&agenda&&<button type="button" onClick={()=>desk.ask({scope,group:group.id,label:group.name})}>就这个项目提问 →</button>}
-            {group.detail && <p>{group.detail}</p>}
+            {group.summary&&<p>{group.summary}</p>}
+            {desk&&agenda&&<button type="button" onClick={()=>desk.ask({scope,group:group.id,label:group.name})}>就这个项目提问 <ArrowRightIcon size={16}/></button>}
+            {group.detail && group.detail!==group.summary && <p>{group.detail}</p>}
             {group.tasks ? group.tasks.filter(t=>!t.done).map(t=><TaskLine key={t.id} task={t} priority={priorityFor(group,t)} save={save} busy={busy} open={open}/>)
               : <p><strong>建议跟进　</strong>{group.action}</p>}
             <div className="discovery__evidence">
               {group.sources.filter(s => s.label).slice(0,5).map(s =>
-                <button key={s.id} type="button" onClick={() => open(s.id)}>{s.date.slice(0,5).replace("-", "/")} {s.label} ↗</button>)}
+                <button key={s.id} type="button" onClick={() => open(s.id)}>{s.date.slice(0,5).replace("-", "/")} {s.label} <ArrowUpRightIcon size={16}/></button>)}
             </div>
             <details className="discovery__archive">
               <summary>全部往来 · {group.sources.length} 封</summary>
@@ -200,8 +235,53 @@ export function DiscoveryReport(props: Props) {
             </details>
           </div>
         </details>
-      )}
-    </section>)}
+  );
+  return <Plan.Provider value={{agenda,scope}}><article ref={root} className="discovery" aria-label="项目汇总报告">
+    <TrackerActions {...props}/>
+    {tab === "calendar" ? <ProjectCalendar previewCalendar={props.previewCalendar} selectedDay={calendarDay} setDay={changeDay} report={report} tasks={tasks} save={save} open={open} busy={busy}/> :
+     tab === "tasks" ? <>
+       <div className="project-panel__row">
+         <h2>项目待办 · {openTasks.length}</h2>
+         <label><input type="checkbox" checked={showDone} onChange={e => setShowDone(e.target.checked)}/> 显示已完成</label>
+       </div>
+       <p className="project-panel__meta">可调整日期或勾选完成。日期按北京时间显示，推算的期限标记为预计。</p>
+       <div className="desk-filters">{["全部","只看高优先级",...(agenda?["我负责的项目","待确认","等待回复"]:[]),"已逾期","未排期"].map(f=><button type="button" key={f} aria-pressed={filter===f} onClick={()=>filterBy(f)}>{f}</button>)}</div>
+       {shown.map(({name,t,priority}) => <TaskLine key={t.id} task={t} priority={priority} name={name} save={save} busy={busy} open={open}/>)}
+       {!shown.length && <p className="tracker-empty">目前没有待办事项。</p>}
+     </> : !report ? <p className="tracker-empty">开启跟踪后，系统会从当前邮箱发现项目，也会将后续回复归入已有项目。</p> : <>
+    <WorkBrief agenda={agenda} open={open} projects={priorities.size} actions={[...priorities.values()].flat().filter(item=>item.high!==false).length} weekly={weekly} onWeekly={setWeekly}>
+      {priorities.size>0&&<section className="discovery__priorities" aria-label="优先跟进">
+        {[...priorities].map(([group,items])=><article className="work-card" key={group.id||group.name}>
+          {renderGroup(group,items)}
+          <FocusActions group={group} items={items} open={open}/>
+        </article>)}
+      </section>}
+    </WorkBrief>
+    {!!report.review?.length && <details className="discovery__archive">
+      <summary>归属待核对 · {report.review.length} 封</summary>
+      {report.review.map(s => <button type="button" key={s.id} onClick={()=>open(s.id)}>{s.date}　{s.label} · {s.subject || "无主题"}</button>)}
+    </details>}
+
+    <div className="work-section-head">
+      <h2>{weekly?"项目报告":priorities.size?"其他项目":"全部项目"} {!weekly&&<span>{others.length}</span>}</h2>
+      <a href={"data:text/markdown;charset=utf-8,"+encodeURIComponent(report.markdown)}
+        download={"项目汇总报告-"+report.as_of.replaceAll("-","")+".md"}><DownloadSimpleIcon size={20}/>下载报告</a>
+    </div>
+    {!weekly&&categories.map(category=>{
+      const groups=others.filter(g=>g.category===category);
+      return <details className="work-category" key={category} open={!priorities.size||undefined}>
+        <summary><CaretRightIcon size={18}/>{category}<span>{groups.length}</span></summary>
+        {groups.map(group=>renderGroup(group))}
+      </details>
+    })}
+    <p className="work-totals">共 {report.groups.length} 个项目　·　{openTasks.length} 项待办</p>
+    <details className="discovery__scope">
+      <summary>可见 {report.visible} 封，累计归档 {report.business} 封业务邮件 · {!report.coverage_gap && report.total === report.visible ? "查看分析范围" : "仅覆盖部分历史"}</summary>
+      <p><strong>{report.title}</strong>　{report.period}</p><p>{report.summary}</p><p>{report.scope}</p>
+      {tracking && <p>已排除 {tracking.excluded} 封 · 重复 {tracking.duplicates} 封 · 超出大小限制 {tracking.oversize} 封</p>}
+      <p>{report.model}　·　{report.limits}</p>
+    </details>
+
     </>}
   </article></Plan.Provider>;
 }

@@ -1,3 +1,4 @@
+import { AssistantAnswer } from "./assistant-answer.js";
 import { useEffect, useState } from "react";
 import "./organize-panel.css";
 
@@ -130,7 +131,7 @@ export function OrganizePanel({id,load,open,reuse,hasDraft,onError,onProgress}:P
       <p>使用 {job.model} 分析主题、正文和可提取的附件节选。验证码、简历等敏感邮件会跳过。{job.partial} 封内容不完整。读取失败或分类依据无法核实的邮件不计入命中。</p>
     </details>}
     {job.summary && <div className="org-summary"><h3>整理摘要</h3>
-      {job.summary.split(/\n+|(?<=[。！？])(?=[^，。！？：\n]{1,10}：)/u).filter(Boolean).map((line,i)=><p key={i}>{line}</p>)}
+      <AssistantAnswer text={job.summary}/>
       {plan?.scope==="inbox" && (counts.has("待回复")||job.request.includes("回复")) &&
         <small>仅依据收件箱判断，未核对你是否已回复。</small>}
       {job.sampled!==undefined && job.sampled<job.items.length && <small>汇总依据全部分类计数及其中 {job.sampled} 封的摘要。</small>}</div>}

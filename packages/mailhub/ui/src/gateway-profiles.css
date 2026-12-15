@@ -35,3 +35,22 @@
 .gateway-profiles [role="alert"] {
   color: var(--rs-danger, #ac3e36);
 }
+.gateway-profiles > .resume-screening__link-button {
+  justify-self: start;
+}
+.gateway-profiles .resume-screening__settings-section-head > button {
+  flex-shrink: 0;
+}
+.gateway-profiles__assignments {
+  grid-template-columns: minmax(0, 1fr);
+  border-top: 1px solid var(--mh-divider);
+}
+.gateway-profiles__assignments label.resume-screening__history-label {
+  grid-template-columns: 5em minmax(0, 1fr);
+  align-items: center;
+  min-width: 0;
+}
+.gateway-profiles__assignments .resume-screening__history-label select {
+  height: 38px;
+  text-overflow: ellipsis;
+}
