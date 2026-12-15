@@ -1660,6 +1660,7 @@ Broker 和隔离账号完成。实施后运行本批验证，更新本待办但�
   CAPlatform `/mail` 已提供连接健康/范围/内容模式/删除影响、服务端配置的 Gmail/Graph 只读 OAuth 向导、回调状态和 L0/L1 durable autonomy run 控制 UI；真实 OAuth/Provider 接入证据仍开放，未通过前保持 preflight/degraded。
 - [ ] **MAIL-UX-002（P0/MH）**：实现多账号统一收件箱、稳定分页、未读/重要/附件/项目/候选筛选和账号标识。
   已落地 scope-bound thread page contract、0011 bounded `is_read`/`attachment_count` metadata、BFF/SDK/UI 字段与本地稳定 cursor/filter 合同测试；Python/TypeScript SDK 和可嵌入 UI 均支持 opaque cursor、筛选和账号标识，搜索会回退到受控 metadata 查询；生产级批量查询计划、完整 folder/label 语义、真实 Provider 数据和 WCAG/慢网分页验收仍开放。
+  **2026-09-23 代码审查修复**：原实现先读最新 200 个 thread、每连接最多 10000 封 message 和最多 200 个 candidate，超限时可能漏页却返回 `has_more=false`；现改为仓储级 keyset 扫描和按线程批次读取元数据，保留 v1 游标格式。超过上述三个旧上限的内存仓储回归已通过；临时 PostgreSQL 16.4 实测了分页、JSONB project hint、标签与字面量搜索。可嵌入 UI 已加入服务端账号选择，搜索 API 与 Python/TypeScript SDK 增加可选 `connection_id`；真实邮件规模下的 SQL 性能与慢网体验仍待验收。
 - [ ] **MAIL-UX-003（P0/MH）**：实现线程详情、安全 HTML/纯文本切换、引用折叠、附件状态和来源定位。
   当前线程详情默认 metadata-first，正文只能经授权纯文本端点读取，并显示附件数量与 source locator；安全 HTML、引用折叠、附件扫描后的预览仍开放。
 - [ ] **MAIL-UX-004（P0/MH）**：实现同步健康、backfill 进度、Provider 限流、权限不足、重新授权和删除状态。
@@ -1672,6 +1673,7 @@ Broker 和隔离账号完成。实施后运行本批验证，更新本待办但�
 - [ ] **MAIL-UX-008（P1/MH）**：实现智能处理中心的候选队列、证据、diff、批量审核和反馈。
 - [ ] **MAIL-UX-009（P1/MH+CAP）**：发布 standalone shell 和可嵌入 React 包；CAPlatform adapter 使用自身路由/主题，不 Fork UI。
   已新增 `packages/mailhub/ui` 可嵌入源包（client/theme/router 注入）、`MailHubStandalone` shell 和 CAPlatform 自有 `/mail` 页面；正式签名发布、版本 registry、宿主主题/路由和 WCAG 验收仍开放。
+  **2026-09-23 补齐**：可嵌入 UI 现有账号选择、草稿编辑/保存与发送请求视图；发送仅在宿主提供 `confirmDraftSend`、草稿返回 revision 与正文/收件人摘要时启用，成功仅表示提交发送请求。真实宿主审批、Provider 送达结果和浏览器渲染复验仍保持开放。
 - [ ] **MAIL-UX-010（P1/MH）**：完成 WCAG 2.2 AA、键盘、焦点、屏幕阅读器、窄屏和慢/空/错测试。
   可嵌入 UI 与 CAPlatform 页面已补 tab/ARIA、focus-visible、窄屏 grid、空/错/加载状态基线。
   **2026-09-11 渲染半程已闭环**：`ui/src/a11y.browser.test.tsx`（Vitest browser mode + Playwright

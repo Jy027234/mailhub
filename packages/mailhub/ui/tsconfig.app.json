@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "noEmit": true,
+    "rootDir": ".",
+    "types": ["vite/client"]
+  },
+  "include": ["src/css.d.ts", "standalone-app/**/*.ts", "standalone-app/**/*.tsx"],
+  "exclude": ["node_modules"]
+}

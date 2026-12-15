@@ -11,6 +11,32 @@ import "@fyjtech/mailhub-ui/styles.css";
 <MailHubWorkspace client={mailHubClient} identityLabel="当前工作空间" />
 ```
 
+统一收件箱的账号选择会把 `connectionId` 传给宿主的 `listThreadPage`（搜索时传给
+`listThreads`），包括加载更多请求。宿主必须把它映射到 API 的 `connection_id`，在服务端过滤，
+不能仅对已分页的一页结果做前端过滤。
+
+草稿编辑器调用 `createDraft` 保存纯文本正文，并展示宿主返回的收件人、主题、修订版本。
+编辑保存后的字段会清除当前发送摘要，必须重新保存。发送按钮只有在返回完整 revision、
+`content_sha256`、`recipient_digest`，且宿主提供 `confirmDraftSend` 时可用：
+
+```tsx
+const mailHubClient = {
+  // ...其他 MailHubUiClient 方法
+  async confirmDraftSend(savedDraft) {
+    // 宿主审批系统签发并绑定当前身份、草稿和发送动作；禁止在浏览器自造引用。
+    return { confirmationRef: await hostApprovalForDraft(savedDraft) };
+  },
+  async sendDraft(input) {
+    // 宿主适配器附加 Idempotency-Key、策略/委托等服务端要求的字段。
+    return submitGovernedDraftSend(input);
+  },
+} satisfies MailHubUiClient;
+```
+
+缺少宿主确认流程时仍可保存草稿，但发送被禁用。按钮成功仅表示发送请求已提交；
+投递结果取决于后续 operation/Provider 状态。Core 继续负责策略、风险、审批引用、
+kill switch 与出站幂等性校验。
+
 不希望复制页面外壳时，可使用同一包提供的 standalone shell。它仍由宿主挂载，
 不会自行创建 router、session 或 `fetch` 客户端：
 
@@ -45,7 +71,7 @@ import { MailHubStandalone } from "@fyjtech/mailhub-ui/standalone";
 
 契约要点：
 
-- 语言包类型为 `MailHubMessages`（53 键），值是纯字符串 + `{placeholder}` 占位符，
+- 语言包类型为 `MailHubMessages`，值是纯字符串 + `{placeholder}` 占位符，
   可直接做成 JSON 语言包，不引入 i18n 运行时依赖；
 - TypeScript 保证**键完整**：漏一个键是编译错误，不会静默回落成中文；
 - `npm run build` 额外强制三道门禁：组件内不得残留硬编码文案（CJK 扫描）、
@@ -60,7 +86,7 @@ import { MailHubStandalone } from "@fyjtech/mailhub-ui/standalone";
 可访问性门禁分两半，缺一不可：
 
 ```bash
-npm test              # 语义半程：jsdom + axe-core + Testing Library（10 用例）
+npm test              # 语义半程：jsdom + axe-core + Testing Library
 npm run test:browser  # 渲染半程：Playwright Chromium（15 用例）
 ```
 
@@ -115,7 +141,7 @@ jsdom 没有布局引擎，对比度、目标尺寸、回流与动效只能在�
 
 安全边界：列表/线程默认只渲染 metadata；正文由 client 的 `getMessageContent` 按需返回纯文本；
 统一收件箱 API 使用 scope-bound cursor，支持未读/重要/附件/项目/候选和账号筛选；组件提供对应筛选按钮、
-搜索回退和加载更多行为；账号标识应由
+账号选择、搜索回退和加载更多行为；账号标识应由
 `account_email`/`provider` 展示，不能只显示内部 connection id。
 候选审核、草稿保存、发送都必须由宿主 client 实现 revision/digest/idempotency/approval 合同。组件
 不会保存 token、credential_ref 或原始 HTML，也不会自行扩大 OAuth scope。宿主的 `/mail` 页面
@@ -130,3 +156,34 @@ jsdom 没有布局引擎，对比度、目标尺寸、回流与动效只能在�
 该包与 MailHub 核心使用 CAPlatform 专有许可（`UNLICENSED`）；不得把包名中的
 `UNLICENSED` 解释为可公开再分发。发布前必须附仓库许可、NOTICE、SBOM、来源台账和批准的
 宿主主题/安全审计证据。
+
+## 本机邮件工作台
+
+本包还提供面向本机 MailHub 的 `ResumeScreeningWorkspace`。它使用同源
+`/api/workspace/*` API 和 HttpOnly 会话 Cookie。左侧支持新对话、清屏、恢复和历史管理。
+右侧提供“邮件”“项目跟踪”和“更多 → 快速整理 / 简历筛选”。发送及转发需要用户明确指令或点击发送。
+筛选只读，保留原邮件位置、主题和分析依据，并展示覆盖缺口。邮箱和 AI 服务凭据放在设置弹窗中。
+
+```tsx
+import { ResumeScreeningWorkspace } from "@fyjtech/mailhub-ui";
+import "@fyjtech/mailhub-ui/styles.css";
+
+<ResumeScreeningWorkspace />
+```
+
+由 MailHub 本机服务提供 HTML 入口 `/workspace`。构建命令会将静态文件输出到
+`local-host/local_host/web_dist`，不使用外部 CDN 或运行时开发服务器：
+
+```bash
+npm run build:app
+```
+
+初次登录令牌只从 URL fragment 读取并立即移除，再提交到本机 `/session` 端点；浏览器不把会话
+令牌或模型密钥保存到本地存储。当前对话使用 `GET/POST /chat`，历史搜索使用 `POST /chat/history`。
+切换和整理对话使用 `POST /chat/manage`，传入当前对话 ID 防止多标签页误操作。筛选邮件通过
+`GET /jobs/{job_id}/messages/{result_id}` 获取，原始邮件由同路径的 `/raw` 下载。
+宿主负责签发一次性启动令牌、设置 HttpOnly 会话 Cookie，并在本机服务端安全保存 AI 服务密钥。
+
+快速整理从 `POST /chat` 启动，整理页传入 `context.mode = "organize"`。响应中的 `organize_id` 对应
+`GET /organize/{id}` 进度与结果、`POST /organize/{id}/cancel` 停止操作。原文使用
+`GET /organize/{id}/messages/{source_id}` 及其 `/raw` 下载地址，服务端核对登录会话、邮箱和结果归属。

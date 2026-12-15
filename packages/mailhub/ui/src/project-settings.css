@@ -1,0 +1,164 @@
+.project-settings {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  color: var(--rs-ink, #19212f);
+  font-size: .875rem;
+}
+
+.project-settings__heading,
+.project-settings__section-heading,
+.project-settings__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.project-settings__heading {
+  justify-content: space-between;
+}
+
+.project-settings h2,
+.project-settings h3,
+.project-settings p {
+  margin: 0;
+}
+
+.project-settings h2 {
+  font-size: 1.125rem;
+}
+
+.project-settings h3 {
+  font-size: .975rem;
+}
+
+.project-settings__section {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--rs-border, #ccd5e1);
+  border-radius: 10px;
+  background: var(--mh-surface);
+}
+
+.project-settings__status {
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--rs-soft, #f0f4fa);
+  color: var(--rs-muted, #556070);
+  font-size: .75rem;
+}
+
+.project-settings__status.is-connected {
+  color: #1a663e;
+  background: #e9f5ec;
+}
+
+.project-settings__hint,
+.project-settings__account span {
+  color: var(--rs-muted, #556070);
+  font-size: .8125rem;
+}
+
+.project-settings__account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  overflow-wrap: anywhere;
+}
+
+.project-settings__form fieldset {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.project-settings__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 8px 12px;
+}
+
+.project-settings__field {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.project-settings__field input,
+.project-settings__field select {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 9px;
+  border: 1px solid var(--rs-border, #ccd5e1);
+  border-radius: 6px;
+  background: var(--mh-surface);
+  color: inherit;
+  font: inherit;
+  font-weight: 400;
+}
+
+.project-settings__field input:read-only {
+  background: var(--rs-soft, #f0f4fa);
+}
+
+.project-settings__check {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  width: fit-content;
+}
+
+.project-settings__check input {
+  width: 1rem;
+  height: 1rem;
+  flex: 0 0 auto;
+  margin: .18rem 0 0;
+  accent-color: var(--rs-accent, #385b89);
+}
+
+.project-settings__details summary {
+  cursor: pointer;
+  color: var(--rs-accent-text, #385b89);
+  font-weight: 600;
+}
+
+.project-settings__details[open] .project-settings__grid,
+.project-settings__details[open] .project-settings__hint {
+  margin-top: 8px;
+}
+
+.project-settings__confirmation {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: 6px;
+  background: var(--rs-soft, #f0f4fa);
+  overflow-wrap: anywhere;
+}
+
+.project-settings .resume-screening__button {
+  min-height: 36px;
+  padding: 5px 10px;
+  font-size: .875rem;
+}
+
+.project-settings :is(input, select, summary):focus-visible {
+  outline: 2px solid var(--rs-focus, #385b89);
+  outline-offset: 2px;
+}
+
+.project-settings .project-settings__error {
+  color: #9b2626;
+  font-weight: 600;
+}

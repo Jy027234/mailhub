@@ -37,6 +37,8 @@ export interface MailHubMessages {
   searchLabel: string;
   searchPlaceholder: string;
   searchAction: string;
+  accountFilterLabel: string;
+  allAccounts: string;
   filtersLabel: string;
   filterAll: string;
   filterUnread: string;
@@ -56,6 +58,23 @@ export interface MailHubMessages {
   loadMore: string;
   contentPlaceholder: string;
   selectThread: string;
+  newDraft: string;
+  replyDraft: string;
+  draftEditorLabel: string;
+  draftNotice: string;
+  closeDraft: string;
+  draftAccount: string;
+  chooseAccount: string;
+  draftTo: string;
+  draftCc: string;
+  draftSubject: string;
+  draftBody: string;
+  draftRevision: string;
+  saveDraft: string;
+  draftSaved: string;
+  hostConfirmationRequired: string;
+  requestSend: string;
+  sendQueued: string;
   unnamedCandidate: string;
   rejectReason: string;
   reject: string;
@@ -109,6 +128,8 @@ export const zhCN: MailHubMessages = {
   searchLabel: "搜索邮件",
   searchPlaceholder: "搜索主题或发件人",
   searchAction: "搜索",
+  accountFilterLabel: "邮箱账号",
+  allAccounts: "全部账号",
   filtersLabel: "邮件筛选",
   filterAll: "全部",
   filterUnread: "未读",
@@ -127,6 +148,23 @@ export const zhCN: MailHubMessages = {
   loadMore: "加载更多",
   contentPlaceholder: "正文按需读取。",
   selectThread: "选择线程查看 metadata；正文不会自动展开。",
+  newDraft: "新建草稿",
+  replyDraft: "回复草稿",
+  draftEditorLabel: "草稿编辑器",
+  draftNotice: "保存后请核对收件人、主题和修订版本。发送需由宿主完成确认，并由服务端执行策略与风险检查。",
+  closeDraft: "关闭编辑器",
+  draftAccount: "发件账号",
+  chooseAccount: "选择发件账号",
+  draftTo: "收件人",
+  draftCc: "抄送",
+  draftSubject: "主题",
+  draftBody: "正文",
+  draftRevision: "草稿修订版本",
+  saveDraft: "保存草稿",
+  draftSaved: "草稿已保存，请核对发送摘要。",
+  hostConfirmationRequired: "宿主尚未提供发送确认流程；可保存草稿，暂不能提交发送。",
+  requestSend: "确认并提交发送",
+  sendQueued: "发送请求已提交；实际投递结果请查看操作状态。",
   unnamedCandidate: "未命名候选",
   rejectReason: "宿主审核拒绝",
   reject: "驳回",
@@ -165,6 +203,8 @@ export const enUS: MailHubMessages = {
   searchLabel: "Search mail",
   searchPlaceholder: "Search subject or sender",
   searchAction: "Search",
+  accountFilterLabel: "Mail account",
+  allAccounts: "All accounts",
   filtersLabel: "Mail filters",
   filterAll: "All",
   filterUnread: "Unread",
@@ -183,6 +223,23 @@ export const enUS: MailHubMessages = {
   loadMore: "Load more",
   contentPlaceholder: "Bodies are fetched on demand.",
   selectThread: "Select a thread to read metadata; bodies never expand automatically.",
+  newDraft: "New draft",
+  replyDraft: "Reply draft",
+  draftEditorLabel: "Draft editor",
+  draftNotice: "Review recipients, subject and revision after saving. The host must confirm sending, and the server applies policy and risk checks.",
+  closeDraft: "Close editor",
+  draftAccount: "From account",
+  chooseAccount: "Choose an account",
+  draftTo: "Recipients",
+  draftCc: "Cc",
+  draftSubject: "Subject",
+  draftBody: "Body",
+  draftRevision: "Draft revision",
+  saveDraft: "Save draft",
+  draftSaved: "Draft saved. Review the send summary.",
+  hostConfirmationRequired: "The host has not provided a send confirmation flow. You can save drafts but cannot submit them for sending.",
+  requestSend: "Confirm and submit send",
+  sendQueued: "Send request submitted. Check the operation status for delivery outcome.",
   unnamedCandidate: "Untitled candidate",
   rejectReason: "Rejected by host review",
   reject: "Reject",

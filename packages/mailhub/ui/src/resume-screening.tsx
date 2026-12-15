@@ -1,0 +1,1697 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {AssistantPanel,usePersonal,type AssistantRequest} from "./assistant-panel.js";
+import { OrganizePanel, sortPrompts, type GetOrganization, type Organization } from "./organize-panel.js";
+import { ConversationHistory, ConversationTools, WorkspaceNavigation, type ChatSnapshot, type Conversation, type SearchHistory, type ThreadCommand, type WorkspaceView } from "./workspace-chat.js";
+import type { TrackerTab } from "./discovery-report.js";
+import { ProjectPanel, type Period, type ProjectRequest } from "./project-panel.js";
+import { EmailBody } from "./email-body.js";
+import { OutboxPanel } from "./outbox-panel.js";
+import { WorkspaceAppearanceProvider, WorkspaceAppearanceSettings } from "./workspace-appearance.js";
+
+export type ResumeScreeningJobStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "partial"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+export type ResumeScreeningGatewayStatus = "ready" | "unavailable" | "unconfigured" | "unknown";
+
+export interface ResumeScreeningAccount {
+  email_address: string | null;
+  connected: boolean;
+}
+
+export interface ResumeScreeningGateway {
+  status: ResumeScreeningGatewayStatus;
+  model?: string | null;
+  base_url?: string | null;
+  code?: string | null;
+}
+
+export interface ResumeScreeningStatus {
+  assistant_available?: boolean;
+  account: ResumeScreeningAccount;
+  gateway: ResumeScreeningGateway;
+  active_job_id: string | null;
+  folders?: Array<{ name: string; folder_ref: string }>;
+}
+
+export interface ResumeScreeningCriteria {
+  residence: string;
+  salary_min: number;
+  salary_max: number;
+  skill: "成本核算";
+  folders: string[];
+}
+
+export interface ResumeScreeningCoverage {
+  folder: string;
+  reported_total: number;
+  visible_count: number;
+  read_count: number;
+  complete: boolean;
+  gaps: string[];
+}
+
+export interface ResumeScreeningResult {
+  id: string;
+  source: {
+    folder: string;
+    uid: string | number;
+    date: string;
+    subject: string;
+  };
+  name: string;
+  residence: string;
+  residence_evidence?: string;
+  salary_evidence: string;
+  cost_evidence: string;
+  group: string;
+  followup: string;
+  notes: string[];
+  status: "reviewed" | "needs_review" | "error";
+}
+
+export interface ResumeScreeningJob {
+  id: string;
+  status: ResumeScreeningJobStatus;
+  created_at: string;
+  criteria: ResumeScreeningCriteria;
+  progress: {
+    stage: string;
+    scanned: number;
+    total: number | null;
+    processed: number;
+    candidates: number;
+  };
+  coverage: ResumeScreeningCoverage[];
+  results: ResumeScreeningResult[];
+  error_code: string | null;
+}
+
+export interface ResumeScreeningChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  created_at: string;
+  job_id?: string;
+  organize_id?: string;
+  outbox_id?: string;
+}
+
+export interface OutboxItem {
+  id: string;
+  subject: string;
+  status: "pending" | "sending" | "sent" | "failed" | "unknown";
+  source_result_id: string | null;
+  message_id: string | null;
+  error_code: string | null;
+  sent_copy_status: "pending" | "saved" | "failed" | "unknown";
+}
+
+export interface OutboxRecord {
+  id: string;
+  kind: "compose" | "forward";
+  status: "draft" | "sending" | "sent" | "partial" | "failed" | "unknown";
+  revision: number;
+  created_at: string;
+  updated_at: string;
+  sender: string;
+  to: string[];
+  subject: string;
+  body_text: string;
+  source_job_id: string | null;
+  source_result_ids: string[];
+  error_code: string | null;
+  items: OutboxItem[];
+}
+
+export interface ResumeScreeningChatContext {
+  mode?: "organize";
+  organize_id?: string;
+  project_code?: string;
+  outbox_id?: string;
+  job_id?: string;
+}
+
+export interface ResumeScreeningChatResponse {
+  conversation?: Conversation;
+  project_code?: string | null;
+  project_tab?: TrackerTab;
+  period?: Period;
+  messages: ResumeScreeningChatMessage[];
+  job: ResumeScreeningJob | null;
+  view?: WorkspaceView;
+  frontdesk?: string;
+  organize_id?: string;
+  outbox?: OutboxRecord | null;
+}
+
+export interface ResumeScreeningAttachment {
+  name: string;
+  mime: string;
+  text: string;
+  status: string;
+}
+
+export interface ResumeScreeningFullMessage {
+  subject: string;
+  sender: string;
+  to: string | string[];
+  date: string;
+  body_text: string;
+  body_html?: string | null;
+  inline_images?: Record<string, string>;
+  attachments: ResumeScreeningAttachment[];
+  issues: Array<string | { code: string; message?: string }>;
+  truncated: boolean;
+}
+
+export interface ResumeScreeningClient {
+  projects?: ProjectRequest;
+  createSession(token: string): Promise<void>;
+  getStatus(): Promise<ResumeScreeningStatus>;
+  connectMailbox(input: { email_address: string; authorization_code: string }): Promise<unknown>;
+  configureGateway(input: { base_url: string; model: string; api_key: string }): Promise<unknown>;
+  checkGateway(): Promise<unknown>;
+  listJobs(): Promise<{ items: ResumeScreeningJob[] }>;
+  getJob(id: string): Promise<ResumeScreeningJob>;
+  cancelJob(id: string): Promise<ResumeScreeningJob>;
+  retryJob(id: string): Promise<ResumeScreeningJob>;
+  getChat(): Promise<ChatSnapshot>;
+  history?: SearchHistory;
+  organize?: GetOrganization;
+  assistant?: AssistantRequest;
+  manageChat?(command: ThreadCommand & { current: string; keep_empty: boolean }): Promise<ChatSnapshot>;
+  sendChat(input: { message: string; context?: ResumeScreeningChatContext; conversation_id?: string }): Promise<ResumeScreeningChatResponse>;
+  listOutbox(): Promise<{ items: OutboxRecord[] }>;
+  getOutbox(id: string): Promise<OutboxRecord>;
+  updateOutbox(id: string, input: { revision: number; to: string[]; subject: string; body_text: string }): Promise<OutboxRecord>;
+  sendOutbox(id: string, input: { revision: number }): Promise<OutboxRecord>;
+  getFullMessage(jobId: string, resultId: string): Promise<ResumeScreeningFullMessage>;
+}
+
+class ResumeScreeningRequestError extends Error {
+  constructor(readonly status: number, readonly code: string | null = null) {
+    super(status === 401 ? "unauthorized" : code ?? "request_failed");
+    this.name = "ResumeScreeningRequestError";
+  }
+}
+
+/** Same-origin API adapter. Secrets are submitted only in request bodies and are never retained here. */
+export const resumeScreeningApi: ResumeScreeningClient = {
+  assistant: body=>request("/api/workspace/assistant",body?{method:"POST",body}:{}),
+  organize: (id, cancel) => request<Organization>("/api/workspace/organize/"+encodeURIComponent(id)+(cancel?"/cancel":""),cancel?{method:"POST"}:{}),
+  projects: (path, options) => request("/api/workspace/projects" + path, options),
+  async createSession(token) {
+    await request("/api/workspace/session", { method: "POST", body: { token } });
+  },
+  getStatus: () => request<ResumeScreeningStatus>("/api/workspace/status"),
+  connectMailbox: (input) => request("/api/workspace/connect", { method: "POST", body: input }),
+  configureGateway: (input) => request("/api/workspace/gateway", { method: "POST", body: input }),
+  checkGateway: () => request("/api/workspace/gateway/check", { method: "POST" }),
+  listJobs: () => request<{ items: ResumeScreeningJob[] }>("/api/workspace/jobs"),
+  getJob: (id) => request<ResumeScreeningJob>(`/api/workspace/jobs/${encodeURIComponent(id)}`),
+  cancelJob: (id) => request<ResumeScreeningJob>(`/api/workspace/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  retryJob: (id) => request<ResumeScreeningJob>(`/api/workspace/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" }),
+  getChat: () => request<ChatSnapshot>("/api/workspace/chat"),
+  history: query => request<{items:Conversation[]}>("/api/workspace/chat/history", {method:"POST",body:{query}}),
+  manageChat: input => request<ChatSnapshot>("/api/workspace/chat/manage", {method:"POST",body:input}),
+  sendChat: (input) => request<ResumeScreeningChatResponse>("/api/workspace/chat", { method: "POST", body: input }),
+  listOutbox: () => request<{ items: OutboxRecord[] }>("/api/workspace/outbox"),
+  getOutbox: (id) => request<OutboxRecord>(`/api/workspace/outbox/${encodeURIComponent(id)}`),
+  updateOutbox: (id, input) => request<OutboxRecord>(`/api/workspace/outbox/${encodeURIComponent(id)}`, { method: "PATCH", body: input }),
+  sendOutbox: (id, input) => request<OutboxRecord>(`/api/workspace/outbox/${encodeURIComponent(id)}/send`, { method: "POST", body: input }),
+  getFullMessage: (jobId, resultId) => request<ResumeScreeningFullMessage>(messagePath(jobId,resultId)),
+};
+
+async function request<T = unknown>(
+  path: string,
+  options: { method?: string; body?: unknown } = {},
+): Promise<T> {
+  const response = await fetch(path, {
+    method: options.method ?? "GET",
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: options.body === undefined ? { Accept: "application/json" } : {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+  });
+  if (response.status === 401) throw new ResumeScreeningRequestError(response.status);
+  if (!response.ok) {
+    let code: string | null = null;
+    try {
+      const payload: unknown = await response.json();
+      if (payload && typeof payload === "object" && "code" in payload && typeof payload.code === "string") code = payload.code;
+    } catch {
+      // The interface returns a safe generic error below; response bodies are never rendered directly.
+    }
+    throw new ResumeScreeningRequestError(response.status, code);
+  }
+  if (response.status === 204) return undefined as T;
+  return await response.json() as T;
+}
+
+const RESULT_GROUPS = [
+  "优先沟通",
+  "薪资需要协商",
+  "成本经验待确认",
+  "薪资或工作形式待确认",
+  "居住区待确认",
+  "薪资高于预算",
+  "现居地与条件不同",
+  "其他邮件",
+  "读取或分析待重试",
+] as const;
+const RESULT_GROUP_ORDER = new Map<string, number>(RESULT_GROUPS.map((group, index) => [group, index]));
+const RESULTS_PER_PAGE = 20;
+
+const ACTIVE_STATUSES = new Set<ResumeScreeningJobStatus>(["queued", "running"]);
+
+export interface ResumeScreeningWorkspaceProps {
+  client?: ResumeScreeningClient;
+  className?: string;
+}
+
+export function ResumeScreeningWorkspace(props: ResumeScreeningWorkspaceProps) {
+  return <WorkspaceAppearanceProvider><WorkspaceContent {...props} /></WorkspaceAppearanceProvider>;
+}
+
+function WorkspaceContent({ client = resumeScreeningApi, className = "" }: ResumeScreeningWorkspaceProps) {
+  const [sessionState, setSessionState] = useState<"loading" | "ready" | "unauthenticated" | "failed">("loading");
+  const [status, setStatus] = useState<ResumeScreeningStatus | null>(null);
+  const [jobs, setJobs] = useState<ResumeScreeningJob[]>([]);
+  const [selectedJob, setSelectedJob] = useState<ResumeScreeningJob | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [pageError, setPageError] = useState("");
+  const [actionNotice, setActionNotice] = useState("");
+  const [chatMessages, setChatMessages] = useState<ResumeScreeningChatMessage[]>([]);
+  const [outboxRecords, setOutboxRecords] = useState<OutboxRecord[]>([]);
+  const [selectedOutbox, setSelectedOutbox] = useState<OutboxRecord | null>(null);
+  const [outboxLoading, setOutboxLoading] = useState(true);
+  const [outboxError, setOutboxError] = useState("");
+  const [assistantTab,setAssistantTab]=useState(0);
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>("screening");
+  const [organizationId,setOrganizationId]=useState("");
+  const [organizationNotice,setOrganizationNotice]=useState<{id:string;text:string}>();
+  const [projectCode, setProjectCode] = useState("");
+  const [period, setPeriod] = useState<Period>("week");
+  const [projectRefresh, refreshProjects] = useState(0);
+  const [requestedTab, requestTab] = useState<TrackerTab | undefined>(() => {
+    const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+    const tab = params?.get("tab");
+    return tab === "calendar" || tab === "tasks" ? tab : undefined;
+  });
+  const [chatDraft, setChatDraft] = useState("");
+  const [thread,setThread] = useState<Conversation>();
+  const [showHistory,setShowHistory] = useState(false);
+  const [awayFromEnd,setAwayFromEnd] = useState(false);
+  const drafts = useRef(new Map<string,string>());
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const results = useRef<HTMLElement>(null);
+  const showHistoryError = useCallback((e:unknown)=>{
+    if (isUnauthorized(e)) setSessionState("unauthenticated");
+  },[]);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [readingExpanded, setReadingExpanded] = useState(false);
+  const [emailView, setEmailView] = useState<{ jobId: string; resultId: string; state: "loading" | "ready" | "failed"; message?: ResumeScreeningFullMessage } | null>(null);
+  const [mailAddress, setMailAddress] = useState("");
+  const [authorizationCode, setAuthorizationCode] = useState("");
+  const [gatewayBaseUrl, setGatewayBaseUrl] = useState("");
+  const [gatewayModel, setGatewayModel] = useState("");
+  const [gatewayApiKey, setGatewayApiKey] = useState("");
+  const [query, setQuery] = useState("");
+  const [groupFilter, setGroupFilter] = useState("全部分组");
+  const [resultPage, setResultPage] = useState(1);
+  const chatLog = useRef<HTMLDivElement>(null);
+  const beforeReading = useRef<number | null>(null);
+  const jobRequest = useRef(0);
+  const bootRequest = useRef(0);
+  const emailRequest = useRef(0);
+  const outboxListRequest = useRef(0);
+  const outboxSelectionRequest = useRef(0);
+  const workspaceViewInitialized = useRef(false);
+  const focusReport = !!client.projects && typeof window !== "undefined"
+    && new URLSearchParams(window.location.search).get("report") === "projects";
+
+  const refreshOutboxList = useCallback(async () => {
+    const requestId = ++outboxListRequest.current;
+    setOutboxLoading(true);
+    try {
+      const response = await client.listOutbox();
+      if (requestId !== outboxListRequest.current) return;
+      const ordered = [...response.items].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+      setOutboxRecords(ordered);
+      setOutboxError("");
+    } catch (error) {
+      if (requestId !== outboxListRequest.current) return;
+      if (isUnauthorized(error)) setSessionState("unauthenticated");
+      setOutboxError("暂时无法读取邮件记录。页面保留最近一次已确认的信息，请稍后刷新。");
+    } finally {
+      if (requestId === outboxListRequest.current) setOutboxLoading(false);
+    }
+  }, [client]);
+
+  const syncOutboxRecord = useCallback((record: OutboxRecord) => {
+    setSelectedOutbox(record);
+    setOutboxRecords((current) => replaceOutboxRecord(current, record));
+  }, []);
+
+  const refreshDashboard = async (preferredJobId?: string | null): Promise<ResumeScreeningStatus | null> => {
+    const requestId = ++bootRequest.current;
+    setPageError("");
+    try {
+      const [nextStatus, jobsResponse, chatResponse, outboxResult] = await Promise.all([
+        client.getStatus(),
+        client.listJobs(),
+        client.getChat(),
+        client.listOutbox().then((value) => ({ ok: true as const, value })).catch((error: unknown) => ({ ok: false as const, error })),
+      ]);
+      if (requestId !== bootRequest.current) return null;
+      const orderedJobs = [...jobsResponse.items].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+      setStatus(nextStatus);
+      setJobs(orderedJobs);
+      setChatMessages(chatResponse.messages);
+      setThread(chatResponse.conversation);
+      if (thread && thread.id!==chatResponse.conversation?.id) {
+        setShowHistory(false);
+        setChatDraft("");
+        drafts.current.clear();
+        workspaceViewInitialized.current = false;
+        setSelectedOutbox(null);
+      }
+      const orderedOutbox = outboxResult.ok
+        ? [...outboxResult.value.items].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+        : outboxRecords;
+      if (outboxResult.ok) {
+        setOutboxRecords(orderedOutbox);
+        setOutboxError("");
+      } else {
+        if (isUnauthorized(outboxResult.error)) setSessionState("unauthenticated");
+        setOutboxError("暂时无法读取邮件记录。页面保留最近一次已确认的信息，请稍后刷新。");
+      }
+      setOutboxLoading(false);
+      setGatewayBaseUrl(nextStatus.gateway.base_url ?? "");
+      setGatewayModel(nextStatus.gateway.model ?? "");
+      setSessionState("ready");
+      if (!workspaceViewInitialized.current) {
+        workspaceViewInitialized.current = true;
+        const initialView = focusReport ? "projects" : chatResponse.view ?? (outboxResult.ok ? (orderedOutbox.length ? "outbox" : "screening") : "outbox");
+        setWorkspaceView(initialView);
+        setOrganizationId(chatResponse.organize_id ?? "");
+        if (initialView==="projects" && !focusReport) {
+          setProjectCode(chatResponse.project_code ?? "");
+          requestTab(chatResponse.project_tab);
+          setPeriod(chatResponse.period ?? "week");
+        }
+        if (initialView === "outbox") {
+          const requestedId = chatResponse.outbox_id ?? (chatResponse.conversation?.isolated ? null : orderedOutbox[0]?.id);
+          if (requestedId) {
+            const cachedRecord = orderedOutbox.find((record) => record.id === requestedId);
+            if (cachedRecord) setSelectedOutbox(cachedRecord);
+            else {
+              try {
+                const record = await client.getOutbox(requestedId);
+                if (requestId !== bootRequest.current) return null;
+                setSelectedOutbox(record);
+                setOutboxRecords((current) => replaceOutboxRecord(current, record));
+              } catch (error) {
+                if (requestId !== bootRequest.current) return null;
+                if (isUnauthorized(error)) setSessionState("unauthenticated");
+                setOutboxError("无法读取最近一封邮件。请刷新邮件记录后重试。");
+              }
+            }
+          }
+        }
+      }
+      const linkedJobId = orderedJobs.find(job => job.id === chatResponse.job_id)?.id;
+      const selectedId = preferredJobId ?? (chatResponse.view==="organize" ? null : linkedJobId ?? (chatResponse.conversation?.isolated ? null : nextStatus.active_job_id ?? orderedJobs[0]?.id));
+      if (!selectedId) {
+        setSelectedJob(null);
+        return nextStatus;
+      }
+      const nextJob = await client.getJob(selectedId);
+      if (requestId !== bootRequest.current) return null;
+      setSelectedJob(nextJob);
+      return nextStatus;
+    } catch (error) {
+      if (requestId !== bootRequest.current) return null;
+      if (isUnauthorized(error)) {
+        setSessionState("unauthenticated");
+        setStatus(null);
+        return null;
+      }
+      setSessionState("failed");
+      setPageError("暂时无法连接邮件服务。请确认 MailHub 本地服务正在运行，然后重试。");
+      return null;
+    }
+  };
+
+  const loadFullMessage = async (jobId: string, resultId: string) => {
+    const requestId = ++emailRequest.current;
+    setEmailView({ jobId, resultId, state: "loading" });
+    try {
+      const project = jobId.startsWith("project:") ? jobId.slice(8) : "";
+      const message = project && client.projects
+        ? await client.projects<ResumeScreeningFullMessage>("/" + encodeURIComponent(project) + "/sources/" + encodeURIComponent(resultId))
+        : await client.getFullMessage(jobId, resultId);
+      if (requestId === emailRequest.current) setEmailView({ jobId, resultId, state: "ready", message });
+    } catch (error) {
+      if (requestId !== emailRequest.current) return;
+      if (isUnauthorized(error)) setSessionState("unauthenticated");
+      setEmailView({ jobId, resultId, state: "failed" });
+    }
+  };
+
+  const syncEmailViewFromLocation = () => {
+    const params = new URLSearchParams(window.location.search);
+    const jobId = params.get("email_job");
+    const resultId = params.get("email_result");
+    if (jobId && resultId) {
+      if (jobId.startsWith("organize:") && client.organize) {
+        setWorkspaceView("organize");
+        setOrganizationId(jobId.slice(9));
+      } else if (jobId.startsWith("project:") && client.projects) {
+        setWorkspaceView("projects");
+        if (jobId !== "project:discovery") setProjectCode(jobId.slice(8));
+      }
+      void loadFullMessage(jobId, resultId);
+    }
+    else {
+      emailRequest.current += 1;
+      setEmailView(null);
+    }
+  };
+
+  const openFullMessage = (jobId: string, resultId: string) => {
+    beforeReading.current = results.current?.scrollTop ?? 0;
+    const params = new URLSearchParams(window.location.search);
+    params.set("email_job", jobId);
+    params.set("email_result", resultId);
+    window.history.pushState({ resumeEmail: true }, "", `${window.location.pathname}?${params.toString()}`);
+    if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+    void loadFullMessage(jobId, resultId);
+  };
+
+  const clearFullMessage = () => {
+    beforeReading.current = null;
+    emailRequest.current += 1;
+    const params = new URLSearchParams(window.location.search);
+    params.delete("email_job");
+    params.delete("email_result");
+    const queryString = params.toString();
+    window.history.replaceState(null, "", `${window.location.pathname}${queryString ? `?${queryString}` : ""}`);
+    setEmailView(null);
+    setReadingExpanded(false);
+  };
+
+  const closeFullMessage = () => {
+    setReadingExpanded(false);
+    if (window.history.state && typeof window.history.state === "object" && "resumeEmail" in window.history.state) {
+      window.history.back();
+    } else {
+      const params = new URLSearchParams(window.location.search);
+      params.delete("email_job");
+      params.delete("email_result");
+      const queryString = params.toString();
+      window.history.replaceState(null, "", `${window.location.pathname}${queryString ? `?${queryString}` : ""}`);
+      setEmailView(null);
+    }
+  };
+
+  useEffect(() => {
+    let alive = true;
+    const token = readSessionTokenFromFragment();
+    if (token) removeFragmentFromAddressBar();
+    void (async () => {
+      if (token) {
+        try {
+          await client.createSession(token);
+        } catch (error) {
+          if (!alive) return;
+          setSessionState(isUnauthorized(error) ? "unauthenticated" : "failed");
+          setPageError(isUnauthorized(error) ? "登录链接已失效，请从 MailHub 本地启动器重新打开工作台。" : "暂时无法建立本机登录状态，请稍后重试。");
+          return;
+        }
+      }
+      if (alive) {
+        const initialEmailJob = new URLSearchParams(window.location.search).get("email_job");
+        const nextStatus = await refreshDashboard(initialEmailJob?.startsWith("project:") || initialEmailJob?.startsWith("organize:") ? null : initialEmailJob);
+        if (alive && nextStatus) syncEmailViewFromLocation();
+      }
+    })();
+    return () => {
+      alive = false;
+      bootRequest.current += 1;
+    };
+    // The supplied client is a host singleton; reinitializing on each render would repeat the login exchange.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client]);
+
+  useEffect(() => {
+    const handlePopState = () => syncEmailViewFromLocation();
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [client]);
+
+  useEffect(() => {
+    if (!settingsOpen) return undefined;
+    const dialog = document.querySelector<HTMLElement>(".resume-screening__settings-dialog");
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusable = () => Array.from(dialog?.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), summary, [href]") ?? [])
+      .filter((element) => !element.closest("details:not([open])"));
+    const closeButton = dialog?.querySelector<HTMLElement>(".resume-screening__icon-button");
+    closeButton?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSettingsOpen(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const items = focusable();
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      previouslyFocused?.focus();
+    };
+  }, [settingsOpen]);
+
+  const jumpToLatest = () => {
+    const log = chatLog.current;
+    if (log) log.scrollTop = log.scrollHeight;
+    setAwayFromEnd(false);
+  };
+  useEffect(jumpToLatest, [chatMessages, chatLoading, showHistory, sessionState]);
+  useEffect(()=>{
+    if (results.current) results.current.scrollTop=0;
+  },[workspaceView,thread?.id,organizationId]);
+  const readingMail = !!emailView;
+  useEffect(() => {
+    if (results.current && beforeReading.current !== null) {
+      results.current.scrollTop = readingMail ? 0 : beforeReading.current;
+      if (!readingMail) beforeReading.current = null;
+    }
+  }, [readingMail]);
+  useEffect(() => { setResultPage(1); }, [selectedJob?.id, groupFilter, query]);
+
+  useEffect(() => {
+    const job = selectedJob;
+    if (!job || !ACTIVE_STATUSES.has(job.status)) return undefined;
+    let alive = true;
+    const timer = window.setInterval(() => {
+      void client.getJob(job.id).then((nextJob) => {
+        if (alive) {
+          setSelectedJob(nextJob);
+          setJobs((current) => replaceJob(current, nextJob));
+          setActionNotice("");
+          if (!ACTIVE_STATUSES.has(nextJob.status)) {
+            void client.getStatus().then(setStatus).catch((error: unknown) => {
+              if (alive && isUnauthorized(error)) setSessionState("unauthenticated");
+            });
+          }
+        }
+      }).catch((error: unknown) => {
+        if (!alive) return;
+        if (isUnauthorized(error)) setSessionState("unauthenticated");
+        else setActionNotice("暂时无法更新筛选进度；页面保留最近一次已确认的状态。");
+      });
+    }, 1_500);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [client, selectedJob?.id, selectedJob?.status]);
+
+  const visibleResults = useMemo(() => {
+    const normalizedQuery = query.trim().toLocaleLowerCase("zh-CN");
+    return (selectedJob?.results ?? []).filter((result) => {
+      if (groupFilter !== "全部分组" && result.group !== groupFilter) return false;
+      if (!normalizedQuery) return true;
+      return [result.name, result.residence, result.group, result.source.subject, result.salary_evidence, result.cost_evidence]
+        .some((value) => value.toLocaleLowerCase("zh-CN").includes(normalizedQuery));
+    });
+  }, [groupFilter, query, selectedJob]);
+  const orderedResults = useMemo(() => visibleResults
+    .map((result, index) => ({ result, index }))
+    .sort((a, b) => (RESULT_GROUP_ORDER.get(a.result.group) ?? RESULT_GROUPS.length) - (RESULT_GROUP_ORDER.get(b.result.group) ?? RESULT_GROUPS.length) || a.index - b.index)
+    .map(({ result }) => result), [visibleResults]);
+
+  const selectJob = async (id: string) => {
+    const requestId = ++jobRequest.current;
+    setActionNotice("");
+    try {
+      const nextJob = await client.getJob(id);
+      if (requestId === jobRequest.current) {
+        setSelectedJob(nextJob);
+        setWorkspaceView("screening");
+        clearFullMessage();
+      }
+    } catch (error) {
+      if (requestId === jobRequest.current) {
+        if (isUnauthorized(error)) setSessionState("unauthenticated");
+        else setActionNotice("无法读取这次筛选记录，请刷新后重试。");
+      }
+    }
+  };
+
+  const selectOutbox = async (id: string) => {
+    const requestId = ++outboxSelectionRequest.current;
+    clearFullMessage();
+    setWorkspaceView("outbox");
+    setSelectedOutbox(null);
+    setOutboxLoading(true);
+    setOutboxError("");
+    try {
+      const nextRecord = await client.getOutbox(id);
+      if (requestId !== outboxSelectionRequest.current) return;
+      syncOutboxRecord(nextRecord);
+    } catch (error) {
+      if (requestId !== outboxSelectionRequest.current) return;
+      if (isUnauthorized(error)) setSessionState("unauthenticated");
+      setOutboxError("无法读取这封邮件。请刷新记录后重试。");
+    } finally {
+      if (requestId === outboxSelectionRequest.current) setOutboxLoading(false);
+    }
+  };
+
+  const handleOutboxUnauthorized = useCallback(() => setSessionState("unauthenticated"), []);
+
+  const submitMailbox = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setBusy(true);
+    setPageError("");
+    setActionNotice("");
+    try {
+      await client.connectMailbox({ email_address: mailAddress.trim(), authorization_code: authorizationCode.trim() });
+      setAuthorizationCode("");
+      setMailAddress("");
+      const nextStatus = await refreshDashboard(selectedJob?.id);
+      setActionNotice(nextStatus?.account.connected ? "邮箱连接已更新。" : "邮箱连接请求已提交，但暂时无法确认连接状态。请刷新工作台后核对。");
+    } catch (error) {
+      setAuthorizationCode("");
+      showActionError(error, setActionNotice, setSessionState, "邮箱未能连接。请检查邮箱地址和授权码后重试。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitGateway = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setBusy(true);
+    setActionNotice("");
+    try {
+      await client.configureGateway({
+        base_url: gatewayBaseUrl.trim(),
+        model: gatewayModel.trim(),
+        api_key: gatewayApiKey,
+      });
+      setGatewayApiKey("");
+      try {
+        const check = await client.checkGateway();
+        const nextStatus = await refreshDashboard(selectedJob?.id);
+        setActionNotice(nextStatus?.gateway.status === "ready" || gatewayResponseReady(check)
+          ? "AI 服务配置已保存并通过连接检查。"
+          : "AI 服务配置已保存，但连接检查未通过。请检查地址、模型和密钥后重试。");
+      } catch (error) {
+        await refreshDashboard(selectedJob?.id);
+        showActionError(error, setActionNotice, setSessionState, "配置已保存，但连接检查未通过。请检查地址、模型和密钥后重试。");
+      }
+    } catch (error) {
+      setGatewayApiKey("");
+      showActionError(error, setActionNotice, setSessionState, "AI 服务配置未能保存。请检查填写内容后重试。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const checkSavedGateway = async () => {
+    if (hasActiveJob) return;
+    setBusy(true);
+    setActionNotice("");
+    try {
+      const check = await client.checkGateway();
+      const nextStatus = await refreshDashboard(selectedJob?.id);
+      setActionNotice(nextStatus?.gateway.status === "ready" || gatewayResponseReady(check)
+        ? "AI 服务连接检查已通过。"
+        : "AI 服务仍未就绪。请检查本机 AI 服务配置后重试。");
+    } catch (error) {
+      showActionError(error, setActionNotice, setSessionState, "连接检查未通过。请检查本机 AI 服务配置后重试。");
+      await refreshDashboard(selectedJob?.id);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  function focusComposer() {
+    requestAnimationFrame(()=>composer.current?.focus({preventScroll:true}));
+  }
+
+  function closeHistory() {
+    setShowHistory(false);
+    focusComposer();
+  }
+
+  const manageConversation = async (command:ThreadCommand): Promise<boolean> => {
+    if (!thread || !client.manageChat || busy) return false;
+    setBusy(true);
+    setActionNotice("");
+    try {
+      const next = await client.manageChat({...command, current:thread.id, keep_empty:!!chatDraft.trim()});
+      if (!next.conversation) throw new Error("chat_unavailable");
+      const changed = thread.id !== next.conversation.id;
+      if (changed) {
+        if (chatDraft && command.action!=="delete") drafts.current.set(thread.id,chatDraft);
+        else drafts.current.delete(thread.id);
+        setChatDraft(drafts.current.get(next.conversation.id) ?? "");
+      }
+      if (command.action==="delete" && command.target) drafts.current.delete(command.target);
+      setThread(next.conversation);
+      setChatMessages(next.messages);
+      if (changed || command.action==="open" || command.action==="view") {
+        ++jobRequest.current;
+        ++outboxSelectionRequest.current;
+        setOutboxLoading(false);
+        setOutboxError("");
+        clearFullMessage();
+        setQuery("");
+        setGroupFilter("全部分组");
+        setSelectedJob(null);
+        setSelectedOutbox(null);
+        const view = next.view ?? command.view ?? workspaceView;
+        setWorkspaceView(view);
+        setOrganizationId(next.organize_id ?? "");
+        setProjectCode(next.project_code ?? "");
+        requestTab(next.project_tab);
+        setPeriod(next.period ?? "week");
+        if (view==="projects") refreshProjects(n=>n+1);
+        if (view==="screening") {
+          const id=next.job_id ?? (command.action==="view" ? jobs[0]?.id : undefined);
+          if (id) await selectJob(id);
+        }
+        if (view==="outbox" && next.outbox_id) await selectOutbox(next.outbox_id);
+      }
+      if (["view","new","clear","open"].includes(command.action)) closeHistory();
+      return true;
+    } catch (error) {
+      showActionError(error,setActionNotice,setSessionState,"未能更新对话，请检查本机服务后重试。");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  function switchView(view: WorkspaceView) {
+    if (view!==workspaceView && client.manageChat && thread) {
+      void manageConversation({action:"view",view});
+    } else {
+      setShowHistory(false);
+      clearFullMessage();
+      setWorkspaceView(view);
+    }
+  }
+
+  const sendScreeningRequest = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const message = chatDraft.trim();
+    if (!message || busy) return;
+    setBusy(true);
+    setChatLoading(true);
+    setActionNotice("");
+    try {
+      const context: ResumeScreeningChatContext | undefined = workspaceView === "organize"
+        ? {mode:"organize", ...(organizationId ? {organize_id:organizationId} : {})}
+        : workspaceView === "outbox" && selectedOutbox
+        ? { outbox_id: selectedOutbox.id }
+        : workspaceView === "screening" && selectedJob
+          ? { job_id: selectedJob.id }
+          : workspaceView === "projects" && projectCode ? {project_code: projectCode} : undefined;
+      const response = await client.sendChat({ message, ...(context ? { context } : {}), ...(thread ? {conversation_id:thread.id} : {}) });
+      if (response.conversation) setThread(response.conversation);
+      setChatMessages(response.messages);
+      setChatDraft("");
+      if (response.job || response.outbox || response.view) clearFullMessage();
+      if (response.job) {
+        setSelectedJob(response.job);
+        setJobs((current) => replaceJob(current, response.job!));
+        setWorkspaceView("screening");
+      }
+      const latestOutboxMessage = [...response.messages].reverse().find((item) => item.outbox_id);
+      if (response.view==="assistant") {
+        setAssistantTab(response.frontdesk==="memory"||response.frontdesk==="learn_style"?1:response.frontdesk==="reminders"?2:response.frontdesk==="references"?3:0);
+        setWorkspaceView("assistant");
+      } else if (response.view==="organize" && response.organize_id) {
+        setWorkspaceView("organize");
+        setOrganizationId(response.organize_id);
+      } else if (response.view === "projects" && client.projects) {
+        requestTab(response.project_tab ?? (response.project_code ? "dedicated" : undefined));
+        setProjectCode(response.project_code ?? "");
+        setPeriod(response.period ?? "week");
+        setWorkspaceView("projects");
+        refreshProjects(n => n+1);
+      } else if (response.outbox) {
+        syncOutboxRecord(response.outbox);
+        setWorkspaceView("outbox");
+        void refreshOutboxList();
+      } else if (response.view === "outbox" || (!response.view && !response.job && latestOutboxMessage?.outbox_id)) {
+        setWorkspaceView("outbox");
+        const targetId = latestOutboxMessage?.outbox_id ?? context?.outbox_id;
+        if (targetId) void selectOutbox(targetId);
+        else void refreshOutboxList();
+      } else if (response.view === "screening") {
+        setWorkspaceView("screening");
+      }
+    } catch (error) {
+      showActionError(error, setActionNotice, setSessionState, "这条消息未能处理。请稍后重试；输入内容仍保留在对话框中。");
+    } finally {
+      setBusy(false);
+      setChatLoading(false);
+    }
+  };
+
+  const cancelScreening = async () => {
+    if (!selectedJob) return;
+    setBusy(true);
+    setActionNotice("");
+    try {
+      const job = await client.cancelJob(selectedJob.id);
+      setSelectedJob(job);
+      setJobs((current) => replaceJob(current, job));
+      setActionNotice("已请求停止当前筛选。");
+    } catch (error) {
+      showActionError(error, setActionNotice, setSessionState, "未能停止当前筛选，请刷新任务状态后重试。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const retryScreening = async () => {
+    if (!selectedJob) return;
+    setBusy(true);
+    setActionNotice("");
+    try {
+      const job = await client.retryJob(selectedJob.id);
+      setSelectedJob(job);
+      setJobs((current) => replaceJob(current, job));
+    } catch (error) {
+      showActionError(error, setActionNotice, setSessionState, "未能重新执行筛选。请检查邮箱和 AI 服务状态后再试。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const retryAfterLogin = () => {
+    setSessionState("loading");
+    setPageError("");
+    void refreshDashboard();
+  };
+
+  const assistantApi=status?.assistant_available===false?undefined:client.assistant;
+  const personal=usePersonal(assistantApi,sessionState==="ready"&&status?.account?.connected?status.account.email_address??"":"",chatMessages);
+  const reminderCount=personal.data&&!personal.data.muted?personal.data.reminders.filter(r=>!r.dismissed).length:0;
+  const assistantMode=workspaceView==="assistant"&&!!assistantApi;
+  if (sessionState === "loading") {
+    return <ScreeningLoading className={className} />;
+  }
+
+  if (sessionState === "unauthenticated") {
+    return <ScreeningAccessState className={className} onRetry={retryAfterLogin} />;
+  }
+
+  if (sessionState === "failed" && !status) {
+    return <ScreeningServiceFailure className={className} message={pageError} onRetry={retryAfterLogin} />;
+  }
+
+  const currentStatus = selectedJob?.status;
+  const canCancel = currentStatus !== undefined && ACTIVE_STATUSES.has(currentStatus) && selectedJob?.progress.stage !== "正在取消" && !busy;
+  const canRetry = selectedJob !== null && ["failed", "cancelled", "interrupted", "partial"].includes(selectedJob.status) && !busy;
+  const hasCoverageWarning = (selectedJob?.coverage ?? []).some((item) => !item.complete || item.gaps.length > 0 || item.visible_count < item.reported_total);
+  const hasActiveJob = Boolean(status?.active_job_id) || Boolean(selectedJob && ACTIVE_STATUSES.has(selectedJob.status));
+  const account = status?.account;
+  const gateway = status?.gateway;
+  const organizing = workspaceView === "organize" && !!client.organize;
+  const projectMode = workspaceView === "projects" && !!client.projects;
+  const projects = projectMode && client.projects ? (
+    <ProjectPanel api={client.projects} code={projectCode} period={period} onCode={setProjectCode} onPeriod={setPeriod}
+      focusReport={focusReport} requestedTab={requestedTab} onSource={(code, id) => openFullMessage("project:" + code, id)}
+      onUnauthorized={handleOutboxUnauthorized} onGateway={() => setSettingsOpen(true)}
+      model={gateway?.status === "unconfigured" ? "" : gateway?.model ?? ""} refreshKey={projectRefresh}/>
+  ) : null;
+  const configured = projectMode || (account?.connected === true && gateway?.status === "ready");
+  const canSend = configured && !busy;
+
+  return (
+    <main className={"resume-screening resume-screening--workspace " + (focusReport ? "is-discovery " : "") + (emailView && readingExpanded ? "is-reading-expanded " : "") + className} aria-label="MailHub 邮件工作台">
+      <header className="resume-screening__topbar">
+        <a className="resume-screening__brand" href="/workspace" aria-label="MailHub 工作台首页">
+          <span className="resume-screening__brand-mark" aria-hidden="true"><i /><i /><i /><i /></span>
+          <span>MailHub</span>
+        </a>
+        <h1 className="resume-screening__workspace-title">邮件工作台</h1>
+        <div className="resume-screening__topbar-right">
+          {!projectMode && <span className={"resume-screening__account-pill " + (account?.connected ? "is-connected" : "is-disconnected")}>
+            <span aria-hidden="true" />
+            {account?.connected ? account.email_address : "邮箱未连接"}
+          </span>}
+          {!focusReport&&assistantApi&&account?.connected&&<button type="button" className="fd-entry" disabled={busy} aria-pressed={assistantMode} onClick={()=>{setAssistantTab(!assistantMode&&reminderCount?2:0); switchView("assistant")}}>我的助理{!!reminderCount&&<> <b aria-label={reminderCount+" 条提醒"}>{reminderCount}</b></>}</button>}
+          {focusReport && <a className="resume-screening__link-button" href="/workspace/">返回工作台</a>}
+          <button className="resume-screening__button resume-screening__button--secondary" type="button" onClick={() => { setActionNotice(""); setSettingsOpen(true); }}>
+            设置
+          </button>
+        </div>
+      </header>
+
+      {pageError ? <div className="resume-screening__alert" role="alert">{pageError}</div> : null}
+      {actionNotice && !settingsOpen ? <p className="resume-screening__notice" role="status">{actionNotice}</p> : null}
+
+      <div className="resume-screening__conversation-layout">
+        {!focusReport && <section className="resume-screening__panel resume-screening__chat" aria-labelledby="resume-screening-chat-heading">
+          {showHistory && thread && client.history ? <ConversationHistory active={thread.id} busy={busy}
+            search={client.history} manage={manageConversation} close={closeHistory} onError={showHistoryError}/> : <>
+          <div className="resume-screening__chat-heading">
+            <div><h2 id="resume-screening-chat-heading">{personal.data&&gateway?.status==="ready"?"Frontdesk":client.projects ? "工作台对话" : "邮件与简历对话"}</h2></div>
+            <span className={"resume-screening__chat-readiness " + (configured ? "ready" : "warning")}>
+              {assistantMode&&configured?(personal.data?.temporary?"记忆已停用":"个人助理"):organizing && configured ? "只读整理" : projectMode ? "项目查询" : hasActiveJob && workspaceView === "screening" ? "筛选进行中" : configured ? "可以开始" : "需要完成设置"}
+            </span>
+          </div>
+
+          {thread && client.manageChat && client.history && <>
+            <ConversationTools thread={thread} view={workspaceView} busy={busy} manage={manageConversation} showHistory={()=>setShowHistory(true)}/>
+            {thread.count>0 && !thread.hidden && <div className="thread-active" title={thread.title}>{thread.title}</div>}
+          </>}
+          <div ref={chatLog} className="resume-screening__chat-history" role="log" aria-label={client.projects ? "工作台对话记录" : "邮件与简历对话记录"} aria-live="polite"
+            onScroll={e=>{const el=e.currentTarget;setAwayFromEnd(el.scrollHeight-el.scrollTop-el.clientHeight>120);}}>
+            {thread?.hidden ? <div className="thread-restore">
+              <p>已清屏，仍会沿用本次对话的上下文。</p>
+              <button type="button" disabled={busy} onClick={()=>void manageConversation({action:"reveal"})}>显示之前的 {thread.hidden} 条消息</button>
+            </div> : null}
+            {!chatMessages.length && !thread?.hidden ? (
+              <div className="resume-screening__chat-welcome">
+                <span className="resume-screening__chat-mark" aria-hidden="true">✦</span>
+                <h3>{assistantMode?"今天想先处理什么？":organizing?"快速整理邮件":projectMode?"想了解哪些项目？":workspaceView==="outbox"?"想处理哪封邮件？":"你想找什么样的人选？"}</h3>
+                <p>{assistantMode?"询问项目职责、近期提醒，或告诉我你的工作偏好。":organizing?"选择示例或直接输入要求。":projectMode?"查看进展、待办或项目日历。":workspaceView==="outbox"?"描述收件人和内容，先生成一封可编辑的草稿。":"说出岗位和技能要求，筛选结果会在右侧分组显示。"}</p>
+                {(assistantMode?[["我的职责","我在各项目中负责什么？哪些还需要核实？"],["近期重点","最近我该优先跟进哪些事项？"]]:organizing ? sortPrompts : projectMode ? [["项目周报","汇总本周的项目进展，生成周报"],["项目待办","查看项目待办"]] :
+                  workspaceView==="outbox" ? [["撰写邮件","帮我起草一封询问交付进度的邮件"],["邮件状态",selectedOutbox?"查看当前邮件的发送情况":"查看最近一封邮件的发送情况"]] :
+                  [["筛选示例","筛选居住在浦东新区，月薪7000–9000元，有成本核算经验的会计简历"]]
+                ).map(([label,text])=><button key={label} type="button" className="resume-screening__prompt-example"
+                    disabled={busy || !!chatDraft.trim()} onClick={()=>{setChatDraft(text);focusComposer();}}>
+                  <span>{label}</span><strong>{text}</strong><span aria-hidden="true">→</span>
+                </button>)}
+              </div>
+            ) : chatMessages.map((message) => (
+              <article className={"resume-screening__chat-message " + message.role} key={message.id}>
+                <span className="resume-screening__chat-role">{message.role === "user" ? "你" : "MailHub"}</span>
+                <p>{message.organize_id && message.organize_id===organizationNotice?.id ? organizationNotice.text : message.content}</p>
+                <time dateTime={message.created_at}>{formatDate(message.created_at)}</time>
+                {message.job_id ? <button type="button" className="resume-screening__link-button" onClick={() => void selectJob(message.job_id!)}>查看这轮结果</button> : null}
+                {message.organize_id && client.organize && <button type="button" className="resume-screening__link-button"
+                  onClick={()=>{clearFullMessage();setWorkspaceView("organize");setOrganizationId(message.organize_id!);}}>查看这轮整理</button>}
+                {message.outbox_id ? <button type="button" className="resume-screening__link-button" onClick={() => void selectOutbox(message.outbox_id!)}>查看邮件</button> : null}
+              </article>
+            ))}
+            {chatLoading ? <div className="resume-screening__chat-pending" role="status"><span className="resume-screening__spinner" aria-hidden="true" />正在处理请求…</div> : null}
+          </div>
+
+          {awayFromEnd && <button type="button" className="thread-jump" onClick={jumpToLatest}>↓ 回到最新消息</button>}
+          {!projectMode && (!account?.connected || gateway?.status !== "ready") ? (
+            <div className="resume-screening__chat-setup-hint">
+              <span>{!account?.connected ? "连接邮箱" : "配置 AI 服务"}后即可处理邮件和简历请求。</span>
+              <button type="button" className="resume-screening__link-button" onClick={() => { setActionNotice(""); setSettingsOpen(true); }}>打开设置</button>
+            </div>
+          ) : hasActiveJob && workspaceView === "screening" ? (
+            <p className="resume-screening__chat-setup-hint" role="status">当前筛选正在运行。你仍可在对话中处理邮件；筛选进度可在右侧查看。</p>
+          ) : null}
+
+          <form className="resume-screening__composer" onSubmit={(event) => void sendScreeningRequest(event)}>
+            <label htmlFor="resume-screening-chat-input">消息<small aria-hidden="true">Ctrl + Enter 发送</small></label>
+            <textarea
+              ref={composer}
+              onKeyDown={e=>{
+                if (e.key==="Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing && !e.repeat) {
+                  e.preventDefault();
+                  if (canSend && chatDraft.trim()) e.currentTarget.form?.requestSubmit();
+                }
+              }}
+              id="resume-screening-chat-input"
+              value={chatDraft}
+              onChange={(event) => setChatDraft(event.target.value)}
+              placeholder={assistantMode?"告诉我你的职责，或询问最近需要跟进的事…":organizing ? "例如，找出本周需要我回复的邮件，按客户分组…" : projectMode ? "询问项目进展、风险或到期事项…" : workspaceView==="screening" ? "描述岗位、技能和工作地点…" : "描述你想撰写、转发或查找的邮件…"}
+              rows={3}
+              maxLength={2000}
+              readOnly={busy}
+            />
+            <div className="resume-screening__composer-footer">
+              <span>{assistantMode?"记忆建议经你确认后生效":organizing ? "只读整理，不发送或移动邮件" : projectMode ? "自动跟踪仅更新本机记录" : "草稿仅在你明确发送后寄出"}</span>
+              <button className="resume-screening__button resume-screening__button--primary" type="submit" disabled={!canSend || !chatDraft.trim()}>
+                {chatLoading ? "正在处理…" : "发送消息"}
+              </button>
+            </div>
+          </form>
+          </>}
+        </section>}
+
+        <section ref={results} className="resume-screening__results-column" aria-label="邮件与简历工作区">
+          {!focusReport && <WorkspaceNavigation view={workspaceView} projects={!!client.projects} organize={!!client.organize} busy={busy} go={switchView}/>}
+          {assistantMode&&<div hidden={!!emailView}><AssistantPanel key={String(personal.data?.scope)+assistantTab} initialTab={assistantTab} model={personal} open={id=>openFullMessage("project:discovery",id)}/></div>}
+          {projectMode && <div hidden={!!emailView}>{projects}</div>}
+          {organizing && client.organize && <div hidden={!!emailView}>
+            <OrganizePanel key={organizationId} id={organizationId} load={client.organize} hasDraft={!!chatDraft.trim()||busy}
+              onError={showHistoryError} onProgress={setOrganizationNotice} reuse={text=>{setChatDraft(text);closeHistory();}}
+              open={id=>openFullMessage("organize:"+organizationId,id)}/>
+          </div>}
+          {emailView ? (
+            <EmailDetailView fromAssistant={assistantMode}
+              className={className}
+              view={emailView}
+              expanded={readingExpanded}
+              onToggleExpanded={() => setReadingExpanded(!readingExpanded)}
+              onBack={closeFullMessage}
+              onRetry={() => void loadFullMessage(emailView.jobId, emailView.resultId)}
+            />
+          ) : projectMode || organizing || assistantMode ? null : workspaceView === "outbox" ? (
+            <OutboxPanel
+              records={outboxRecords}
+              record={selectedOutbox}
+              loading={outboxLoading}
+              error={outboxError}
+              client={client}
+              onSelect={(id) => void selectOutbox(id)}
+              onRecordChange={syncOutboxRecord}
+              onRefreshList={refreshOutboxList}
+              onOpenMessage={openFullMessage}
+              onUnauthorized={handleOutboxUnauthorized}
+            />
+          ) : selectedJob ? (
+            <JobPanel
+              job={selectedJob}
+              jobs={jobs}
+              availableFolders={status?.folders ?? []}
+              orderedResults={orderedResults}
+              page={resultPage}
+              onPageChange={setResultPage}
+              query={query}
+              groupFilter={groupFilter}
+              busy={busy}
+              canCancel={canCancel}
+              canRetry={canRetry}
+              coverageWarning={hasCoverageWarning}
+              onSelect={selectJob}
+              onQueryChange={setQuery}
+              onGroupChange={setGroupFilter}
+              onCancel={() => void cancelScreening()}
+              onRetry={() => void retryScreening()}
+              onOpenMessage={openFullMessage}
+            />
+          ) : (
+            <section className="resume-screening__panel resume-screening__results-empty" aria-labelledby="resume-screening-results-empty-heading">
+              <div className="resume-screening__first-run-art" aria-hidden="true"><span>✦</span><i /><i /><i /></div>
+              <p className="resume-screening__eyebrow">筛选结果</p>
+              <h2 id="resume-screening-results-empty-heading">{jobs.length ? "开始新的简历筛选" : "结果会显示在这里"}</h2>
+              <p>{jobs.length ? "可以在对话中提出新要求，也可以继续查看已有的筛选结果。" : "发送筛选请求后，这里会显示进度、邮件覆盖情况和结果汇总。"}</p>
+              {jobs.length ? <button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={() => void selectJob(jobs[0].id)} disabled={busy}>查看最近一次筛选</button> : null}
+            </section>
+          )}
+        </section>
+      </div>
+
+      {settingsOpen ? (
+        <SettingsDialog
+          account={account ?? { connected: false, email_address: null }}
+          gateway={gateway ?? { status: "unknown" }}
+          busy={busy}
+          hasActiveJob={hasActiveJob}
+          mailAddress={mailAddress}
+          authorizationCode={authorizationCode}
+          gatewayBaseUrl={gatewayBaseUrl}
+          gatewayModel={gatewayModel}
+          gatewayApiKey={gatewayApiKey}
+          notice={actionNotice}
+          onClose={() => setSettingsOpen(false)}
+          onMailAddressChange={setMailAddress}
+          onAuthorizationCodeChange={setAuthorizationCode}
+          onGatewayBaseUrlChange={setGatewayBaseUrl}
+          onGatewayModelChange={setGatewayModel}
+          onGatewayApiKeyChange={setGatewayApiKey}
+          onMailboxSubmit={(event) => void submitMailbox(event)}
+          onGatewaySubmit={(event) => void submitGateway(event)}
+          onCheckGateway={() => void checkSavedGateway()}
+        />
+      ) : null}
+    </main>
+  );
+}
+function SettingsDialog(props: {
+  account: ResumeScreeningAccount;
+  gateway: ResumeScreeningGateway;
+  busy: boolean;
+  hasActiveJob: boolean;
+  mailAddress: string;
+  authorizationCode: string;
+  gatewayBaseUrl: string;
+  gatewayModel: string;
+  gatewayApiKey: string;
+  notice: string;
+  onClose: () => void;
+  onMailAddressChange: (value: string) => void;
+  onAuthorizationCodeChange: (value: string) => void;
+  onGatewayBaseUrlChange: (value: string) => void;
+  onGatewayModelChange: (value: string) => void;
+  onGatewayApiKeyChange: (value: string) => void;
+  onMailboxSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  onGatewaySubmit: (event: FormEvent<HTMLFormElement>) => void;
+  onCheckGateway: () => void;
+}) {
+  return (
+    <div className="resume-screening__modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) props.onClose(); }}>
+      <section className="resume-screening__settings-dialog" role="dialog" aria-modal="true" aria-labelledby="resume-screening-settings-heading" tabIndex={-1}>
+        <div className="resume-screening__settings-heading">
+          <div><h2 id="resume-screening-settings-heading">工作台设置</h2></div>
+          <button type="button" className="resume-screening__icon-button" onClick={props.onClose} aria-label="关闭设置">×</button>
+        </div>
+        {props.notice ? <p className="resume-screening__notice" role="status">{props.notice}</p> : null}
+
+        <section className="resume-screening__settings-section" aria-labelledby="resume-screening-mail-settings-heading">
+          <div className="resume-screening__settings-section-head"><div><h3 id="resume-screening-mail-settings-heading">邮箱连接</h3><p>用于读取收件邮件和处理你明确发送的邮件</p></div><StatusDot state={props.account.connected ? "ready" : "missing"} label={props.account.connected ? "已连接" : "未连接"} /></div>
+          {props.account.connected ? <p className="resume-screening__connected-summary">{props.account.email_address}</p> : <p className="resume-screening__setup-hint">使用邮箱服务商生成的 IMAP 客户端授权码。</p>}
+          <details className="resume-screening__disclosure" open={!props.account.connected}>
+            <summary>{props.account.connected ? "更换邮箱连接" : "连接邮箱"}</summary>
+            <form onSubmit={props.onMailboxSubmit} className="resume-screening__form-stack">
+              <label>邮箱地址
+                <input type="email" autoComplete="email" maxLength={254} required disabled={props.busy || props.hasActiveJob} value={props.mailAddress} onChange={(event) => props.onMailAddressChange(event.target.value)} placeholder="name@example.com" />
+              </label>
+              <label>IMAP 客户端授权码
+                <input type="password" autoComplete="off" maxLength={512} required disabled={props.busy || props.hasActiveJob} value={props.authorizationCode} onChange={(event) => props.onAuthorizationCodeChange(event.target.value)} aria-describedby="resume-screening-auth-help" />
+              </label>
+              <p id="resume-screening-auth-help" className="resume-screening__field-help">请勿填写邮箱登录密码。授权码仅在提交时发送，完成后会从页面清除。</p>
+              <button className="resume-screening__button resume-screening__button--secondary" type="submit" disabled={props.busy || props.hasActiveJob || !props.mailAddress.trim() || !props.authorizationCode.trim()}>{props.busy ? "正在连接…" : "保存邮箱连接"}</button>
+            </form>
+          </details>
+        </section>
+        <section className="resume-screening__settings-section" aria-labelledby="resume-screening-ai-settings-heading">
+          <div className="resume-screening__settings-section-head"><div><h3 id="resume-screening-ai-settings-heading">AI 服务</h3><p>用于项目分析、对话和简历筛选</p></div><StatusDot state={props.gateway.status === "ready" ? "ready" : props.gateway.status === "unavailable" ? "warning" : "missing"} label={gatewayLabel(props.gateway.status)} /></div>
+          {props.gateway.status === "ready" ? <p className="resume-screening__connected-summary">{props.gateway.model || "模型已配置"}{props.gateway.base_url ? " · " + props.gateway.base_url : ""} · 密钥保存在本机服务中</p> : <p className="resume-screening__setup-hint">连接 AI 服务后即可处理邮件和简历请求。</p>}
+          <details className="resume-screening__disclosure" open={props.gateway.status !== "ready"}>
+            <summary>{props.gateway.status === "ready" ? "修改 AI 服务配置" : "配置 AI 服务"}</summary>
+            <form onSubmit={props.onGatewaySubmit} className="resume-screening__form-stack">
+              <label>服务地址
+                <input type="url" required maxLength={1000} disabled={props.busy || props.hasActiveJob} value={props.gatewayBaseUrl} onChange={(event) => props.onGatewayBaseUrlChange(event.target.value)} placeholder="https://api.example.com/v1" />
+              </label>
+              <label>模型名称
+                <input type="text" required maxLength={200} disabled={props.busy || props.hasActiveJob} value={props.gatewayModel} onChange={(event) => props.onGatewayModelChange(event.target.value)} placeholder="模型名称" />
+              </label>
+              <label>API 密钥
+                <input type="password" autoComplete="new-password" maxLength={2000} required disabled={props.busy || props.hasActiveJob} value={props.gatewayApiKey} onChange={(event) => props.onGatewayApiKeyChange(event.target.value)} placeholder="输入新密钥" />
+              </label>
+              <p className="resume-screening__field-help">密钥仅在提交时发送；保存后会从页面清除。</p>
+              <button className="resume-screening__button resume-screening__button--secondary" type="submit" disabled={props.busy || props.hasActiveJob || !props.gatewayBaseUrl.trim() || !props.gatewayModel.trim() || !props.gatewayApiKey}>{props.busy ? "正在检查…" : "保存并检查连接"}</button>
+              {props.gateway.base_url && props.gateway.model && props.gateway.status !== "unconfigured" ? <button className="resume-screening__link-button" type="button" disabled={props.busy || props.hasActiveJob} onClick={props.onCheckGateway}>检查当前已保存的配置</button> : null}
+              {props.hasActiveJob ? <p className="resume-screening__field-help">筛选任务运行时，连接配置暂不可修改。</p> : null}
+            </form>
+          </details>
+        </section>
+        <WorkspaceAppearanceSettings />
+        <p className="resume-screening__settings-privacy">简历筛选只读取邮件；邮件草稿仅在你明确发送后寄出。</p>
+      </section>
+    </div>
+  );
+}
+
+function EmailDetailView({ className, view, expanded, onToggleExpanded, onBack, onRetry,fromAssistant }: {
+  fromAssistant:boolean;
+  className: string;
+  view: { jobId: string; resultId: string; state: "loading" | "ready" | "failed"; message?: ResumeScreeningFullMessage };
+  expanded: boolean;
+  onToggleExpanded: () => void;
+  onBack: () => void;
+  onRetry: () => void;
+}) {
+  const rawHref = fullMessageRawHref(view.jobId, view.resultId);
+  const fromReport = view.jobId === "project:discovery";
+  const tab = fromReport ? new URLSearchParams(window.location.search).get("tab") : "";
+  const backLabel = fromAssistant?"返回我的助理":view.jobId.startsWith("organize:") ? "返回整理结果" : !fromReport ? "返回工作台" : tab === "calendar" ? "返回日历" : tab === "tasks" ? "返回待办" : "返回项目汇总";
+  if (view.state === "loading") {
+    return <section className={"resume-screening--email-embedded is-loading " + className} aria-busy="true"><section className="resume-screening__state-card"><span className="resume-screening__spinner" aria-hidden="true" /><h2>正在读取完整邮件</h2><p>正在加载邮件正文和附件提取内容。</p><button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={onBack}>{backLabel}</button></section></section>;
+  }
+  if (view.state === "failed" || !view.message) {
+    return <section className={"resume-screening--email-embedded is-failed " + className}><section className="resume-screening__state-card"><h2>无法读取完整邮件</h2><p>邮件正文暂时无法加载。你可以重试，或下载原始邮件继续查看。</p><div className="resume-screening__email-actions"><button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={onBack}>{backLabel}</button><button type="button" className="resume-screening__button resume-screening__button--primary" onClick={onRetry}>重试读取</button><a className="resume-screening__button resume-screening__button--secondary" href={rawHref} download="mailhub-message.eml">下载原始邮件</a></div></section></section>;
+  }
+  const message = view.message;
+  const recipients = Array.isArray(message.to) ? message.to.join("、") : message.to;
+  return (
+    <section className={"resume-screening--email-embedded " + className} aria-label="完整邮件视图">
+      <header className="resume-screening__email-toolbar">
+        <button type="button" className="resume-screening__back-button" onClick={onBack}>{backLabel}</button>
+        {!fromReport && <button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={onToggleExpanded} aria-pressed={expanded}>{expanded ? "恢复双栏" : "展开阅读"}</button>}
+      </header>
+      <article className="resume-screening__email-card">
+        <div className="resume-screening__email-head"><div><p className="resume-screening__eyebrow">原始邮件 · 只读</p><h2>{message.subject || "（无主题）"}</h2></div><a className="resume-screening__button resume-screening__button--secondary" href={rawHref} download="mailhub-message.eml">下载原始邮件 (.eml)</a></div>
+        <dl className="resume-screening__email-meta">
+          <div><dt>发件人</dt><dd>{message.sender || "未提供"}</dd></div>
+          <div><dt>收件人</dt><dd>{recipients || "未提供"}</dd></div>
+          <div><dt>时间</dt><dd>{formatDate(message.date)}</dd></div>
+        </dl>
+        {message.truncated ? <p className="resume-screening__email-warning" role="status">邮件内容未能完整展示，请下载原始邮件查看。</p> : null}
+        {message.issues.length ? <div className="resume-screening__email-warning" role="status"><strong>邮件内容提示</strong><ul>{message.issues.map((issue, index) => <li key={index}>{mailIssueLabel(issue)}</li>)}</ul></div> : null}
+        <EmailBody key={view.jobId + ":" + view.resultId} html={message.body_html} text={message.body_text} inlineImages={message.inline_images} />
+        <section className="resume-screening__email-attachments" aria-labelledby="resume-screening-attachments-heading"><h2 id="resume-screening-attachments-heading">附件内容 <span>{message.attachments.length}</span></h2>
+          {message.attachments.length ? message.attachments.map((attachment, index) => (
+            <article className="resume-screening__attachment" key={index}>
+              <div className="resume-screening__attachment-heading"><div><h3>{attachment.name || "未命名附件"}</h3><p>{attachmentTypeLabel(attachment.mime)}</p></div><span>{attachmentStatusLabel(attachment.status)}</span></div>
+              {attachment.text ? <pre>{attachment.text}</pre> : <p className="resume-screening__attachment-empty">没有可显示的附件提取文本。下载原始邮件以查看附件。</p>}
+            </article>
+          )) : <p className="resume-screening__attachment-empty">这封邮件没有附件。</p>}
+        </section>
+        <div className="resume-screening__email-bottom"><button type="button" className="resume-screening__back-button" onClick={onBack}>← {backLabel}</button><a className="resume-screening__button resume-screening__button--secondary" href={rawHref} download="mailhub-message.eml">下载原始邮件 (.eml)</a></div>
+      </article>
+    </section>
+  );
+}
+
+function messagePath(jobId:string,resultId:string) {
+  const base=jobId.startsWith("organize:") ? "organize/"+encodeURIComponent(jobId.slice(9)) : "jobs/"+encodeURIComponent(jobId);
+  return "/api/workspace/"+base+"/messages/"+encodeURIComponent(resultId);
+}
+
+function fullMessageRawHref(jobId: string, resultId: string): string {
+  if (jobId.startsWith("project:")) return "/api/workspace/projects/" + encodeURIComponent(jobId.slice(8)) + "/sources/" + encodeURIComponent(resultId) + "/raw";
+  return messagePath(jobId,resultId)+"/raw";
+}
+
+function mailIssueLabel(issue: string | { code: string; message?: string }): string {
+  const code = (typeof issue === "string" ? issue : issue.code).toLowerCase();
+  if (code === "screening_html_body_size_limit") return "原始排版内容过大，已切换为纯文字；可下载原始邮件查看。";
+  if (["screening_html_charset_invalid", "screening_html_charset_unknown", "screening_html_decode_replacement"].includes(code)) return "原邮件的文字编码不完整，部分字符可能无法准确显示。";
+  if (code === "screening_html_body_unreadable") return "原始排版无法读取，已提供纯文字内容。";
+  if (code.startsWith("screening_inline_image_")) return "部分内嵌图片无法显示，可下载原始邮件查看。";
+  if (code === "text_truncated_size_limit") return "邮件正文超过展示长度，已截断；请下载原始邮件核对完整内容。";
+  if (code === "needs_ocr") return "附件是扫描件或图片，未提取出可搜索的文字。";
+  if (code === "unsupported") return "部分附件格式暂不支持文字提取。";
+  if (code === "extracted") return "邮件文字内容已提取。";
+  return "部分内容未能转换为文字，可下载原始邮件核对";
+}
+
+function attachmentStatusLabel(status: string): string {
+  const normalized = status.toLowerCase();
+  if (["read", "ready", "available", "success", "completed", "text_extracted", "extracted"].includes(normalized)) return "已提取附件文字";
+  if (normalized === "needs_ocr") return "扫描件或图片，未提取文字";
+  if (normalized === "text_truncated_size_limit") return "附件文字过长，已截断";
+  if (["failed", "error", "unavailable"].includes(normalized)) return "未能提取附件文字";
+  if (["unsupported", "not_supported"].includes(normalized)) return "暂不支持提取文字";
+  return "部分内容未能转换为文字，可下载原始邮件核对";
+}
+
+function attachmentTypeLabel(mime: string): string {
+  const normalized = mime.toLowerCase();
+  if (normalized === "application/pdf") return "PDF 文档";
+  if (normalized === "text/plain") return "文本文件";
+  if (normalized.includes("wordprocessingml") || normalized === "application/msword") return "Word 文档";
+  if (normalized.includes("spreadsheetml") || normalized === "application/vnd.ms-excel") return "Excel 表格";
+  if (normalized.includes("presentationml") || normalized === "application/vnd.ms-powerpoint") return "PowerPoint 演示文稿";
+  if (normalized.startsWith("image/")) return "图片";
+  if (normalized.startsWith("text/")) return "文本文件";
+  return "附件文件";
+}
+
+function JobPanel(props: {
+  job: ResumeScreeningJob;
+  jobs: ResumeScreeningJob[];
+  availableFolders: Array<{ name: string; folder_ref: string }>;
+  orderedResults: ResumeScreeningResult[];
+  page: number;
+  onPageChange: (page: number) => void;
+  query: string;
+  groupFilter: string;
+  busy: boolean;
+  canCancel: boolean;
+  canRetry: boolean;
+  coverageWarning: boolean;
+  onSelect: (id: string) => void;
+  onQueryChange: (value: string) => void;
+  onGroupChange: (value: string) => void;
+  onCancel: () => void;
+  onRetry: () => void;
+  onOpenMessage: (jobId: string, resultId: string) => void;
+}) {
+  const { job } = props;
+  const listTop = useRef<HTMLDivElement>(null);
+  const count = props.orderedResults.length;
+  const pages = Math.ceil(count / RESULTS_PER_PAGE);
+  const page = Math.min(props.page, Math.max(1, pages));
+  const start = (page - 1) * RESULTS_PER_PAGE;
+  const changePage = (next: number) => {
+    props.onPageChange(next);
+    listTop.current?.scrollIntoView?.({block:"start"});
+  };
+  const pagination = pages > 1 && (
+    <div className="screening-pages">
+      <span aria-live="polite">{start + 1}–{Math.min(start + RESULTS_PER_PAGE, count)} / {count} 条</span>
+      <button type="button" disabled={page===1} onClick={()=>changePage(page-1)}>上一页</button>
+      <select aria-label="跳至结果页" value={page} onChange={e=>changePage(Number(e.target.value))}>
+        {Array.from({length:pages}, (_,index)=><option key={index} value={index+1}>第 {index+1} 页</option>)}
+      </select>
+      <button type="button" disabled={page===pages} onClick={()=>changePage(page+1)}>下一页</button>
+    </div>
+  );
+  const total = job.progress.total;
+  const percentage = total && total > 0 ? Math.min(100, Math.round((job.progress.scanned / total) * 100)) : null;
+  const running = ACTIVE_STATUSES.has(job.status);
+  const resultsReady = ["completed", "partial", "failed", "cancelled", "interrupted"].includes(job.status);
+  return (
+    <>
+      <section className="resume-screening__panel resume-screening__job-overview" aria-labelledby="resume-screening-job-heading">
+        <div className="resume-screening__job-head">
+          <div>
+            <p className="resume-screening__eyebrow">本次筛选</p>
+            <h2 id="resume-screening-job-heading">{statusTitle(job.status)}</h2>
+            <p className="resume-screening__job-date">{formatDate(job.created_at)} · {folderListLabel(job.criteria.folders, props.availableFolders)} · 成本核算 · {job.criteria.residence} · ¥{formatAmount(job.criteria.salary_min)}–¥{formatAmount(job.criteria.salary_max)}/月</p>
+          </div>
+          <div className="resume-screening__job-actions">
+            <StatusDot state={job.status === "completed" ? "ready" : job.status === "partial" || job.status === "failed" ? "warning" : job.status === "cancelled" || job.status === "interrupted" ? "muted" : "working"} label={statusLabel(job.status)} />
+            {props.canCancel ? <button className="resume-screening__button resume-screening__button--quiet" type="button" disabled={props.busy} onClick={props.onCancel}>停止筛选</button> : null}
+            {props.canRetry ? <button className="resume-screening__button resume-screening__button--secondary" type="button" disabled={props.busy} onClick={props.onRetry}>重新筛选</button> : null}
+          </div>
+        </div>
+        {running ? (
+          <div className="resume-screening__progress" role="status" aria-live="polite">
+            <div className="resume-screening__progress-top"><strong>{stageLabel(job.progress.stage)}</strong><span>{job.progress.scanned} / {total ?? "…"} 封已扫描</span></div>
+            {percentage === null ? <div className="resume-screening__progress-track is-indeterminate"><span /></div> : <progress className="resume-screening__progress-track" value={job.progress.scanned} max={total ?? 1} aria-label="邮件扫描进度" />}
+            <div className="resume-screening__progress-bottom"><span>已分析 {job.progress.processed} 封</span><span>识别到 {job.progress.candidates} 份简历</span></div>
+          </div>
+        ) : null}
+        {job.status === "failed" ? <div className="resume-screening__job-error" role="alert"><strong>筛选未完成</strong><span>{jobFailureMessage(job.error_code)}</span></div> : null}
+        {job.status === "cancelled" ? <p className="resume-screening__job-state">筛选已停止。已读取的结果仍可查看；重新筛选会新建一轮任务。</p> : null}
+        {job.status === "interrupted" ? <p className="resume-screening__job-state">这次筛选因服务中断而结束。可重新筛选。</p> : null}
+        <div className="resume-screening__metrics" aria-label="筛选汇总">
+          <Metric value={job.progress.scanned} label="扫描邮件" />
+          <Metric value={job.progress.processed} label="已分析" />
+          <Metric value={job.progress.candidates} label="简历邮件" />
+          <Metric value={job.results.length} label="筛选结果" />
+        </div>
+      </section>
+
+      {props.coverageWarning ? <CoverageNotice coverage={job.coverage} availableFolders={props.availableFolders} /> : null}
+
+      <section className="resume-screening__panel resume-screening__results" aria-labelledby="resume-screening-results-heading">
+        <div ref={listTop} className="resume-screening__results-header">
+          <div><p className="resume-screening__eyebrow">工作台内整理</p><h2 id="resume-screening-results-heading">候选结果 <span>{job.results.length}</span></h2></div>
+          {props.jobs.length > 1 ? <label className="resume-screening__history-label">筛选记录
+            <select value={job.id} onChange={(event) => props.onSelect(event.target.value)} aria-label="选择筛选记录">
+              {props.jobs.map((item) => <option key={item.id} value={item.id}>{formatDate(item.created_at)} · {statusLabel(item.status)}</option>)}
+            </select>
+          </label> : null}
+        </div>
+        {job.results.length ? (
+          <div className="resume-screening__filters">
+            <label className="resume-screening__search">搜索结果
+              <span aria-hidden="true">⌕</span><input type="search" value={props.query} onChange={(event) => props.onQueryChange(event.target.value)} placeholder="姓名、邮件主题或证据" />
+            </label>
+            <label className="resume-screening__group-filter">结果分组
+              <select value={props.groupFilter} onChange={(event) => props.onGroupChange(event.target.value)}>
+                <option>全部分组</option>{RESULT_GROUPS.map((group) => <option key={group}>{group}</option>)}
+              </select>
+            </label>
+          </div>
+        ) : null}
+        {pagination}
+        {count ? (
+          <div className="resume-screening__candidate-list">
+            {props.orderedResults.slice(start, start + RESULTS_PER_PAGE).map((result) => <CandidateCard key={result.id} jobId={job.id} result={result} availableFolders={props.availableFolders} onOpenMessage={props.onOpenMessage} />)}
+          </div>
+        ) : job.results.length ? (
+          <div className="resume-screening__empty-results" role="status"><span aria-hidden="true">⌕</span><strong>没有符合条件的结果</strong><p>试试调整搜索文字或分组筛选。</p></div>
+        ) : resultsReady ? (
+          <div className="resume-screening__empty-results" role="status"><span aria-hidden="true">✦</span><strong>{job.status === "completed" ? "这次没有识别到简历邮件" : "当前没有可展示的筛选结果"}</strong><p>{job.status === "completed" ? "可以在对话中补充或调整筛选条件，再发送新的请求。" : "如需继续，可以在对话中重新描述筛选要求。邮件内容不会被修改。"}</p></div>
+        ) : (
+          <div className="resume-screening__waiting-results" role="status"><span className="resume-screening__spinner" aria-hidden="true" /><strong>结果会显示在这里</strong><p>筛选过程中会逐步展示已完成的邮件分析。</p></div>
+        )}
+        {pagination}
+        {job.results.length > 0 && job.status === "partial" ? <p className="resume-screening__partial-note">本次结果存在覆盖缺口或待复核项，请查看上方提示；未完成分析的邮件已单独标记。</p> : null}
+      </section>
+
+      {job.coverage.length ? <CoverageDetails coverage={job.coverage} availableFolders={props.availableFolders} /> : null}
+    </>
+  );
+}
+
+function CandidateCard({ jobId, result, availableFolders, onOpenMessage }: { jobId: string; result: ResumeScreeningResult; availableFolders: Array<{ name: string; folder_ref: string }>; onOpenMessage: (jobId: string, resultId: string) => void }) {
+  const status = result.status === "reviewed" ? "已整理" : result.status === "needs_review" ? "需要复核" : "待重试";
+  const analysisIncomplete = result.status === "error";
+  return (
+    <article className={`resume-screening__candidate ${result.status === "error" ? "is-error" : ""}`}>
+      <div className="resume-screening__candidate-heading">
+        <div className="resume-screening__candidate-avatar" aria-hidden="true">{result.name.trim().charAt(0) || "简"}</div>
+        <div className="resume-screening__candidate-title"><h3>{result.name || "未识别姓名"}</h3><p>{result.residence || (analysisIncomplete ? "尚未完成分析" : "邮件中未识别到现居区域信息")}</p></div>
+        <span className="resume-screening__group-tag">{result.group}</span>
+        <span className={`resume-screening__review-status ${result.status}`}>{status}</span>
+      </div>
+      <div className="resume-screening__evidence-grid">
+        {result.residence_evidence ? <EvidenceBlock label="居住区域依据" value={result.residence_evidence} fallback="" /> : null}
+        <EvidenceBlock label="月薪依据" value={result.salary_evidence} fallback={analysisIncomplete ? "尚未完成分析，暂无法确认月薪信息。" : "邮件中未识别到明确的月薪信息。"} />
+        <EvidenceBlock label="成本核算经验" value={result.cost_evidence} fallback={analysisIncomplete ? "尚未完成分析，暂无法确认成本核算经验。" : "暂未识别到明确的成本核算经历依据。"} />
+      </div>
+      {result.followup ? <p className="resume-screening__followup"><span>建议确认</span>{result.followup}</p> : null}
+      {result.notes.length ? <ul className="resume-screening__notes">{result.notes.map((note, index) => <li key={`${index}:${note}`}>{note}</li>)}</ul> : null}
+      <details className="resume-screening__source">
+        <summary>查看原始邮件依据</summary>
+        <dl>
+          <div><dt>主题</dt><dd>{result.source.subject || "（无主题）"}</dd></div>
+          <div><dt>文件夹 / 邮件编号</dt><dd>{folderDisplayName(result.source.folder, availableFolders)} · {result.source.uid}</dd></div>
+          <div><dt>收到时间</dt><dd>{formatDate(result.source.date)}</dd></div>
+        </dl>
+        <p>以上判断来自邮件中列出的信息；请结合原始邮件人工复核。</p>
+        <button className="resume-screening__button resume-screening__button--secondary" type="button" onClick={() => onOpenMessage(jobId, result.id)}>查看完整邮件</button>
+      </details>
+    </article>
+  );
+}
+
+function EvidenceBlock({ label, value, fallback }: { label: string; value: string; fallback: string }) {
+  return <div className="resume-screening__evidence"><span>{label}</span><p>{value ? displayEvidenceText(value) : fallback}</p></div>;
+}
+
+function displayEvidenceText(value: string): string {
+  return value.replace(/\[(?:年龄|性别)不参与筛选\]/g, "[个人信息已省略]");
+}
+
+function CoverageNotice({ coverage, availableFolders }: { coverage: ResumeScreeningCoverage[]; availableFolders: Array<{ name: string; folder_ref: string }> }) {
+  const incomplete = coverage.filter((item) => !item.complete || item.gaps.length > 0 || item.visible_count < item.reported_total);
+  return (
+    <section className="resume-screening__coverage-warning" role="status" aria-labelledby="resume-screening-coverage-heading">
+      <span className="resume-screening__coverage-icon" aria-hidden="true">!</span>
+      <div><h2 id="resume-screening-coverage-heading">邮件覆盖不完整，结果可能不包含全部简历</h2>
+        <p>{incomplete.map((item) => `${folderDisplayName(item.folder, availableFolders)}：已发现 ${item.visible_count} / ${item.reported_total} 封，已读取 ${item.read_count} 封`).join("；")}</p>
+        {incomplete.some((item) => item.gaps.length > 0) ? <ul>{incomplete.flatMap((item) => item.gaps.map((gap, index) => <li key={`${item.folder}:${index}`}>{folderDisplayName(item.folder, availableFolders)}：{gapLabel(gap)}</li>))}</ul> : null}
+        <p>请先查看覆盖情况，再决定是否依据本次结果跟进。</p>
+      </div>
+    </section>
+  );
+}
+
+function CoverageDetails({ coverage, availableFolders }: { coverage: ResumeScreeningCoverage[]; availableFolders: Array<{ name: string; folder_ref: string }> }) {
+  return (
+    <details className="resume-screening__coverage-details">
+      <summary>查看邮件扫描范围</summary>
+      <div className="resume-screening__coverage-table-wrap" tabIndex={0} aria-label="邮件扫描范围">
+        <table>
+          <thead><tr><th scope="col">文件夹</th><th scope="col">发现邮件</th><th scope="col">已读取</th><th scope="col">覆盖情况</th></tr></thead>
+          <tbody>{coverage.map((item) => {
+            const complete = item.complete && item.gaps.length === 0 && item.visible_count >= item.reported_total;
+            return <tr key={item.folder}><th scope="row">{folderDisplayName(item.folder, availableFolders)}</th><td>{item.visible_count} / {item.reported_total}</td><td>{item.read_count}</td><td>{complete ? "当前可见邮件已覆盖" : item.gaps.length ? gapSummary(item.gaps) : "邮件数量不一致，存在未覆盖邮件"}</td></tr>;
+          })}</tbody>
+        </table>
+      </div>
+    </details>
+  );
+}
+
+function ScreeningLoading({ className }: { className: string }) {
+  return <main className={`resume-screening resume-screening--state ${className}`.trim()} aria-busy="true"><div className="resume-screening__state-card"><span className="resume-screening__spinner" aria-hidden="true" /><h1>正在打开邮件工作台</h1><p>正在确认本机登录状态。</p></div></main>;
+}
+
+function ScreeningAccessState({ className, onRetry }: { className: string; onRetry: () => void }) {
+  return <main className={`resume-screening resume-screening--state ${className}`.trim()}><div className="resume-screening__state-card"><div className="resume-screening__state-icon" aria-hidden="true">↗</div><p className="resume-screening__eyebrow">MAILHUB 本机工作台</p><h1>需要从本机启动器打开</h1><p>当前页面没有有效的登录状态。请回到 MailHub 本地启动器，重新打开邮件工作台。</p><button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={onRetry}>重新检查登录状态</button></div></main>;
+}
+
+function ScreeningServiceFailure({ className, message, onRetry }: { className: string; message: string; onRetry: () => void }) {
+  return <main className={`resume-screening resume-screening--state ${className}`.trim()}><div className="resume-screening__state-card"><div className="resume-screening__state-icon is-warning" aria-hidden="true">!</div><p className="resume-screening__eyebrow">MAILHUB 本机工作台</p><h1>工作台暂时无法连接</h1><p>{message}</p><button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={onRetry}>重新连接</button></div></main>;
+}
+
+function StatusDot({ state, label }: { state: "ready" | "missing" | "warning" | "working" | "muted"; label: string }) {
+  return <span className={`resume-screening__status ${state}`}><i aria-hidden="true" />{label}</span>;
+}
+
+function Metric({ value, label }: { value: number; label: string }) {
+  return <div className="resume-screening__metric"><strong>{formatAmount(value)}</strong><span>{label}</span></div>;
+}
+
+function formatDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value || "时间未提供";
+  return new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(date);
+}
+
+function formatAmount(value: number): string {
+  return new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 }).format(value);
+}
+
+function isUnauthorized(error: unknown): boolean {
+  return error instanceof ResumeScreeningRequestError && error.status === 401;
+}
+
+function gatewayResponseReady(value: unknown): boolean {
+  return value !== null && typeof value === "object" && "status" in value && value.status === "ready";
+}
+
+function showActionError(error: unknown, setNotice: (message: string) => void, setSessionState: (state: "loading" | "ready" | "unauthenticated" | "failed") => void, fallback: string) {
+  if (isUnauthorized(error)) setSessionState("unauthenticated");
+  const code = error instanceof ResumeScreeningRequestError ? error.code : null;
+  if (code === "chat_thread_changed" || code === "chat_thread_not_found") {
+    setNotice("其他页面已切换或修改对话，请先复制未发送的内容，再刷新工作台。");
+    return;
+  }
+  if (code === "organize_busy") {
+    setNotice("已有整理任务正在运行，请先在原对话查看进度或停止整理。");
+    return;
+  }
+  if (code === "chat_busy") {
+    setNotice("当前消息还在处理，完成后再切换对话。");
+    return;
+  }
+  if (code === "gateway_unavailable" || code === "model_unavailable") {
+    setNotice("AI 服务暂不可用。请检查已保存的服务地址、模型和密钥后重试。");
+    return;
+  }
+  if (code?.startsWith("model_gateway_")) {
+    setNotice("AI 服务暂不可用。请检查服务地址、模型和密钥后重试。");
+    return;
+  }
+  if (code === "screening_job_active") {
+    setNotice("当前已有筛选任务运行中，请等待结束或停止当前任务后再发送筛选请求。");
+    return;
+  }
+  if (code === "mailbox_not_connected") {
+    setNotice("请先连接邮箱后再发送筛选请求。");
+    return;
+  }
+  if (code === "folder_not_available") {
+    setNotice("该邮件文件夹当前不可用。请在筛选描述中指定邮箱可见的文件夹，再重试。");
+    return;
+  }
+  if (code === "screening_account_changed") {
+    setNotice("邮箱账号已更换。请核对当前邮箱连接后再发送筛选请求。");
+    return;
+  }
+  if (code === "outbox_busy") {
+    setNotice("邮件正在发送，暂时不能更改邮箱连接。请等待发送结束后重试。");
+    return;
+  }
+  if (code === "request_invalid") {
+    setNotice("提交信息未通过校验。请检查邮箱连接、AI 服务配置和筛选描述后重试。");
+    return;
+  }
+  setNotice(isUnauthorized(error) ? "登录状态已过期。请从 MailHub 本地启动器重新打开工作台。" : fallback);
+}
+
+function replaceJob(current: ResumeScreeningJob[], next: ResumeScreeningJob): ResumeScreeningJob[] {
+  return [next, ...current.filter((item) => item.id !== next.id)].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+}
+
+function replaceOutboxRecord(current: OutboxRecord[], next: OutboxRecord): OutboxRecord[] {
+  return [next, ...current.filter((item) => item.id !== next.id)].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+}
+
+function readSessionTokenFromFragment(): string | null {
+  if (typeof window === "undefined" || !window.location.hash) return null;
+  const fragment = window.location.hash.slice(1);
+  const params = new URLSearchParams(fragment);
+  const token = params.get("token") ?? params.get("login");
+  return token && token.length <= 2000 ? token : null;
+}
+
+function removeFragmentFromAddressBar() {
+  window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+}
+
+function gatewayLabel(value: ResumeScreeningGatewayStatus | undefined): string {
+  if (value === "ready") return "已就绪";
+  if (value === "unavailable") return "暂不可用";
+  if (value === "unconfigured") return "未配置";
+  return "待检查";
+}
+
+function statusLabel(value: ResumeScreeningJobStatus): string {
+  const labels: Record<ResumeScreeningJobStatus, string> = {
+    queued: "等待中", running: "进行中", completed: "已完成", partial: "部分完成", failed: "未完成", cancelled: "已停止", interrupted: "已中断",
+  };
+  return labels[value];
+}
+
+function statusTitle(value: ResumeScreeningJobStatus): string {
+  const titles: Record<ResumeScreeningJobStatus, string> = {
+    queued: "任务已排队", running: "正在筛选简历", completed: "筛选已完成", partial: "筛选部分完成", failed: "筛选未完成", cancelled: "筛选已停止", interrupted: "筛选中断",
+  };
+  return titles[value];
+}
+
+function stageLabel(stage: string): string {
+  if (stage === "正在取消" || stage.toLowerCase() === "cancel_requested") return "正在停止当前任务";
+  const labels: Record<string, string> = {
+    queued: "等待执行", "等待扫描": "等待执行", listing: "读取收件箱", scanning: "扫描邮件", "扫描邮件": "扫描邮件", reading: "读取邮件内容", analyzing: "分析简历", "分析简历": "分析简历", grouping: "整理筛选结果", "识别应聘邮件": "识别应聘邮件", completed: "筛选完成", "筛选完成": "筛选完成", "筛选完成，部分内容待确认": "整理可用结果", "筛选中断，可重试": "筛选中断，可重试",
+  };
+  return labels[stage.toLowerCase()] ?? "筛选进行中";
+}
+
+function folderLabel(folder: string): string {
+  return folder.replace(/^["']|["']$/g, "").toUpperCase() === "INBOX" ? "收件箱" : folder;
+}
+
+function folderNameLabel(name: string): string {
+  return name.toUpperCase() === "INBOX" ? "收件箱" : name;
+}
+
+function folderDisplayName(folderRef: string, availableFolders: Array<{ name: string; folder_ref: string }>): string {
+  const folder = availableFolders.find((item) => item.folder_ref === folderRef);
+  return folder ? folderNameLabel(folder.name) : folderLabel(folderRef);
+}
+
+function folderListLabel(folderRefs: string[], availableFolders: Array<{ name: string; folder_ref: string }>): string {
+  if (!folderRefs.length) return "未选择文件夹";
+  return folderRefs.map((ref) => folderDisplayName(ref, availableFolders)).join("、");
+}
+
+function gapSummary(gaps: string[]): string {
+  return gaps.map(gapLabel).join("；");
+}
+
+function gapLabel(gap: string): string {
+  const code = gap.trim().toLowerCase();
+  if (code === "provider_limit" || code === "message_limit") return "邮件服务返回数量有限，部分邮件可能未扫描。";
+  if (code === "content_unavailable" || code === "read_failed") return "部分邮件内容未能读取。";
+  if (code === "partial_fetch" || code === "page_incomplete") return "邮件列表未完整返回。";
+  if (/^[a-z0-9_]+$/.test(code)) return "部分邮件未能完整覆盖。";
+  return gap;
+}
+
+function jobFailureMessage(code: string | null): string {
+  if (code?.startsWith("model_gateway_") || code === "gateway_unavailable" || code === "model_unavailable") return "AI 服务暂时不可用。请检查 AI 服务配置后重新筛选。";
+  if (code === "mailbox_disconnected" || code === "mailbox_credential_unavailable" || code === "mailbox_not_connected") return "邮箱连接已失效。请重新连接邮箱后再试。";
+  if (code === "folder_not_available") return "指定的邮件文件夹当前不可用。请在筛选描述中使用邮箱可见的文件夹名称。";
+  if (code === "read_failed" || code === "mail_read_failed") return "部分邮件未能读取。请检查邮箱状态后重新筛选。";
+  return "请检查邮箱和 AI 服务状态后重新筛选。已读取的邮件不会被修改。";
+}

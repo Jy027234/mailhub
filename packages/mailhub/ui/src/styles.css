@@ -1,3 +1,6 @@
+@import "./resume-screening.css";
+@import "./workspace-appearance.css";
+
 .mailhub-workspace { --mailhub-border: #dbe3ed; --mailhub-ink: #172033; --mailhub-muted: #627089; --mailhub-accent: #155eef; color: var(--mailhub-ink); font: 14px/1.5 system-ui, sans-serif; }
 .mailhub-workspace *, .mailhub-workspace *::before, .mailhub-workspace *::after { box-sizing: border-box; }
 .mailhub-standalone { --mailhub-border: #dbe3ed; --mailhub-ink: #172033; --mailhub-muted: #627089; --mailhub-accent: #155eef; max-width: 1280px; margin: 0 auto; padding: 24px; color: var(--mailhub-ink); background: #fff; font: 14px/1.5 system-ui, sans-serif; }
@@ -14,15 +17,19 @@
 .mailhub-workspace__eyebrow { color: var(--mailhub-muted); font-size: 11px; font-weight: 700; letter-spacing: .08em; }
 .mailhub-workspace button { border: 1px solid var(--mailhub-border); border-radius: 6px; background: white; color: inherit; cursor: pointer; padding: 7px 10px; }
 .mailhub-workspace button:hover, .mailhub-workspace button[aria-selected="true"] { border-color: var(--mailhub-accent); color: var(--mailhub-accent); }
-.mailhub-workspace button:focus-visible, .mailhub-workspace input:focus-visible { outline: 3px solid color-mix(in srgb, var(--mailhub-accent) 45%, transparent); outline-offset: 2px; }
+.mailhub-workspace button:focus-visible, .mailhub-workspace input:focus-visible, .mailhub-workspace select:focus-visible, .mailhub-workspace textarea:focus-visible { outline: 3px solid color-mix(in srgb, var(--mailhub-accent) 45%, transparent); outline-offset: 2px; }
+.mailhub-workspace button:disabled { cursor: not-allowed; opacity: .6; }
 .mailhub-workspace__alert { margin: 12px 0; padding: 9px 11px; border: 1px solid #f1b4b4; border-radius: 6px; color: #a42828; }
 .mailhub-workspace__tabs { display: flex; gap: 6px; padding: 12px 0; }
 .mailhub-workspace__inbox { display: grid; grid-template-columns: minmax(240px, 340px) minmax(0, 1fr); border: 1px solid var(--mailhub-border); border-radius: 8px; min-height: 440px; overflow: hidden; }
 .mailhub-workspace__inbox aside { border-right: 1px solid var(--mailhub-border); }
+.mailhub-workspace__inbox-tools { display: flex; align-items: end; gap: 8px; padding: 10px; border-bottom: 1px solid var(--mailhub-border); }
+.mailhub-workspace__inbox-tools label { flex: 1; min-width: 0; }
+.mailhub-workspace label { display: grid; gap: 4px; }
 .mailhub-workspace__inbox form { display: flex; gap: 5px; padding: 10px; border-bottom: 1px solid var(--mailhub-border); }
 .mailhub-workspace__filters { display: flex; flex-wrap: wrap; gap: 5px; padding: 8px 10px; border-bottom: 1px solid var(--mailhub-border); }
 .mailhub-workspace__filters button { padding: 4px 7px; font-size: 12px; }
-.mailhub-workspace input { min-width: 0; width: 100%; border: 1px solid var(--mailhub-border); border-radius: 5px; padding: 7px; }
+.mailhub-workspace input, .mailhub-workspace select, .mailhub-workspace textarea { min-width: 0; width: 100%; border: 1px solid var(--mailhub-border); border-radius: 5px; padding: 7px; font: inherit; color: inherit; background: white; }
 .mailhub-workspace__thread { display: grid; gap: 2px; width: 100%; border: 0 !important; border-radius: 0 !important; border-bottom: 1px solid var(--mailhub-border) !important; text-align: left; }
 .mailhub-workspace__thread span, .mailhub-workspace__thread small { overflow: hidden; color: var(--mailhub-muted); text-overflow: ellipsis; white-space: nowrap; }
 .mailhub-workspace__detail { min-width: 0; padding: 18px; }
@@ -39,7 +46,20 @@
 .mailhub-workspace__facts dt { color: var(--mailhub-muted); font-size: 11px; }
 .mailhub-workspace__facts dd { margin: 2px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mailhub-workspace__warning { padding: 7px 9px; border: 1px solid #f1b4b4; border-radius: 5px; color: #a42828 !important; }
+.mailhub-workspace__composer { margin-top: 16px; padding: 16px; border: 1px solid var(--mailhub-border); border-radius: 8px; }
+.mailhub-workspace__composer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mailhub-workspace__composer-head h2, .mailhub-workspace__composer-head h3 { margin: 0; }
+.mailhub-workspace__composer > p { color: var(--mailhub-muted); }
+.mailhub-workspace__composer form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.mailhub-workspace__composer form label:nth-last-of-type(1) { grid-column: 1 / -1; }
+.mailhub-workspace__composer textarea { min-height: 110px; resize: vertical; }
+.mailhub-workspace__composer form button { justify-self: start; }
+.mailhub-workspace__draft-review { margin-top: 12px; padding: 12px; border: 1px solid var(--mailhub-border); border-radius: 6px; }
+.mailhub-workspace__draft-review dl { display: grid; gap: 6px; overflow-wrap: anywhere; }
+.mailhub-workspace__draft-review dt { color: var(--mailhub-muted); }
+.mailhub-workspace__draft-review dd { margin: 0; }
 @media (max-width: 760px) { .mailhub-workspace__inbox { grid-template-columns: 1fr; } .mailhub-workspace__inbox aside { border-right: 0; border-bottom: 1px solid var(--mailhub-border); } }
 @media (max-width: 520px) { .mailhub-workspace__facts { grid-template-columns: 1fr; } }
+@media (max-width: 520px) { .mailhub-workspace__inbox-tools { flex-wrap: wrap; } .mailhub-workspace__composer form { grid-template-columns: 1fr; } }
 @media (max-width: 520px) { .mailhub-standalone { padding: 14px; } .mailhub-standalone__header { flex-direction: column; } }
 @media (prefers-reduced-motion: reduce) { .mailhub-standalone *, .mailhub-workspace * { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; } }

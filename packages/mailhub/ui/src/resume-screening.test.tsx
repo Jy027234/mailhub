@@ -1,0 +1,766 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+
+import {
+  ResumeScreeningWorkspace,
+  type OutboxRecord,
+  type ResumeScreeningChatMessage,
+  type ResumeScreeningClient,
+  type ResumeScreeningFullMessage,
+  type ResumeScreeningJob,
+  type ResumeScreeningStatus,
+} from "./resume-screening.js";
+
+afterEach(() => {
+  cleanup();
+  window.history.replaceState(null, "", "/workspace");
+  window.localStorage.clear();
+});
+
+const readyStatus: ResumeScreeningStatus = {
+  account: { email_address: "recruiting@example.test", connected: true },
+  gateway: { status: "ready", model: "screening-model", base_url: "https://ai.example.test/v1" },
+  active_job_id: null,
+  folders: [
+    { name: "INBOX", folder_ref: '"INBOX"' },
+    { name: "历史简历", folder_ref: "folder-resumes" },
+  ],
+};
+
+const result = {
+  id: "result-1",
+  source: { folder: '"INBOX"', uid: "142", date: "2026-10-21T10:30:00Z", subject: "会计岗位应聘—张女士" },
+  name: "张女士",
+  residence: "上海浦东新区",
+  residence_evidence: "我目前住在上海浦东新区。",
+  salary_evidence: "期望月薪 8,000 元。",
+  cost_evidence: "负责制造业成本核算和月度成本分析。",
+  group: "优先沟通",
+  followup: "确认到岗时间。",
+  notes: [],
+  status: "reviewed" as const,
+};
+
+const chatMessages: ResumeScreeningChatMessage[] = [
+  { id: "chat-1", role: "user", content: "筛选居住在浦东新区的会计简历", created_at: "2026-10-21T09:00:00Z" },
+  { id: "chat-2", role: "assistant", content: "已按要求开始筛选。", created_at: "2026-10-21T09:00:01Z", job_id: "job-1" },
+];
+
+const fullMessage: ResumeScreeningFullMessage = {
+  subject: "会计岗位应聘—张女士",
+  sender: "zhang@example.test",
+  to: "recruiting@example.test",
+  date: "2026-10-21T10:30:00Z",
+  body_text: "您好，我目前住在上海浦东新区。期望月薪 8,000 元。\n曾负责制造业成本核算。\n<img src=x onerror=alert(1)>",
+  attachments: [
+    { name: "简历.txt", mime: "text/plain", text: "张女士\n成本会计", status: "extracted" },
+    { name: "证书扫描件.pdf", mime: "application/pdf", text: "", status: "needs_ocr" },
+  ],
+  issues: ["needs_ocr", "unknown_parser_code"],
+  truncated: false,
+};
+
+function makeJob(overrides: Partial<ResumeScreeningJob> = {}): ResumeScreeningJob {
+  return {
+    id: "job-1",
+    status: "completed",
+    created_at: "2026-10-21T10:00:00Z",
+    criteria: { residence: "上海浦东新区", salary_min: 7000, salary_max: 9000, skill: "成本核算", folders: ['"INBOX"'] },
+    progress: { stage: "completed", scanned: 18, total: 18, processed: 18, candidates: 1 },
+    coverage: [{ folder: '"INBOX"', reported_total: 18, visible_count: 18, read_count: 18, complete: true, gaps: [] }],
+    results: [result],
+    error_code: null,
+    ...overrides,
+  };
+}
+
+function makeOutboxRecord(overrides: Partial<OutboxRecord> = {}): OutboxRecord {
+  return {
+    id: "outbox-1",
+    kind: "compose",
+    status: "draft",
+    revision: 1,
+    created_at: "2026-10-21T11:00:00Z",
+    updated_at: "2026-10-21T11:00:00Z",
+    sender: "recruiting@example.test",
+    to: ["candidate@example.test"],
+    subject: "面试邀请",
+    body_text: "您好，想邀请您参加面试。",
+    source_job_id: null,
+    source_result_ids: [],
+    error_code: null,
+    items: [],
+    ...overrides,
+  };
+}
+
+function makeClient(overrides: Partial<ResumeScreeningClient> = {}): ResumeScreeningClient {
+  const client: ResumeScreeningClient = {
+    createSession: vi.fn(async () => undefined),
+    getStatus: vi.fn(async () => readyStatus),
+    connectMailbox: vi.fn(async () => ({})),
+    configureGateway: vi.fn(async () => ({})),
+    checkGateway: vi.fn(async () => ({})),
+    listJobs: vi.fn(async () => ({ items: [] })),
+    getJob: vi.fn(async () => makeJob()),
+    cancelJob: vi.fn(async () => makeJob({ status: "cancelled" })),
+    retryJob: vi.fn(async () => makeJob({ id: "job-2", status: "queued" })),
+    getChat: vi.fn(async () => ({ messages: [] })),
+    sendChat: vi.fn(async () => ({ messages: chatMessages, job: makeJob({ status: "running" }) })),
+    listOutbox: vi.fn(async () => ({ items: [] })),
+    getOutbox: vi.fn(async (id: string) => makeOutboxRecord({ id })),
+    updateOutbox: vi.fn(async (id: string, input: { revision: number; to: string[]; subject: string; body_text: string }) => makeOutboxRecord({ id, revision: input.revision + 1, to: input.to, subject: input.subject, body_text: input.body_text })),
+    sendOutbox: vi.fn(async (id: string) => makeOutboxRecord({ id, status: "sending" })),
+    getFullMessage: vi.fn(async () => fullMessage),
+  };
+  return { ...client, ...overrides };
+}
+
+describe("ResumeScreeningWorkspace", () => {
+  it("sends read-only organization instructions and returns from the original with its group selected", async () => {
+    const item={id:"source1",date:"2026-12-14T08:00:00+08:00",subject:"核对报价",sender:"供应商",folder:"收件",
+      group:"待回复",quote:"请确认金额",partial:false,summary:"等待确认报价。"};
+    const organize:NonNullable<ResumeScreeningClient["organize"]>=async ()=>({
+      id:"sort1",model:"local",request:"整理本周邮件",created_at:item.date,status:"completed",error:null,
+      plan:{scope:"inbox",start:null,end:null,limit:null,groups:["待回复","通知"],criteria:"本周"},
+      summary:"关注报价与到期日。",items:[item,{...item,id:"source2",subject:"收件通知",group:"通知"}],
+      total:2,analyzed:2,failed:0,partial:0,protected:0,undated:0,coverage:[],
+    });
+    const client=makeClient({organize,sendChat:vi.fn(async()=>({messages:[{
+      id:"reply",role:"assistant" as const,content:"已开始整理",created_at:item.date,organize_id:"sort1"
+    }],view:"organize" as const,organize_id:"sort1",job:null}))});
+    render(<ResumeScreeningWorkspace client={client}/>);
+    fireEvent.click(await screen.findByRole("button",{name:"更多"}));
+    fireEvent.click(screen.getByRole("button",{name:"快速整理"}));
+    fireEvent.change(screen.getByRole("textbox",{name:/消息/}),{target:{value:"整理本周邮件"}});
+    fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
+    expect(await screen.findByText("关注报价与到期日。")).toBeTruthy();
+    expect(client.sendChat).toHaveBeenCalledWith({message:"整理本周邮件",context:{mode:"organize"}});
+    fireEvent.click(screen.getByRole("button",{name:/待回复 1/}));
+    expect(screen.queryByText("收件通知")).toBeNull();
+    fireEvent.click(screen.getByRole("button",{name:/查看原始邮件/}));
+    await screen.findByRole("region",{name:"完整邮件视图"});
+    expect(client.getFullMessage).toHaveBeenCalledWith("organize:sort1","source1");
+    expect(screen.getAllByText("下载原始邮件 (.eml)")[0].getAttribute("href")).toBe("/api/workspace/organize/sort1/messages/source1/raw");
+    fireEvent.click(screen.getByRole("button",{name:"返回整理结果"}));
+    await screen.findByRole("heading",{name:"核对报价"});
+    expect(screen.queryByText("收件通知")).toBeNull();
+    expect(client.sendOutbox).not.toHaveBeenCalled();
+  });
+
+  it("clears the screen without dropping context, restores history and separates unsent drafts", async () => {
+    const thread={id:"thread-a",count:2,hidden:0,title:"会计筛选",view:"screening" as const,pinned:false,archived:false,updated_at:chatMessages[1].created_at};
+    const original={conversation:thread,messages:chatMessages,view:thread.view};
+    const other={conversation:{...thread,id:"thread-b",count:0,title:"新对话"},messages:[],view:thread.view};
+    const manageChat=vi.fn<NonNullable<ResumeScreeningClient["manageChat"]>>(async input=>{
+      if(input.action==="clear") return {...original,messages:[],conversation:{...thread,hidden:2}};
+      return input.action==="new" ? other : original;
+    });
+    const history=vi.fn(async()=>({items:[thread]}));
+    const client=makeClient({getChat:async()=>original,manageChat,history});
+    render(<ResumeScreeningWorkspace client={client}/>);
+    await screen.findByText(chatMessages[1].content);
+    fireEvent.click(screen.getByRole("button",{name:"清屏"}));
+    fireEvent.click(await screen.findByRole("button",{name:"显示之前的 2 条消息"}));
+    await screen.findByText(chatMessages[1].content);
+    fireEvent.change(screen.getByRole("textbox",{name:"消息"}),{target:{value:"继续核对"}});
+    fireEvent.click(screen.getByRole("button",{name:"新对话"}));
+    await screen.findByText("你想找什么样的人选？");
+    expect((screen.getByRole("textbox",{name:"消息"}) as HTMLTextAreaElement).value).toBe("");
+    fireEvent.click(screen.getByRole("button",{name:"历史对话"}));
+    fireEvent.click(await screen.findByText("会计筛选"));
+    await screen.findByText(chatMessages[1].content);
+    expect((screen.getByRole("textbox",{name:"消息"}) as HTMLTextAreaElement).value).toBe("继续核对");
+    expect(manageChat.mock.calls.map(([c])=>c.action)).toEqual(["clear","reveal","new","open"]);
+    expect(client.sendChat).not.toHaveBeenCalled();
+    expect(client.sendOutbox).not.toHaveBeenCalled();
+  });
+  it("opens the calendar from tracking and saves a local event for a selected date", async () => {
+    window.history.replaceState(null, "", "/workspace/?report=projects&tab=calendar");
+    const sent:unknown[] = [];
+    const day = new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Shanghai"}).format(new Date());
+    const client = makeClient({
+      getChat: async () => ({messages:[],view:"screening"}),
+      projects: async <T,>(path:string,options?:{body?:unknown})=>{
+        if (options) sent.push([path,options.body]);
+        return {projects:[],selected:null,account:null,unassigned:[],coverage:{},
+          tracking:{scope:"1234567890abcdef",enabled:true,interval:5,folders:["收件"]},
+          discovery:{title:"汇总",as_of:day,events:[],priorities:[],
+            groups:[{name:"交接",latest:day,tasks:[{id:"123",text:"核实交期",due:day,estimated:true,done:false}],
+              sources:[{id:"3",date:day.slice(5)+" 09:00",at:day+"T09:00:00+08:00",label:"来信"}]}]}} as T;
+      },
+    });
+    render(<ResumeScreeningWorkspace client={client}/>);
+    await screen.findByRole("region",{name:"项目日历"});
+    expect(screen.getByText("预计到期")).toBeTruthy();
+    expect(screen.getByRole("button",{name:day+" 1 项待办，1 封邮件"})).toBeTruthy();
+    fireEvent.click(screen.getByRole("button",{name:"上个月"}));
+    fireEvent.click(screen.getByRole("button",{name:"今天"}));
+    fireEvent.click(screen.getByRole("button",{name:/新建日程/}));
+    fireEvent.change(screen.getByLabelText("日程名称"),{target:{value:"确认交接"}});
+    fireEvent.click(screen.getByRole("button",{name:"保存"}));
+    await waitFor(()=>expect(sent).toEqual([["/discovery/event",{scope:"1234567890abcdef",day,clock:"",title:"确认交接",remove:false}]]));
+    expect(client.sendOutbox).not.toHaveBeenCalled();
+  });
+
+  it("marks only the selected project and open action across summary, tasks and calendar", async () => {
+    window.history.replaceState(null, "", "/workspace/?report=projects");
+    const day = new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Shanghai"}).format(new Date());
+    const client = makeClient({
+      getChat: async () => ({messages:[],view:"projects"}),
+      projects: async <T,>() => ({account:null,projects:[],coverage:{},unassigned:[],discovery:{
+        title:"跟踪",as_of:day,events:[],priorities:[{title:"设备验收",source:"s1",text:"检查设备"}],
+        groups:["设备验收","发票核对"].map((name,i)=>({
+          name,category:"交付",latest:day,sources:[{id:"s"+(i+1),date:"12-14 10:00",label:"原件"}],
+          tasks:[{id:String(i),text:"检查设备",source:"s"+(i+1),done:false,due:day}],
+        })),
+      }} as T),
+    });
+    render(<ResumeScreeningWorkspace client={client}/>);
+    const label = await screen.findByRole("button",{name:/高优先级.*设备验收/});
+    expect(label).toBeTruthy();
+    expect(screen.getByText("发票核对").closest("summary")?.textContent).not.toContain("高优先级");
+    expect(screen.getAllByText("高优先级").some(el=>el.closest("summary"))).toBe(true);
+    fireEvent.click(screen.getByRole("button",{name:"待办"}));
+    expect(screen.getAllByText("高优先级")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button",{name:"日历"}));
+    expect(screen.getByRole("button",{name:day+" 高优先级，2 项待办"})).toBeTruthy();
+    expect(screen.getAllByText("高优先级")).toHaveLength(1);
+  });
+
+  it("opens an inbox report over the saved chat view and reads its linked message", async () => {
+    window.history.replaceState(null, "", "/workspace/?report=projects");
+    const client = makeClient({
+      getChat: async () => ({messages: [], view: "outbox"}),
+      projects: async <T,>(path: string) => {
+        if (path === "/discovery/sources/3") return fullMessage as T;
+        return {account: null, projects: [], coverage: {}, unassigned: [], discovery: {
+          title: "设备项目汇总", as_of: "2026-12-14", markdown: "报告", priorities: [],
+          groups: [{name: "设备验收", category: "交付", latest: "2026-12-14",
+            sources: [{date: "12-14 10:00", id: "3", label: "验收清单"}]}],
+        }} as T;
+      },
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    fireEvent.click(await screen.findByText("设备验收"));
+    fireEvent.click(screen.getByRole("button", {name: /验收清单/}));
+    await screen.findByRole("heading", {name: fullMessage.subject});
+    expect(client.getFullMessage).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", {name: "返回项目汇总"}));
+    await screen.findByRole("button", {name: /验收清单/});
+    expect(window.location.search).toBe("?report=projects");
+  });
+
+  it("opens a project report and requests versioned approval without using a personal mailbox", async () => {
+    const entry = {
+      id: "advice", topic: "设备验收", kind: "risk", quote: "预计延至22日", summary: "供应商建议延期",
+      subject: "P-17", sender: "supplier@example.org", source: "17", expected_revision: "plan1",
+    };
+    const calls: unknown[] = [];
+    const client = makeClient({
+      getStatus: async () => ({ ...readyStatus, account: {connected: false, email_address: null} }),
+      getChat: async () => ({messages: [], view: "projects"}),
+      projects: async <T,>(path: string, options?: {body?: unknown}) => {
+        if (options) calls.push([path,options.body]);
+        return {
+          account: {email_address: "projects@example.org",connected: true},
+          selected:"P-17",projects:[{code:"P-17",name:"设备交付"}],coverage:{counts:{}},unassigned:[],
+          report:{period:"week",date:"2026-12-14",text:"尚无确认变更",items:[],changes:[],history:[],
+            pending: calls.length ? [] : [entry]},
+        } as T;
+      },
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    const approval = await screen.findByRole("button", { name: "记录风险" });
+    expect(screen.getByText("预计延至22日")).toBeTruthy();
+    fireEvent.click(approval);
+    await screen.findByText("已确认，跟踪清单和报告已更新。");
+    expect(calls).toEqual([["/P-17/review",{id:"advice",approve:true,expected_revision:"plan1"}]]);
+    expect(client.sendOutbox).not.toHaveBeenCalled();
+  });
+
+  it("exchanges the one-time launcher token after removing it from the address bar", async () => {
+    const token = "one-time-launch-token-1234567890";
+    window.history.replaceState(null, "", "/workspace/#login=" + encodeURIComponent(token));
+    let fragmentAtExchange = "not-checked";
+    const client = makeClient({ createSession: vi.fn(async () => { fragmentAtExchange = window.location.hash; }) });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    await screen.findByRole("heading", { name: "邮件与简历对话" });
+    expect(client.createSession).toHaveBeenCalledWith(token);
+    expect(fragmentAtExchange).toBe("");
+    expect(window.location.hash).toBe("");
+  });
+
+  it("starts screening from a natural-language request and presents progress with evidence", async () => {
+    const created = makeJob({
+      status: "running",
+      progress: { stage: "scanning", scanned: 4, total: 18, processed: 2, candidates: 1 },
+    });
+    const client = makeClient({
+      sendChat: vi.fn(async () => ({ messages: chatMessages, job: created })),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    await screen.findByText("结果会显示在这里");
+    expect(screen.queryByLabelText("期望居住区域")).toBeNull();
+    expect(screen.queryByLabelText("月薪最低金额")).toBeNull();
+    fireEvent.change(screen.getByRole("textbox", { name: "消息" }), { target: { value: "筛选居住在浦东新区，月薪7000–9000元，有成本核算经验的会计简历" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+
+    expect(await screen.findByRole("heading", { name: "正在筛选简历" })).toBeTruthy();
+    expect(await screen.findByText("负责制造业成本核算和月度成本分析。")).toBeTruthy();
+    expect(client.sendChat).toHaveBeenCalledWith({ message: "筛选居住在浦东新区，月薪7000–9000元，有成本核算经验的会计简历" });
+  });
+
+  it("shows assistant clarification when a chat response has no job", async () => {
+    const messages: ResumeScreeningChatMessage[] = [
+      { id: "user-1", role: "user", content: "帮我找会计", created_at: "2026-10-21T09:00:00Z" },
+      { id: "assistant-1", role: "assistant", content: "请补充月薪范围和居住区域。", created_at: "2026-10-21T09:00:01Z" },
+    ];
+    const client = makeClient({ sendChat: vi.fn(async () => ({ messages, job: null })) });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    await screen.findByRole("heading", { name: "邮件与简历对话" });
+    fireEvent.change(screen.getByRole("textbox", { name: "消息" }), { target: { value: "帮我找会计" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+
+    expect(await screen.findByText("请补充月薪范围和居住区域。")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "筛选已完成" })).toBeNull();
+  });
+
+  it("shows the empty results state after a completed scan with no candidates", async () => {
+    const job = makeJob({ results: [], progress: { stage: "completed", scanned: 5, total: 5, processed: 5, candidates: 0 } });
+    const client = makeClient({ listJobs: vi.fn(async () => ({ items: [job] })), getJob: vi.fn(async () => job) });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    expect(await screen.findByText("这次没有识别到简历邮件")).toBeTruthy();
+    expect(screen.getByText("可以在对话中补充或调整筛选条件，再发送新的请求。")).toBeTruthy();
+  });
+
+  it("keeps priority groups first and describes analysis failures accurately", async () => {
+    const businessMail = { ...result, id: "business-1", name: "业务邮件", group: "其他邮件" };
+    const failedRead = {
+      ...result,
+      id: "failed-read-1",
+      name: "",
+      residence: "",
+      residence_evidence: undefined,
+      salary_evidence: "",
+      cost_evidence: "",
+      group: "读取或分析待重试",
+      status: "error" as const,
+    };
+    const job = makeJob({ results: [businessMail, failedRead, result] });
+    const client = makeClient({ listJobs: vi.fn(async () => ({ items: [job] })), getJob: vi.fn(async () => job) });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    await screen.findByRole("heading", { name: "筛选已完成" });
+    const names = document.querySelectorAll(".resume-screening__candidate h3");
+    expect(Array.from(names).map((heading) => heading.textContent)).toEqual(["张女士", "业务邮件", "未识别姓名"]);
+    expect(screen.getAllByText("我目前住在上海浦东新区。")).toHaveLength(2);
+    expect(screen.getByText("尚未完成分析")).toBeTruthy();
+    expect(screen.queryByText("邮件中未识别到现居区域信息")).toBeNull();
+    fireEvent.click(screen.getByText("查看邮件扫描范围"));
+    expect(screen.getByText("当前可见邮件已覆盖")).toBeTruthy();
+  });
+
+  it("pages large result sets after filtering and finds matches beyond the first page", async () => {
+    const job = makeJob({
+      results: Array.from({length:42}, (_, i) => ({...result,id:String(i),name:"候选人" + (i+1)})),
+    });
+    const client = makeClient({ listJobs: vi.fn(async () => ({items:[job]})), getJob: vi.fn(async () => job) });
+    render(<ResumeScreeningWorkspace client={client} />);
+    await screen.findByText("候选人1");
+    expect(screen.queryByText("候选人21")).toBeNull();
+    fireEvent.click(screen.getAllByText("下一页")[0]);
+    expect(screen.getByText("候选人21")).toBeTruthy();
+    fireEvent.change(screen.getAllByLabelText("跳至结果页")[0],{target:{value:"3"}});
+    expect(screen.getByText("候选人42")).toBeTruthy();
+    const search = screen.getByRole("searchbox", {name:"搜索结果"});
+    fireEvent.change(search,{target:{value:"候选人2"}});
+    expect(screen.getByText("候选人2")).toBeTruthy();
+    expect(screen.queryByText("下一页")).toBeNull();
+    fireEvent.change(search,{target:{value:""}});
+    expect(screen.getByText("候选人1")).toBeTruthy();
+    fireEvent.change(search,{target:{value:"候选人42"}});
+    expect(screen.getByText("候选人42")).toBeTruthy();
+  });
+
+  it("explains mailbox coverage gaps", async () => {
+    const job = makeJob({
+      status: "partial",
+      coverage: [{ folder: "folder-resumes", reported_total: 29, visible_count: 18, read_count: 17, complete: false, gaps: ["provider_limit"] }],
+    });
+    const client = makeClient({ listJobs: vi.fn(async () => ({ items: [job] })), getJob: vi.fn(async () => job) });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    expect(await screen.findByRole("heading", { name: "邮件覆盖不完整，结果可能不包含全部简历" })).toBeTruthy();
+    expect(screen.getByText("历史简历：已发现 18 / 29 封，已读取 17 封")).toBeTruthy();
+    expect(screen.getByText("以上判断来自邮件中列出的信息；请结合原始邮件人工复核。")).toBeTruthy();
+  });
+
+  it("opens full mail beside the conversation and preserves filters when returning", async () => {
+    const otherResult = { ...result, id: "result-2", name: "李女士", group: "其他邮件" };
+    const job = makeJob({ results: [result, otherResult] });
+    const client = makeClient({
+      listJobs: vi.fn(async () => ({ items: [job] })),
+      getJob: vi.fn(async () => job),
+      getFullMessage: vi.fn(async () => fullMessage),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    await screen.findByRole("heading", { name: "筛选已完成" });
+    const search = screen.getByRole("searchbox", { name: "搜索结果" });
+    fireEvent.change(search, { target: { value: "张" } });
+    const group = screen.getByLabelText("结果分组");
+    fireEvent.change(group, { target: { value: "优先沟通" } });
+    fireEvent.click(screen.getByText("查看原始邮件依据"));
+    fireEvent.click(screen.getByRole("button", { name: "查看完整邮件" }));
+
+    expect(await screen.findByRole("heading", { name: "会计岗位应聘—张女士" })).toBeTruthy();
+    expect(window.location.search).toContain("email_job=job-1");
+    expect(screen.getByText(/曾负责制造业成本核算/)).toBeTruthy();
+    expect(screen.getByText(/张女士\s+成本会计/)).toBeTruthy();
+    expect(screen.getByText("扫描件或图片，未提取文字")).toBeTruthy();
+    expect(screen.getByText("PDF 文档")).toBeTruthy();
+    expect(screen.getByText("部分内容未能转换为文字，可下载原始邮件核对")).toBeTruthy();
+    expect(screen.queryByText("needs_ocr")).toBeNull();
+    expect(screen.queryByRole("img")).toBeNull();
+    const rawLinks = screen.getAllByRole("link", { name: "下载原始邮件 (.eml)" });
+    const rawLink = rawLinks[0];
+    expect(rawLink.getAttribute("href")).toBe("/api/workspace/jobs/job-1/messages/result-1/raw");
+    expect(rawLink.getAttribute("download")).toBe("mailhub-message.eml");
+    expect(client.getFullMessage).toHaveBeenCalledWith("job-1", "result-1");
+    expect(screen.getByRole("heading", { name: "邮件与简历对话" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "完整邮件视图" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "展开阅读" }));
+    expect(screen.getByRole("main").classList.contains("is-reading-expanded")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "恢复双栏" }));
+    expect(screen.getByRole("main").classList.contains("is-reading-expanded")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "返回工作台" }));
+    expect(await screen.findByRole("heading", { name: "筛选已完成" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "张女士" })).toBeTruthy();
+    expect((screen.getByRole("searchbox", { name: "搜索结果" }) as HTMLInputElement).value).toBe("张");
+    expect((screen.getByLabelText("结果分组") as HTMLSelectElement).value).toBe("优先沟通");
+    expect(screen.queryByRole("heading", { name: "李女士" })).toBeNull();
+  });
+
+  it("shows loading, failure recovery, and retry in the full-mail view", async () => {
+    const job = makeJob();
+    const getFullMessage = vi.fn()
+      .mockRejectedValueOnce(new Error("message unavailable"))
+      .mockResolvedValueOnce(fullMessage);
+    const client = makeClient({ listJobs: vi.fn(async () => ({ items: [job] })), getJob: vi.fn(async () => job), getFullMessage });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    await screen.findByRole("heading", { name: "筛选已完成" });
+    fireEvent.click(screen.getByText("查看原始邮件依据"));
+    fireEvent.click(screen.getByRole("button", { name: "查看完整邮件" }));
+    expect(await screen.findByRole("heading", { name: "无法读取完整邮件" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "下载原始邮件" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重试读取" }));
+    expect(await screen.findByRole("heading", { name: "会计岗位应聘—张女士" })).toBeTruthy();
+    expect(getFullMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a setup dialog instead of persistent connection and criteria forms", async () => {
+    const client = makeClient();
+    render(<ResumeScreeningWorkspace client={client} />);
+    await screen.findByRole("heading", { name: "邮件与简历对话" });
+
+    expect(screen.queryByLabelText("邮箱地址")).toBeNull();
+    expect(screen.queryByLabelText("服务地址")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(screen.getByRole("dialog", { name: "工作台设置" })).toBeTruthy();
+    expect(screen.getByLabelText("邮箱地址")).toBeTruthy();
+    expect(screen.getByLabelText("服务地址")).toBeTruthy();
+    expect(screen.queryByLabelText("期望居住区域")).toBeNull();
+  });
+
+  it("offers a recovery path when the local service is unavailable", async () => {
+    const client = makeClient({ getStatus: vi.fn(async () => { throw new Error("offline"); }) });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    expect(await screen.findByRole("heading", { name: "工作台暂时无法连接" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "重新连接" })).toBeTruthy();
+  });
+
+  it("shows a loading state while the workspace session and data are being read", async () => {
+    let resolveStatus: ((value: ResumeScreeningStatus) => void) | undefined;
+    const statusPromise = new Promise<ResumeScreeningStatus>((resolve) => { resolveStatus = resolve; });
+    const client = makeClient({ getStatus: vi.fn(() => statusPromise) });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    expect(screen.getByRole("heading", { name: "正在打开邮件工作台" })).toBeTruthy();
+    await act(async () => {
+      resolveStatus?.(readyStatus);
+      await statusPromise;
+    });
+    expect(await screen.findByRole("heading", { name: "邮件与简历对话" })).toBeTruthy();
+  });
+
+  it("lets the user cancel an active job from the result summary", async () => {
+    const running = makeJob({ status: "running", progress: { stage: "analyzing", scanned: 8, total: 18, processed: 5, candidates: 1 } });
+    const client = makeClient({
+      listJobs: vi.fn(async () => ({ items: [running] })),
+      getJob: vi.fn(async () => running),
+      cancelJob: vi.fn(async () => makeJob({ status: "cancelled" })),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    await screen.findByRole("heading", { name: "正在筛选简历" });
+    fireEvent.click(screen.getByRole("button", { name: "停止筛选" }));
+    expect(await screen.findByRole("heading", { name: "筛选已停止" })).toBeTruthy();
+    expect(client.cancelJob).toHaveBeenCalledWith("job-1");
+  });
+
+  it("follows the new job returned from retry without replacing the prior history record", async () => {
+    const prior = makeJob({ status: "failed" });
+    const retry = makeJob({ id: "job-2", status: "queued", results: [] });
+    const pollCallbacks: Array<() => void> = [];
+    const intervalSpy = vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler, delay?: number) => {
+      if (delay === 1_500 && typeof callback === "function") pollCallbacks.push(callback as () => void);
+      return 1;
+    }) as typeof window.setInterval);
+    const client = makeClient({
+      listJobs: vi.fn(async () => ({ items: [prior] })),
+      getJob: vi.fn(async (id) => id === "job-2" ? retry : prior),
+      retryJob: vi.fn(async () => retry),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    await screen.findByRole("heading", { name: "筛选未完成" });
+    fireEvent.click(screen.getByRole("button", { name: "重新筛选" }));
+    expect(await screen.findByRole("heading", { name: "任务已排队" })).toBeTruthy();
+    await waitFor(() => expect(client.retryJob).toHaveBeenCalledWith("job-1"));
+    expect(pollCallbacks).toHaveLength(1);
+    await act(async () => {
+      pollCallbacks[0]();
+      await Promise.resolve();
+    });
+    expect(client.getJob).toHaveBeenCalledWith("job-2");
+    intervalSpy.mockRestore();
+  });
+
+  it("reports a mocked chat service failure and keeps the request available to retry", async () => {
+    const client = makeClient({ sendChat: vi.fn(async () => { throw new Error("offline"); }) });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    await screen.findByRole("heading", { name: "邮件与简历对话" });
+    const input = screen.getByRole("textbox", { name: "消息" });
+    fireEvent.change(input, { target: { value: "筛选浦东新区会计简历" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+
+    const notice = await screen.findByText(/这条消息未能处理/);
+    expect(notice.textContent).toContain("这条消息未能处理");
+    expect((input as HTMLTextAreaElement).value).toBe("筛选浦东新区会计简历");
+  });
+
+  it("uses the chat view when present, otherwise opens existing mail history first", async () => {
+    const record = makeOutboxRecord();
+    const client = makeClient({ listOutbox: vi.fn(async () => ({ items: [record] })) });
+    render(<ResumeScreeningWorkspace client={client} />);
+
+    expect(await screen.findByRole("heading", { name: "邮件工作台", level: 2 })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "邮件" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByLabelText(/^收件人/)).toBeTruthy();
+
+    expect(screen.queryByRole("button", {name:"简历筛选"})).toBeNull();
+    fireEvent.click(screen.getByRole("button", {name:"更多"}));
+    fireEvent.click(screen.getByRole("button", { name: "简历筛选" }));
+    expect(await screen.findByText("结果会显示在这里")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "邮件" }));
+    expect(screen.getByLabelText(/^收件人/)).toBeTruthy();
+
+    const screeningViewClient = makeClient({
+      getChat: vi.fn(async () => ({ messages: [], view: "screening" as const })),
+      listOutbox: vi.fn(async () => ({ items: [record] })),
+    });
+    cleanup();
+    render(<ResumeScreeningWorkspace client={screeningViewClient} />);
+    await screen.findByRole("heading", { name: "邮件与简历对话" });
+    expect(screeningViewClient.getChat).toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "更多" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", {name:"更多"}));
+    expect(screen.getByRole("button", { name: "简历筛选" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.keyDown(document,{key:"Escape"});
+    expect(screen.queryByRole("button",{name:"简历筛选"})).toBeNull();
+  });
+
+  it("switches to an outbox record returned by a natural-language email request", async () => {
+    const existing = makeOutboxRecord();
+    const drafted = makeOutboxRecord({ id: "outbox-new", to: ["hiring@example.test"] });
+    const responseMessages: ResumeScreeningChatMessage[] = [
+      { id: "user-new", role: "user", content: "给用人经理写一封邮件", created_at: "2026-10-21T11:02:00Z" },
+      { id: "assistant-new", role: "assistant", content: "草稿已准备好，请在右侧检查。", created_at: "2026-10-21T11:02:01Z", outbox_id: drafted.id },
+    ];
+    const client = makeClient({
+      listOutbox: vi.fn(async () => ({ items: [existing] })),
+      sendChat: vi.fn(async () => ({ messages: responseMessages, job: null, view: "outbox" as const, outbox: drafted })),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    await screen.findByRole("heading", { name: "邮件与简历对话" });
+    fireEvent.change(screen.getByRole("textbox", { name: "消息" }), { target: { value: "给用人经理写一封邮件" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+
+    expect(await screen.findByLabelText(/^收件人/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "邮件" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText("草稿已准备好，请在右侧检查。")).toBeTruthy();
+    expect(client.sendChat).toHaveBeenCalledWith({ message: "给用人经理写一封邮件", context: { outbox_id: existing.id } });
+  });
+
+  it("shows the current screening result after an earlier mail conversation", async () => {
+    const existing = makeOutboxRecord();
+    const history: ResumeScreeningChatMessage[] = [
+      { id: "old-mail", role: "assistant", content: "草稿已保存。", created_at: existing.created_at, outbox_id: existing.id },
+      ...chatMessages,
+    ];
+    const client = makeClient({
+      listOutbox: vi.fn(async () => ({ items: [existing] })),
+      sendChat: vi.fn(async () => ({ messages: history, job: makeJob(), view: "screening" as const })),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    await screen.findByRole("heading", { name: "邮件工作台", level: 2 });
+    fireEvent.change(screen.getByRole("textbox", { name: "消息" }), { target: { value: "查看筛选结果" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+    expect(await screen.findByRole("heading", { name: "筛选已完成" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "更多" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", {name:"更多"}));
+    expect(screen.getByRole("button", { name: "简历筛选" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.keyDown(document,{key:"Escape"});
+    expect(screen.queryByRole("button",{name:"简历筛选"})).toBeNull();
+  });
+
+  it("saves edited draft fields before sending with the returned revision", async () => {
+    const draft = makeOutboxRecord();
+    const saved = makeOutboxRecord({ revision: 2, to: ["candidate@example.test", "manager@example.test"], subject: "新的面试邀请", body_text: "请于周五参加面试。" });
+    const client = makeClient({
+      listOutbox: vi.fn(async () => ({ items: [draft] })),
+      updateOutbox: vi.fn(async () => saved),
+      sendOutbox: vi.fn(async () => makeOutboxRecord({ ...saved, status: "sending" })),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    await screen.findByRole("heading", { name: "邮件工作台", level: 2 });
+    fireEvent.change(screen.getByLabelText(/^收件人/), { target: { value: "candidate@example.test, manager@example.test" } });
+    fireEvent.change(screen.getByLabelText("主题"), { target: { value: "新的面试邀请" } });
+    fireEvent.change(screen.getByLabelText("正文"), { target: { value: "请于周五参加面试。" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送邮件" }));
+
+    await waitFor(() => expect(client.sendOutbox).toHaveBeenCalledWith("outbox-1", { revision: 2 }));
+    expect(client.updateOutbox).toHaveBeenCalledWith("outbox-1", {
+      revision: 1,
+      to: ["candidate@example.test", "manager@example.test"],
+      subject: "新的面试邀请",
+      body_text: "请于周五参加面试。",
+    });
+    expect(await screen.findByText("发送请求已提交，正在查询发送进度。")).toBeTruthy();
+  });
+
+  it("allows saving a draft with no recipients, but does not send it", async () => {
+    const draft = makeOutboxRecord({ to: [] });
+    const client = makeClient({ listOutbox: vi.fn(async () => ({ items: [draft] })) });
+    render(<ResumeScreeningWorkspace client={client} />);
+    await screen.findByRole("heading", { name: "邮件工作台", level: 2 });
+    fireEvent.change(screen.getByLabelText("正文"), { target: { value: "先保存正文，稍后补充收件人。" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    await waitFor(() => expect(client.updateOutbox).toHaveBeenCalledWith("outbox-1", {
+      revision: 1,
+      to: [],
+      subject: "面试邀请",
+      body_text: "先保存正文，稍后补充收件人。",
+    }));
+    expect(client.sendOutbox).not.toHaveBeenCalled();
+  });
+
+  it("blocks unknown retries and allows downloading sent items in a partial batch", async () => {
+    const unknown = makeOutboxRecord({ id: "outbox-unknown", status: "unknown", items: [
+      { id: "item-unknown", subject: "简历转发", status: "unknown", source_result_id: "result-1", message_id: null, error_code: "send_result_unknown", sent_copy_status: "unknown" },
+    ] });
+    const partial = makeOutboxRecord({ id: "outbox-partial", kind: "forward", status: "partial", source_job_id: "job-1", items: [
+      { id: "item-sent", subject: "张女士简历", status: "sent", source_result_id: "result-1", message_id: "message-1", error_code: null, sent_copy_status: "saved" },
+      { id: "item-failed", subject: "李女士简历", status: "failed", source_result_id: "result-2", message_id: null, error_code: "send_failed", sent_copy_status: "pending" },
+    ] });
+    const client = makeClient({
+      listOutbox: vi.fn(async () => ({ items: [unknown, partial] })),
+      getOutbox: vi.fn(async (id: string) => id === partial.id ? partial : unknown),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    await screen.findByText("发送结果尚不明确。为避免重复发送，请先核对邮箱中的发件记录；确认状态前不能再次发送。");
+    expect(screen.queryByRole("button", { name: "发送邮件" })).toBeNull();
+    expect(client.sendOutbox).not.toHaveBeenCalled();
+    expect(screen.queryByRole("navigation", { name: "邮件记录历史" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "邮件记录" }));
+    fireEvent.click(screen.getByRole("button", { name: /部分未发送/ }));
+    expect(await screen.findByRole("button", { name: "重试未完成的邮件" })).toBeTruthy();
+    expect(screen.queryByRole("navigation", { name: "邮件记录历史" })).toBeNull();
+    expect(screen.getByRole("link", { name: "下载此封 (.eml)" }).getAttribute("href"))
+      .toBe("/api/workspace/outbox/outbox-partial/messages/item-sent/raw");
+  });
+
+  it("preserves a draft and blocks another send when the outcome cannot be confirmed", async () => {
+    const draft = makeOutboxRecord();
+    const client = makeClient({
+      listOutbox: vi.fn(async () => ({ items: [draft] })),
+      sendOutbox: vi.fn(async () => { throw new Error("connection lost"); }),
+      getOutbox: vi.fn(async () => { throw new Error("connection lost"); }),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    await screen.findByRole("heading", { name: "邮件工作台", level: 2 });
+    await waitFor(() => expect(screen.getByRole("button", { name: "发送邮件" }).hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "发送邮件" }));
+
+    expect(await screen.findByText("未能确认发送结果。为避免重复发送，请刷新状态并核对邮箱后再操作。")).toBeTruthy();
+    expect(screen.getAllByRole("alert").some((item) => item.textContent?.includes("发送结果尚不明确"))).toBe(true);
+    expect(screen.getByLabelText(/^收件人/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "发送邮件" }).hasAttribute("disabled")).toBe(true);
+    expect(client.sendOutbox).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains a rejected oversized message without exposing the server code", async () => {
+    const draft = makeOutboxRecord();
+    const tooLarge = Object.assign(new Error("large message"), { status: 422, code: "mail_outbox_message_too_large" });
+    const client = makeClient({
+      listOutbox: vi.fn(async () => ({ items: [draft] })),
+      sendOutbox: vi.fn(async () => { throw tooLarge; }),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    await screen.findByRole("heading", { name: "邮件工作台", level: 2 });
+    await waitFor(() => expect(screen.getByRole("button", { name: "发送邮件" }).hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "发送邮件" }));
+
+    const message = await screen.findByRole("alert");
+    expect(message.textContent).toContain("邮件内容及附件过大，请减少附件或分开发送。");
+    expect(message.textContent).not.toContain("mail_outbox_message_too_large");
+    expect(screen.getByRole("button", { name: "发送邮件" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it("polls a sending record and refreshes the history after the server confirms receipt", async () => {
+    const sending = makeOutboxRecord({ status: "sending" });
+    const sent = makeOutboxRecord({ status: "sent", items: [
+      { id: "item-sent", subject: "面试邀请", status: "sent", source_result_id: null, message_id: "message-1", error_code: null, sent_copy_status: "saved" },
+    ] });
+    const pollCallbacks: Array<() => void> = [];
+    const intervalSpy = vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler, delay?: number) => {
+      if (delay === 1_500 && typeof callback === "function") pollCallbacks.push(callback as () => void);
+      return 1;
+    }) as typeof window.setInterval);
+    const client = makeClient({
+      listOutbox: vi.fn(async () => ({ items: [sending] })),
+      getOutbox: vi.fn(async () => sent),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    await screen.findByText("正在查询服务器发送状态…");
+    expect(screen.queryByRole("button", { name: "发送邮件" })).toBeNull();
+    await act(async () => {
+      pollCallbacks[pollCallbacks.length - 1]();
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("已发送（服务器已接收）。")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "下载已发邮件 (.eml)" }).getAttribute("href"))
+      .toBe("/api/workspace/outbox/outbox-1/messages/item-sent/raw");
+    expect(client.listOutbox).toHaveBeenCalledTimes(2);
+    intervalSpy.mockRestore();
+  });
+});
