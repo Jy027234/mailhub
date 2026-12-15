@@ -27,7 +27,7 @@ def desk_for(fixture):
         id="alpha",
         name="项目甲",
         status="等待回复",
-        sources=[dict(id="s1", subject="报价")],
+        sources=[dict(id="s1", subject="报价", direction="收件")],
         tasks=[
             dict(
                 id="t1",
@@ -112,6 +112,14 @@ async def test_frontdesk_remembers_with_consent_and_applies_correction(
     d.save(d.key(), state)
     updated = await d.change(action(d, "accept", id=state["items"][-1]["id"]))
     assert [i["text"] for i in updated["items"]] == ["审批报价"]
+    reminder = updated["reminders"][0]["id"]
+    later = await d.change(action(d, "snooze", id=reminder))
+    assert later["reminders"][0]["dismissed"] and later["reminders"][0]["snooze"]
+    restored = await d.change(action(d, "restore", id=reminder))
+    assert (
+        not restored["reminders"][0]["dismissed"]
+        and not restored["reminders"][0]["snooze"]
+    )
     muted = await d.change(action(d, "dismiss", id=updated["reminders"][0]["id"]))
     assert muted["reminders"][0]["dismissed"]
     await d.change(action(d, "temporary"))
@@ -186,6 +194,17 @@ async def test_reference_requires_exact_excerpt(screening, monkeypatch, tmp_path
         )
 
     monkeypatch.setattr(project_research, "call_structured_model", model)
+    from local_host.workday_automation import learn_updates
+
+    await d.change(action(d, "subscribe", project="alpha"))
+    await learn_updates(d, personal.now())
+    current = d.dashboard()
+    assert current["research_status"]["alpha"]["result"] == "已更新"
+    version = current["version"]
+    await learn_updates(d, personal.now())
+    assert d.state()["version"] == version
+    await d.change(action(d, "unsubscribe", project="alpha"))
+    assert not d.state()["subscriptions"]
     current = await d.change(action(d, "gather", project="alpha"))
     assert (
         len(current["references"]) == 1
@@ -205,6 +224,8 @@ async def test_watch_refreshes_only_after_source_change(screening, monkeypatch):
         state["analyzed"] = d.fingerprint()
 
     monkeypatch.setattr(d, "learn", learn)
+    assert d.state()["auto"] and d.state()["auto_style"]
+    await d.change(action(d, "manual"))
     await d.refresh()
     assert not calls
     await d.change(action(d, "auto"))
@@ -218,3 +239,115 @@ async def test_watch_refreshes_only_after_source_change(screening, monkeypatch):
     await d.change(action(d, "resume"))
     await d.refresh()
     assert calls == [False, False]
+
+
+async def test_automatic_learning_and_tentative_roles_are_not_assignments(screening):
+    d = desk_for(screening)
+    state = d.state()
+    evidence = {"s1": ("alpha", "本人发出"), "s2": ("alpha", "抄送")}
+    assert (
+        d.suggest(
+            state,
+            [
+                Proposal(kind="style", text="简短直接", evidence=["s1"]),
+                Proposal(
+                    kind="role", project="alpha", text="可能参与协调", evidence=["s1"]
+                ),
+                Proposal(
+                    kind="relationship",
+                    project="alpha",
+                    text="对方是客户",
+                    evidence=["s1"],
+                ),
+                Proposal(
+                    kind="role", project="alpha", text="负责审批", evidence=["s2"]
+                ),
+                Proposal(
+                    kind="focus",
+                    project="alpha",
+                    text="待定",
+                    question="是否仍在跟进？",
+                    evidence=["s1"],
+                ),
+            ],
+            "项目邮件",
+            evidence,
+        )
+        == 3
+    )
+    d.save(d.key(), state)
+    profile = d.context()["preferences"]
+    assert not profile["confirmed"] and len(profile["tentative"]) == 1
+    assert d.style() == ["简短直接"] and not d.dashboard()["reminders"][0]["role"]
+    ref = profile["learned"][0]["id"]
+    await d.change(action(d, "disable", id=ref))
+    assert not d.style()
+    await d.change(action(d, "enable", id=ref))
+    assert d.style()
+    d.groups()[0]["sources"].clear()
+    assert not d.style() and not d.context()["preferences"]["tentative"]
+
+
+async def test_direct_correction_retires_previous_role_and_remembers_history(
+    screening, monkeypatch
+):
+    d = desk_for(screening)
+    old = await d.change(
+        action(d, "save", kind="role", project="alpha", text="负责交付")
+    )
+    ref = old["items"][0]["id"]
+
+    async def model(*args, **kwargs):
+        return dict(
+            items=[
+                dict(
+                    kind="role",
+                    text="只关注风险",
+                    quote="只关注风险",
+                    ownership="observer",
+                    risks_only=True,
+                    confidence="high",
+                    project="alpha",
+                    replaces=ref,
+                )
+            ]
+        )
+
+    monkeypatch.setattr(personal, "call_structured_model", model)
+    await d.remember("已交接给同事，我只关注风险", [])
+    facts = d.context()["preferences"]["confirmed"]
+    assert (
+        len(facts) == 1
+        and facts[0]["value"] == "只关注风险"
+        and facts[0]["ownership"] == "observer"
+    )
+    assert d.dashboard()["items"][0]["history"][0]["text"] == "负责交付"
+    assert d.state()["recall_after"]
+    from local_host.workday import version
+
+    state = d.state()
+    state["brief"] = dict(
+        tag=version(d, d.groups()), order=[dict(id="t1", level="normal")]
+    )
+    d.save(d.key(), state)
+    assert not d.dashboard()["reminders"]
+    await d.change(action(d, "pin", id="t1"))
+    assert d.dashboard()["reminders"]
+    await d.change(action(d, "forget", id=ref))
+    assert not d.state()["items"]
+
+
+async def test_project_attention_is_scoped_and_pause_is_respected(screening):
+    d = desk_for(screening)
+    scope = d.key()[9:25]
+    d.observe("another", "alpha", "open")
+    assert not d.activity()
+    d.observe(scope, "alpha", "open")
+    d.observe(scope, "alpha", "ask")
+    day = next(iter(d.activity()))
+    assert d.activity()[day]["alpha"] == dict(open=1, ask=1)
+    await d.change(action(d, "pause"))
+    d.observe(scope, "alpha", "open")
+    assert d.activity()[day]["alpha"]["open"] == 1
+    await d.change(action(d, "clear"))
+    assert not d.activity()

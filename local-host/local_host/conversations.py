@@ -12,7 +12,7 @@ from local_host.resume_screening import cache_key
 from local_host.screening_store import ScreeningStore
 
 LEGACY = "resume_screening_chat"
-View = Literal["projects", "outbox", "screening", "organize", "assistant"]
+View = Literal["projects", "outbox", "screening", "organize", "assistant", "mailbox"]
 
 
 class ConversationError(RuntimeError):

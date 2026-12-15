@@ -105,8 +105,11 @@ class ScreeningService:
         }
 
     async def check_gateway(self) -> dict[str, Any]:
-        self.gateway = await gateway_health(self.model_settings())
-        return self.gateway
+        settings = self.model_settings()
+        health = await gateway_health(settings)
+        if settings == self.model_settings():
+            self.gateway = health
+        return health
 
     def reader(self, account: dict[str, Any]) -> ImapMailboxReader:
         return ImapMailboxReader(

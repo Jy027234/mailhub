@@ -24,7 +24,7 @@ _MODEL_TIMEOUT_SECONDS = 45.0
 _MODEL_MAX_TOKENS = 1500
 _STRUCTURED_INPUT_CHARS = 24_000
 _STRUCTURED_SYSTEM_PROMPT_CHARS = 8_000
-_STRUCTURED_MAX_TOKENS = 6_000
+_STRUCTURED_MAX_TOKENS = 12_000
 _MODEL_RESPONSE_BYTES = 1_000_000
 _HEALTH_TIMEOUT_SECONDS = 12.0
 _HEALTH_MAX_TOKENS = 128
@@ -263,6 +263,7 @@ async def call_structured_model(
     system_prompt: str,
     payload: dict[str, Any],
     max_tokens: int = 3000,
+    timeout: float = _MODEL_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Send a bounded data payload and return one parsed JSON object."""
 
@@ -271,6 +272,7 @@ async def call_structured_model(
         system_prompt=system_prompt,
         payload=payload,
         max_tokens=max_tokens,
+        timeout=timeout,
     )
 
 

@@ -233,6 +233,101 @@ def _save_job(service: ScreeningService, result_ids: list[str]) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "recipient"),
+    [
+        (b"Reply-To: Reply Desk <reply@example.test>\r\n", "reply@example.test"),
+        (b"", "candidate@example.test"),
+    ],
+)
+async def test_original_reply_keeps_thread_after_edit_without_forwarding_content(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    extra: bytes,
+    recipient: str,
+) -> None:
+    service, outbox, smtp, _ = workspace
+    raw = extra + b"References: <root@example.test>\r\n" + _source_message("Re: Test")
+    draft = await outbox.from_original(
+        raw=raw, sender=SENDER, action="reply", to=[], body_text=""
+    )
+    assert draft["kind"] == "reply"
+    assert draft["status"] == "draft"
+    assert draft["subject"] == "Re: Test"
+    assert draft["to"] == [recipient]
+    assert draft["body_text"]
+    reopened = MailOutbox(service)
+    edited = reopened.update(
+        draft["id"], draft["revision"], draft["to"], "新主题", "回复内容"
+    )
+    wire = reopened.raw(edited["id"], edited["items"][0]["id"])
+    parsed = BytesParser(policy=policy.default).parsebytes(wire)
+    assert parsed["To"] == recipient
+    assert parsed["In-Reply-To"] == "<candidate@example.test>"
+    assert parsed["References"] == "<root@example.test> <candidate@example.test>"
+    assert parsed["Subject"] == "新主题"
+    assert parsed.get_content().strip() == "回复内容"
+    assert not parsed.is_multipart()
+    assert not smtp.wires
+
+
+@pytest.mark.asyncio
+async def test_original_forward_can_add_recipient_later_and_keeps_attachments(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    _, outbox, smtp, _ = workspace
+    draft = await outbox.from_original(
+        raw=_source_message(),
+        sender=SENDER,
+        action="forward",
+        to=[],
+        body_text="请查看",
+    )
+    assert draft["kind"] == "forward"
+    assert draft["subject"] == "Fwd: 候选人简历"
+    assert draft["body_text"] == "请查看"
+    assert draft["to"] == []
+    with pytest.raises(MailOutboxError, match="mail_outbox_recipient_required"):
+        await outbox.send(draft["id"], draft["revision"])
+    edited = outbox.update(
+        draft["id"], draft["revision"], ["to@example.test"], "转发主题", "更新正文"
+    )
+    wire = outbox.raw(edited["id"], edited["items"][0]["id"])
+    parsed = BytesParser(policy=policy.default).parsebytes(wire)
+    assert parsed["To"] == "to@example.test"
+    assert parsed["In-Reply-To"] is None
+    original = next(p for p in parsed.walk() if p.get_filename() == "原始邮件.eml")
+    assert original.get_content()["Message-ID"] == "<candidate@example.test>"
+    pdf = next(p for p in original.walk() if p.get_filename() == "resume.pdf")
+    assert pdf.get_payload(decode=True) == b"pdf-test"
+    assert not smtp.wires
+
+
+@pytest.mark.asyncio
+async def test_original_requires_current_account_and_valid_reply_address(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    _, outbox, smtp, _ = workspace
+    with pytest.raises(MailOutboxError, match="mail_outbox_account_changed"):
+        await outbox.from_original(
+            raw=_source_message(),
+            sender="other@example.test",
+            action="forward",
+            to=[],
+            body_text="",
+        )
+    with pytest.raises(MailOutboxError, match="mail_outbox_recipient_invalid"):
+        await outbox.from_original(
+            raw=b"Subject: test\r\n\r\n",
+            sender=SENDER,
+            action="reply",
+            to=[],
+            body_text="",
+        )
+    assert not outbox.list()
+    assert not smtp.wires
+
+
+@pytest.mark.asyncio
 async def test_compose_draft_wire_send_and_sent_copy_are_persisted(
     workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
 ) -> None:

@@ -1,4 +1,5 @@
-import { useState } from "react";
+import {Plan,Desk,WorkBrief,type Agenda} from "./workday.js";
+import { useContext,useEffect,useRef,useState } from "react";
 import { PriorityBadge, ProjectCalendar, TaskLine } from "./project-calendar.js";
 import "./discovery-report.css";
 
@@ -17,7 +18,8 @@ export interface Discovery {
   title: string; as_of: string; period: string; summary: string; model: string;
   business: number; visible: number; total?: number; coverage_gap?: boolean; scope: string; limits: string;
   markdown: string;
-  priorities: { title: string; text: string; source: string; due?: string; estimated?: boolean }[];
+  agenda?:Agenda;
+  priorities: { id?:string;high?:boolean;reason?:string;title: string; text: string; source: string; due?: string; estimated?: boolean }[];
   groups: {
     id?: string; category: string; name: string; status: string; latest: string;
     summary: string; detail: string; action: string; sources: Source[]; tasks?: Task[];
@@ -77,28 +79,56 @@ function TrackerActions({report,tracking,save,busy,model,onGateway}: Props) {
 
 export function DiscoveryReport(props: Props) {
   const {report,tracking,tab,open,save,busy} = props;
+  const desk=useContext(Desk);
+  const agenda=report?.agenda;
+  const scope=tracking?.scope??"";
+  const [calendarDay,changeDay]=useState<string>();
+  const expanded=useRef(new Set<string>());
+  const [filter,filterBy]=useState("全部");
+  const root=useRef<HTMLElement>(null);
+  const jump=desk?.jump;
+  const lastJump=useRef<typeof jump>(undefined);
+  useEffect(()=>{
+    if(tab!=="summary"||!jump||jump===lastJump.current)return;
+    const found=Array.from(root.current?.querySelectorAll<HTMLDetailsElement>("details[data-group]")??[]).find(d=>d.dataset.group===jump.id);
+    if(found){lastJump.current=jump;found.open=true;found.scrollIntoView?.({block:"start"});}
+  },[jump,tab]);
   const [showDone, setShowDone] = useState(false);
   // Use the report's selection, including any changes after a task is completed or rescheduled.
   const priorityFor = (group: Discovery["groups"][number], task?: Task) =>
-    report?.priorities.some(item => item.title === group.name && (task
+    report?.priorities.some(item => item.high!==false && item.title === group.name && (task
       ? !task.done && task.source === item.source && task.text === item.text
       : group.sources.some(source => source.id === item.source))) ?? false;
   const tasks = (report?.groups ?? []).flatMap(g => (g.tasks ?? []).map(t => ({name:g.name,t,priority:priorityFor(g,t)})))
-    .sort((a,b) => (a.t.due ?? "9999").localeCompare(b.t.due ?? "9999"));
+    .sort((a,b) => (agenda?.meta[a.t.id]?.rank??9999)-(agenda?.meta[b.t.id]?.rank??9999)||Number(b.priority)-Number(a.priority)||(a.t.due ?? "9999").localeCompare(b.t.due ?? "9999"));
   const openTasks = tasks.filter(({t}) => !t.done);
+  const shown=(showDone?tasks:openTasks).filter(({t,priority})=>{
+    const info=agenda?.meta[t.id];
+    switch(filter){
+      case "只看高优先级":return priority;
+      case "我负责的项目":return info?.mine;
+      case "待确认":return t.estimated||!info?.mine;
+      case "等待回复":return info?.waiting;
+      case "未排期":return !t.due;
+      case "已逾期":return t.due&&t.due<report!.as_of&&!t.done;
+      default:return true;
+    }
+  });
   const categories = [...new Set(report?.groups.map(group => group.category))];
-  return <article className="discovery" aria-label="项目汇总报告">
+  return <Plan.Provider value={{agenda,scope}}><article ref={root} className="discovery" aria-label="项目汇总报告">
     <TrackerActions {...props}/>
-    {tab === "calendar" ? <ProjectCalendar report={report} tasks={tasks} save={save} open={open} busy={busy}/> :
+    {tab === "calendar" ? <ProjectCalendar selectedDay={calendarDay} setDay={changeDay} report={report} tasks={tasks} save={save} open={open} busy={busy}/> :
      tab === "tasks" ? <>
        <div className="project-panel__row">
          <h2>项目待办 · {openTasks.length}</h2>
          <label><input type="checkbox" checked={showDone} onChange={e => setShowDone(e.target.checked)}/> 显示已完成</label>
        </div>
        <p className="project-panel__meta">可调整日期或勾选完成。日期按北京时间显示，推算的期限标记为预计。</p>
-       {(showDone ? tasks : openTasks).map(({name,t,priority}) => <TaskLine key={t.id} task={t} priority={priority} name={name} save={save} busy={busy} open={open}/>)}
-       {!(showDone ? tasks : openTasks).length && <p className="tracker-empty">目前没有待办事项。</p>}
+       <div className="desk-filters">{["全部","只看高优先级",...(agenda?["我负责的项目","待确认","等待回复"]:[]),"已逾期","未排期"].map(f=><button type="button" key={f} aria-pressed={filter===f} onClick={()=>filterBy(f)}>{f}</button>)}</div>
+       {shown.map(({name,t,priority}) => <TaskLine key={t.id} task={t} priority={priority} name={name} save={save} busy={busy} open={open}/>)}
+       {!shown.length && <p className="tracker-empty">目前没有待办事项。</p>}
      </> : !report ? <p className="tracker-empty">开启跟踪后，系统会从当前邮箱发现项目，也会将后续回复归入已有项目。</p> : <>
+    {agenda&&<WorkBrief agenda={agenda} open={open}/>}
     <header>
       <div>
         <p className="discovery__date">{report.period}　·　邮箱分析</p>
@@ -116,11 +146,15 @@ export function DiscoveryReport(props: Props) {
       <p>{report.model}　·　{report.limits}</p>
     </details>
     {report.priorities.length>0 && <section className="discovery__priorities" aria-label="优先跟进">
-      {report.priorities.map((item,i) => <button type="button" key={item.source+i} onClick={() => open(item.source)}>
-        <span className="discovery__priority-header"><PriorityBadge/><span>查看原件 ↗</span></span>
-        <strong>{item.title}</strong>
-        <span>{item.due && <b>{item.estimated ? "预计 " : "到期 "}{item.due}　</b>}{item.text}</span>
-      </button>)}
+      {report.priorities.map((item,i) => <div className={"work-card"+(item.high===false?" is-suggestion":"")} key={item.id||item.source+i}>
+        <button type="button" className="work-source" onClick={() => open(item.source)}>
+          <span className="discovery__priority-header">{item.high===false?"建议跟进":<PriorityBadge/>}<span>查看原件 ↗</span></span>
+          <strong>{item.title}</strong>
+          <span>{item.due && <b>{item.estimated ? "预计 " : "到期 "}{item.due}　</b>}{item.text}</span>
+          {item.reason&&<small>{item.reason}</small>}
+        </button>
+        {agenda&&desk&&<button type="button" className="work-follow" onClick={()=>desk.ask({label:item.title+" · "+item.text,scope,source:item.source,task:item.id})}>交给 Frontdesk →</button>}
+      </div>)}
     </section>}
     {!!report.review?.length && <details className="discovery__archive">
       <summary>归属待核对 · {report.review.length} 封</summary>
@@ -129,8 +163,15 @@ export function DiscoveryReport(props: Props) {
     {categories.map(category => <section className="discovery__section" key={category}>
       <h3>{category}</h3>
       {report.groups.filter(group => group.category === category).map(group =>
-        <details className="discovery__group" key={group.id || group.name}>
-          <summary>
+        <details open={expanded.current.has(group.id||group.name)} onToggle={e=>{
+          const key=group.id||group.name;
+          if(e.currentTarget.open)expanded.current.add(key);else expanded.current.delete(key);
+        }} data-group={group.id} className="discovery__group" key={group.id || group.name}>
+          <summary onClick={e=>{
+            const data=desk?.personal.data;
+            if(group.id&&data?.auto&&!data.paused&&!data.temporary&&!(e.currentTarget.parentElement as HTMLDetailsElement).open)
+              void desk?.observe?.(data.scope,group.id).catch(()=>{/* Optional interaction counts must not interrupt opening a project. */});
+          }}>
             <span className="discovery__row">
               <strong>{priorityFor(group) && <PriorityBadge/>}{group.name}</strong>
               <span>{group.latest.slice(5).replace("-", "/")} · {group.sources.length} 封{group.tasks && " · "+group.tasks.filter(t=>!t.done).length+" 项待办"}</span>
@@ -139,6 +180,7 @@ export function DiscoveryReport(props: Props) {
           </summary>
           <div className="discovery__body">
             <p>{group.summary}</p>
+            {desk&&agenda&&<button type="button" onClick={()=>desk.ask({scope,group:group.id,label:group.name})}>就这个项目提问 →</button>}
             {group.detail && <p>{group.detail}</p>}
             {group.tasks ? group.tasks.filter(t=>!t.done).map(t=><TaskLine key={t.id} task={t} priority={priorityFor(group,t)} save={save} busy={busy} open={open}/>)
               : <p><strong>建议跟进　</strong>{group.action}</p>}
@@ -148,16 +190,18 @@ export function DiscoveryReport(props: Props) {
             </div>
             <details className="discovery__archive">
               <summary>全部往来 · {group.sources.length} 封</summary>
-              {group.sources.map(s => <button key={s.id} type="button" onClick={() => open(s.id)}>
+              <div className="desk-timeline">
+              {[...group.sources].sort((a,b)=>(b.at||"").localeCompare(a.at||"")).map(s => <button key={s.id} type="button" onClick={() => open(s.id)}>
                 <span>{s.date}　{s.direction}{s.partial && " · 部分解析"}</span>{s.subject || "无主题"}
                 {s.progress && <small>{s.progress}</small>}
                 {s.quote && <small>“{s.quote}”</small>}
               </button>)}
+              </div>
             </details>
           </div>
         </details>
       )}
     </section>)}
     </>}
-  </article>;
+  </article></Plan.Provider>;
 }

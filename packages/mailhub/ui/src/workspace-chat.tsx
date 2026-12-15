@@ -4,7 +4,7 @@ import type { Period } from "./project-panel.js";
 import type { TrackerTab } from "./discovery-report.js";
 import "./workspace-chat.css";
 
-export type WorkspaceView = "outbox" | "screening" | "projects" | "organize" | "assistant";
+export type WorkspaceView = "mailbox" | "outbox" | "screening" | "projects" | "organize" | "assistant";
 export interface Conversation {
   id: string;
   title: string;
@@ -36,7 +36,7 @@ export interface ThreadCommand {
 }
 export type Manage = (command: ThreadCommand) => Promise<boolean>;
 export type SearchHistory = (query: string) => Promise<{items: Conversation[]}>;
-const viewNames: Record<WorkspaceView,string> = {outbox:"邮件", projects:"项目跟踪", screening:"简历筛选", organize:"快速整理",assistant:"我的助理"};
+const viewNames: Record<WorkspaceView,string> = {mailbox:"全部邮件",outbox:"草稿与发送", projects:"项目跟踪", screening:"简历筛选", organize:"快速整理",assistant:"我的助理"};
 const paths = {
   plus:"M12 5v14M5 12h14",
   history:"M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4 0v5l3 2",
@@ -56,8 +56,8 @@ function Icon({name}: {name:keyof typeof paths}) {
   </svg>;
 }
 
-interface NavigationProps {view: WorkspaceView; projects: boolean; organize:boolean; busy: boolean; go: (view: WorkspaceView) => void;}
-export function WorkspaceNavigation({view,projects,organize,busy,go}:NavigationProps) {
+interface NavigationProps {mailbox?:boolean; view: WorkspaceView; projects: boolean; organize:boolean; busy: boolean; go: (view: WorkspaceView) => void;}
+export function WorkspaceNavigation({view,mailbox,projects,organize,busy,go}:NavigationProps) {
   const [open,setOpen]=useState(false);
   const anchor=useRef<HTMLDivElement>(null);
   const toggle=useRef<HTMLButtonElement>(null);
@@ -75,7 +75,7 @@ export function WorkspaceNavigation({view,projects,organize,busy,go}:NavigationP
     };
   },[open]);
   return <div className="resume-screening__view-toggle" role="group" aria-label="右侧工作区内容">
-    <button type="button" disabled={busy} aria-pressed={view==="outbox"} onClick={()=>go("outbox")}>邮件</button>
+    <button type="button" disabled={busy} aria-pressed={view==="outbox"||view==="mailbox"} onClick={()=>go(mailbox?"mailbox":"outbox")}>邮件</button>
     {projects && <button type="button" disabled={busy} aria-pressed={view==="projects"} onClick={()=>go("projects")}>项目跟踪</button>}
     <div className="workspace-more" ref={anchor}>
       <button type="button" ref={toggle} disabled={busy} aria-expanded={open} aria-pressed={view==="screening"||view==="organize"}

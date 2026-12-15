@@ -20,6 +20,8 @@ from local_host.conversations import (
     hidden_count,
 )
 from local_host.mail_chat import WorkspaceMailChat
+from local_host.mailbox_view import MailboxIndex
+from local_host.selected_mail import MailSelection, review as review_selection
 from local_host.organizer import Organizer, wants_organization
 from local_host.personal import Change, Personal, now
 from local_host.resume_screening import ScreeningService
@@ -87,6 +89,8 @@ class ChatMessage(TypedDict):
     organize_id: NotRequired[str]
     project_query: NotRequired[bool]
     tracking_scope: NotRequired[str]
+    mail_scope: NotRequired[str]
+    mail_sources: NotRequired[list[dict[str, str]]]
 
 
 class ScreeningChatError(RuntimeError):
@@ -105,9 +109,11 @@ class ScreeningChat:
         projects: ProjectInbox | None = None,
         organizer: Organizer | None = None,
         personal: Personal | None = None,
+        mailbox: MailboxIndex | None = None,
     ) -> None:
         self.service = service
         self.mail = mail
+        self.mailbox = mailbox or MailboxIndex(service)
         self.projects = projects
         self.organizer = organizer
         self.personal = personal
@@ -145,7 +151,14 @@ class ScreeningChat:
                 and not self.service.store.jobs()
             ):
                 view = "projects"
-            if view not in {"outbox", "screening", "projects", "organize", "assistant"}:
+            if view not in {
+                "outbox",
+                "screening",
+                "projects",
+                "organize",
+                "assistant",
+                "mailbox",
+            }:
                 view = "outbox" if records else "screening"
         return {
             "messages": state["messages"][hidden_count(state) :],
@@ -177,6 +190,7 @@ class ScreeningChat:
         context: dict[str, str] | None = None,
         *,
         conversation_id: str | None = None,
+        selection_request: MailSelection | None = None,
     ) -> dict[str, Any]:
         if not isinstance(message, str):
             raise ScreeningChatError("chat_message_invalid")
@@ -190,7 +204,45 @@ class ScreeningChat:
             state = self._load_state()
             if conversation_id and state["thread_id"] != conversation_id:
                 raise ScreeningChatError("chat_thread_changed")
+            if selection_request:
+                # Explicit source focus takes precedence over old jobs, drafts and project references.
+                answer, draft_record, links = await review_selection(
+                    self, selection_request, message, state
+                )
+                state["last_view"] = (
+                    "outbox"
+                    if draft_record
+                    else (context or {}).get("view") or "mailbox"
+                )
+                if draft_record:
+                    state["last_outbox_id"] = draft_record["id"]
+                user = self._new_message("user", message)
+                focused_reply = self._new_message(
+                    "assistant",
+                    answer,
+                    outbox_id=draft_record["id"] if draft_record else None,
+                )
+                focused_reply["content"] = answer[:12000]
+                if links:
+                    focused_reply["mail_sources"] = links
+                for entry in (user, focused_reply):
+                    entry["mail_scope"] = selection_request.scope
+                    entry["project_query"] = True
+                    state["messages"].append(entry)
+                self._save_state(state)
+                return {
+                    "messages": self.history(),
+                    "view": state["last_view"],
+                    "job": None,
+                    "frontdesk": "selected_mail",
+                    "outbox": draft_record,
+                }
             route = None
+            if (context or {}).get("scope") and (
+                not self.personal
+                or not self.service.model_settings().ai_gateway_enabled
+            ):
+                raise ScreeningChatError("model_gateway_unconfigured")
             if (
                 self.personal
                 and self.service.store.config("account")
@@ -231,6 +283,24 @@ class ScreeningChat:
                         for g in groups[:20]
                     ],
                 )
+                if groups and session.get("brief") and not session["temporary"]:
+                    from local_host.workday import enrich
+
+                    work = {"groups": groups, "markdown": ""}
+                    enrich(self.personal, work)
+                    brief["workday"] = dict(
+                        summary=work["agenda"]["summary"],
+                        risk=work["agenda"]["risk"],
+                        priorities=work["priorities"][:6],
+                    )
+                selected = (context or {}).get("scope")
+                if selected:
+                    from local_host.workday import selection
+
+                    group, task = selection(self.personal, context)
+                    brief["selected_project"] = dict(project=group["name"], task=task)
+                if context and context.get("view"):
+                    brief["view"] = context["view"]
                 if not session["temporary"]:
                     brief["references"] = session["references"][:6]
                 if self.organizer and context and context.get("organize_id"):
@@ -250,7 +320,12 @@ class ScreeningChat:
                     raise ScreeningChatError("chat_thread_changed")
 
                 def respond(content, view=None):
-                    state["last_view"] = view or state.get("last_view") or "projects"
+                    state["last_view"] = (
+                        view
+                        or (context or {}).get("view")
+                        or state.get("last_view")
+                        or "projects"
+                    )
                     for role, text in (("user", message), ("assistant", content)):
                         entry = self._new_message(role, text)
                         entry["project_query"] = True
@@ -272,6 +347,37 @@ class ScreeningChat:
                     )
                 ):
                     route = "projects"
+                if selected and route in (
+                    "followup",
+                    "mail",
+                    "answer",
+                ):
+                    from local_host.workday import review, selection
+
+                    answer, draft, evidence = await review(
+                        self.personal, context, message, history
+                    )
+                    if (
+                        state["_key"] != self.conversations.key()
+                        or session["version"] != self.personal.state()["version"]
+                    ):
+                        raise ScreeningChatError("chat_thread_changed")
+                    chosen, _ = selection(self.personal, context)
+                    self.personal.observe(
+                        self.personal.key()[9:25], chosen["id"], "ask"
+                    )
+                    record = None
+                    if draft and self.mail and route in ("followup", "mail"):
+                        record = await self.mail.outbox.draft(**draft)
+                        state["last_outbox_id"] = record["id"]
+                        answer += "\n草稿已保存，请核对收件人和正文。没有发送。"
+                    result = respond(answer, "outbox" if record else None)
+                    result.update(
+                        outbox=record, evidence=evidence, frontdesk="followup"
+                    )
+                    return result
+                if route == "followup":
+                    return respond("请先选择要核对的项目、待办或原件。")
                 if route == "memory":
                     return respond(
                         await self.personal.remember(message, history), "assistant"
@@ -288,12 +394,20 @@ class ScreeningChat:
                         )
                     )
                     label = "本人已发送" if learning == "style" else "项目邮件"
-                    count = sum(
-                        not item["confirmed"] and item["origin"] == label
-                        for item in updated["items"]
+                    items = [m for m in updated["items"] if m["origin"] == label]
+                    active = sum(m["availability"] == "自动生效" for m in items)
+                    tentative = sum(m["availability"] == "暂定参考" for m in items)
+                    question = next(
+                        (
+                            m.get("question")
+                            for m in items
+                            if m["availability"] == "待核实" and m.get("question")
+                        ),
+                        "",
                     )
                     return respond(
-                        f"已分析{label}，有 {count} 条建议待确认。请在右侧核对原件和建议。",
+                        f"已分析{label}。{active} 条自动生效，{tentative} 条仅供参考。"
+                        + question,
                         "assistant",
                     )
                 if route == "references":
@@ -684,6 +798,36 @@ class ScreeningChat:
                         None,
                         period,
                     )
+                if self.personal and report.get("events") is not None:
+                    from local_host.workday import enrich
+
+                    enrich(self.personal, report)
+                    agenda = report["agenda"]
+                    if re.search("周报|近七天", message) and agenda["week"]:
+                        return "近七天进展\n" + agenda["week"], None, period
+                    if re.search("日报|今日摘要", message) and agenda["summary"]:
+                        return agenda["summary"] + "\n" + agenda["risk"], None, period
+                    if re.search("待办|到期|跟进事项", message):
+                        ranked_tasks = [
+                            (g, t) for g in groups for t in g["tasks"] if not t["done"]
+                        ]
+                        ranked_tasks.sort(
+                            key=lambda item: agenda["meta"][item[1]["id"]]["rank"]
+                        )
+                        items = [
+                            g["name"]
+                            + " · "
+                            + ("预计 " if t["estimated"] else "")
+                            + (t["due"] or "日期未定")
+                            + "　"
+                            + t["text"]
+                            for g, t in ranked_tasks
+                        ]
+                        return (
+                            ("\n".join(items[:8]) or "目前没有未完成待办。"),
+                            None,
+                            period,
+                        )
                 start = (
                     today - timedelta(days=today.weekday())
                     if period == "week"
@@ -784,7 +928,9 @@ class ScreeningChat:
                 record: ChatMessage = {
                     "id": str(item.get("id") or uuid4()),
                     "role": item["role"],
-                    "content": content[:_MAX_MESSAGE_CHARS],
+                    "content": content[
+                        : 12000 if item.get("mail_scope") else _MAX_MESSAGE_CHARS
+                    ],
                     "created_at": created_at,
                 }
                 if isinstance(item.get("job_id"), str) and item["job_id"]:
@@ -793,6 +939,10 @@ class ScreeningChat:
                     record["outbox_id"] = item["outbox_id"]
                 if isinstance(item.get("organize_id"), str) and item["organize_id"]:
                     record["organize_id"] = item["organize_id"]
+                if item.get("mail_scope"):
+                    record["mail_scope"] = item["mail_scope"]
+                    if item.get("mail_sources"):
+                        record["mail_sources"] = item["mail_sources"]
                 if item.get("project_query") is True:
                     record["project_query"] = True
                 if item.get("tracking_scope"):

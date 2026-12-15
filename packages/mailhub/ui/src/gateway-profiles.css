@@ -1,0 +1,37 @@
+.gateway-profiles {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.gateway-profiles__item {
+  padding: 10px 12px;
+  border: 1px solid var(--mh-divider);
+  border-radius: 9px;
+}
+.gateway-profiles__item[data-current="true"] {
+  background: var(--mh-canvas);
+}
+.gateway-profiles__item b {
+  display: inline-block;
+  margin-inline-start: 10px;
+  font-size: 14px;
+  color: var(--rs-accent-text);
+}
+.gateway-profiles small {
+  display: block;
+  color: var(--rs-muted);
+  margin-top: 4px;
+  line-height: 1.55;
+  font-size: 14px;
+}
+.gateway-profiles__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 18px;
+  margin-top: 5px;
+}
+.gateway-profiles [role="alert"] {
+  color: var(--rs-danger, #ac3e36);
+}

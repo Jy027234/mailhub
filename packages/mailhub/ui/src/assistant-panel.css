@@ -174,6 +174,44 @@
   border-left: 3px solid var(--rs-border);
   color: var(--rs-muted);
 }
+.fd-profile > .fd-row:first-child {
+  justify-content: space-between;
+}
+.fd-profile > details {
+  border-top: 1px solid var(--rs-border);
+  padding: 8px 0;
+}
+.fd-profile > details > summary {
+  display: grid;
+  grid-template-columns: 6em minmax(0, 1fr) 1em;
+  align-items: baseline;
+  gap: 8px;
+}
+.fd-profile > details > summary::after {
+  content: "⌄";
+  text-align: center;
+}
+.fd-profile > details[open] > summary::after {
+  transform: rotate(180deg);
+}
+.fd-preview {
+  color: var(--rs-ink);
+  font-size: 17px;
+}
+.fd-profile > details:not([open]) .fd-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.fd-preview em {
+  font-style: normal;
+  color: var(--rs-muted);
+}
+.fd-basis {
+  padding-left: 12px;
+  border-left: 2px solid var(--rs-border);
+}
 @media (max-width: 760px) {
   .fd nav {
     gap: 2px 10px;

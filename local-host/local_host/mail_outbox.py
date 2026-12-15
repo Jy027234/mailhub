@@ -1,4 +1,4 @@
-"""Encrypted durable compose and forward outbox for the local workspace."""
+"""Encrypted durable compose, reply and forward outbox for the local workspace."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import binascii
 import builtins
 import copy
 import hashlib
+import re
 import smtplib
 import ssl
 from datetime import UTC, datetime
@@ -29,6 +30,9 @@ _MAX_SUBJECT = 300
 _MAX_BODY = 20_000
 _SMTP_POLICY = policy.SMTP.clone(cte_type="7bit")
 _SMTP_TIMEOUT = 30
+_THREAD_ID = re.compile(
+    r"<[^<>@\x00-\x20\x7f-\U0010ffff]+@[^<>@\x00-\x20\x7f-\U0010ffff]+>"
+)
 
 
 class MailOutboxError(RuntimeError):
@@ -221,6 +225,68 @@ class MailOutbox:
         self.service.store.outbox_insert(record)
         return _public(record)
 
+    async def from_original(
+        self,
+        *,
+        raw: bytes,
+        sender: str,
+        action: str,
+        to: builtins.list[str],
+        body_text: str,
+    ) -> dict[str, Any]:
+        current = self._sender()
+        if current.casefold() != sender.casefold():
+            raise MailOutboxError("mail_outbox_account_changed")
+        if action not in {"reply", "forward"} or not raw:
+            raise MailOutboxError("mail_outbox_source_invalid")
+        if len(raw) > MAX_MESSAGE_BYTES:
+            raise MailOutboxError("mail_outbox_message_too_large")
+        original = BytesParser(policy=policy.default).parsebytes(raw, headersonly=True)
+        if not original.keys():
+            raise MailOutboxError("mail_outbox_source_invalid")
+        reply = action == "reply"
+        prefix = "Re:" if reply else "Fwd:"
+        subject = " ".join(str(original.get("Subject", "")).split()) or "（无主题）"
+        if not subject.casefold().startswith(prefix.casefold()):
+            subject = f"{prefix} {subject}"
+        subject, body_text = _content(subject[:_MAX_SUBJECT], body_text)
+        if not body_text.strip():
+            body_text = "你好，" if reply else "你好，\n\n转发这封邮件供你查看。"
+        item = self._new_item(subject, None, current)
+        if reply:
+            target = original.get("Reply-To") or original.get("From")
+            if not target or target.defects:
+                raise MailOutboxError("mail_outbox_recipient_invalid")
+            recipients = _recipients(
+                [address.addr_spec for address in target.addresses], allow_empty=False
+            )
+            # Only copy message IDs into thread headers, never arbitrary header text.
+            parent = _THREAD_ID.search(str(original.get("Message-ID", "")))
+            if parent:
+                references = _THREAD_ID.findall(str(original.get("References", "")))
+                if not references:
+                    references = _THREAD_ID.findall(
+                        str(original.get("In-Reply-To", ""))
+                    )
+                item["_in_reply_to"] = parent.group()
+                item["_references"] = " ".join([*references, parent.group()])
+        else:
+            recipients = _recipients(to, allow_empty=True)
+            item["_source_raw"] = base64.b64encode(raw).decode("ascii")
+        record = self._new_record(
+            kind=action,
+            sender=current,
+            to=recipients,
+            subject=subject,
+            body_text=body_text,
+            source_job_id=None,
+            source_result_ids=[],
+            items=[item],
+        )
+        self._prepare_if_complete(record, item, None if reply else raw)
+        self.service.store.outbox_insert(record)
+        return _public(record)
+
     async def forward(
         self,
         to: builtins.list[str],
@@ -300,10 +366,7 @@ class MailOutbox:
         record["status"] = "draft"
         record["revision"] += 1
         for item in record["items"]:
-            if record["kind"] == "compose":
-                item["subject"] = subject
-            else:
-                item["subject"] = subject
+            item["subject"] = subject
             item["status"] = "pending"
             item["error_code"] = None
             item["_sent_copy_state"] = "not_started"
@@ -481,6 +544,9 @@ class MailOutbox:
         message["Subject"] = subject
         message["Date"] = format_datetime(datetime.now(UTC))
         message["Message-ID"] = item["message_id"]
+        if item.get("_in_reply_to"):
+            message["In-Reply-To"] = item["_in_reply_to"]
+            message["References"] = item["_references"]
         message.set_content(
             body_text or ("你好，\n\n转发这封邮件供你查看。" if raw else "")
         )

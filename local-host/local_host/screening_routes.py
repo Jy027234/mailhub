@@ -8,16 +8,17 @@ import hmac
 import json
 import secrets
 import time
-from dataclasses import replace
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from mailhub.resumes.screening import Criteria
+from local_host.gateway_profiles import gateway_routes
 from local_host.resume_screening import ScreeningError, ScreeningService
 from local_host.mail_chat import WorkspaceMailChat
+from local_host.mailbox_view import MailboxIndex, mailbox_routes
+from local_host.selected_mail import MailSelection
 from local_host.mail_outbox import MailOutbox
 from local_host.project_inbox import ProjectInbox
 from local_host.project_routes import project_routes
@@ -75,14 +76,16 @@ class ConnectBody(BaseModel):
     authorization_code: str = Field(min_length=1, max_length=512)
 
 
-class GatewayBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    base_url: str = Field(min_length=8, max_length=1000)
-    model: str = Field(min_length=1, max_length=200)
-    api_key: str = Field(default="", max_length=2000)
-
-
 class ChatContext(BaseModel):
+    mail: MailSelection | None = None
+    scope: str | None = Field(default=None, max_length=64)
+    group: str | None = Field(default=None, max_length=80)
+    task: str | None = Field(default=None, max_length=80)
+    source: str | None = Field(default=None, max_length=80)
+    view: (
+        Literal["projects", "assistant", "screening", "organize", "outbox", "mailbox"]
+        | None
+    ) = None
     model_config = ConfigDict(extra="forbid")
     mode: Literal["organize"] | None = None
     organize_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
@@ -98,6 +101,12 @@ class ChatBody(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     context: ChatContext | None = None
     conversation_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+
+
+class ProjectInterest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope: str = Field(max_length=64)
+    project: str = Field(max_length=80)
 
 
 class HistorySearch(BaseModel):
@@ -127,12 +136,14 @@ def build_screening_routes(
 ) -> APIRouter:
     router = APIRouter(prefix=prefix)
     organizer = organizer or Organizer(service)
+    index = MailboxIndex(service)
     chat = ScreeningChat(
         service,
         WorkspaceMailChat(service, outbox, personal),
         projects,
         organizer,
         personal,
+        mailbox=index,
     )
 
     def local_request(request: Request) -> None:
@@ -155,6 +166,7 @@ def build_screening_routes(
             service.settings.service_token, request.cookies.get(COOKIE, ""), "session"
         )
 
+    router.include_router(mailbox_routes(index), dependencies=[Depends(session)])
     if projects:
         router.include_router(project_routes(projects), dependencies=[Depends(session)])
 
@@ -179,6 +191,7 @@ def build_screening_routes(
             in {
                 "screening_job_not_found",
                 "screening_message_not_found",
+                "mail_selection_changed",
                 "mail_outbox_record_not_found",
                 "chat_thread_not_found",
                 "organize_not_found",
@@ -236,49 +249,15 @@ def build_screening_routes(
         except Exception as exc:
             raise failure(exc) from None
 
-    @router.post("/gateway", dependencies=[Depends(session)])
-    async def configure_gateway(body: GatewayBody) -> dict[str, Any]:
+    def require_gateway_idle() -> None:
         if projects:
             projects.require_idle()
         if service.active_id():
             raise failure(ScreeningError("screening_job_active"))
-        try:
-            parsed = urlsplit(body.base_url)
-        except ValueError:
-            raise HTTPException(
-                422, detail={"code": "model_gateway_url_invalid"}
-            ) from None
-        if parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise HTTPException(422, detail={"code": "model_gateway_url_invalid"})
-        previous = service.model_settings()
-        key = body.api_key or (
-            previous.ai_gateway_api_key
-            if previous.ai_gateway_url == body.base_url
-            else ""
-        )
-        if not key:
-            raise HTTPException(422, detail={"code": "model_gateway_key_required"})
-        candidate = replace(
-            previous,
-            ai_gateway_url=body.base_url,
-            ai_gateway_model=body.model,
-            ai_gateway_api_key=key,
-        )
-        try:
-            candidate.validate()
-        except ValueError:
-            raise HTTPException(
-                422, detail={"code": "model_gateway_configuration_invalid"}
-            ) from None
-        service.store.set_config(
-            "gateway", {"base_url": body.base_url, "model": body.model, "api_key": key}
-        )
-        service.gateway = {"status": "unknown", "model": body.model, "code": None}
-        return service.status()["gateway"]
 
-    @router.post("/gateway/check", dependencies=[Depends(session)])
-    async def check_gateway() -> dict[str, Any]:
-        return await service.check_gateway()
+    router.include_router(
+        gateway_routes(service, require_gateway_idle), dependencies=[Depends(session)]
+    )
 
     @router.get("/jobs", dependencies=[Depends(session)])
     async def jobs() -> dict[str, Any]:
@@ -287,6 +266,17 @@ def build_screening_routes(
     @router.get("/chat", dependencies=[Depends(session)])
     async def conversation() -> dict[str, Any]:
         return chat.snapshot()
+
+    @router.post("/search", dependencies=[Depends(session)])
+    async def search(body: HistorySearch):
+        from local_host.workspace_search import search_local
+        import asyncio
+
+        key = chat.conversations.key()
+        items = await asyncio.to_thread(search_local, chat, body.query)
+        if key != chat.conversations.key():
+            raise failure(ScreeningError("personal_changed"))
+        return {"items": items}
 
     @router.post("/chat/history", dependencies=[Depends(session)])
     async def chat_history(body: HistorySearch) -> dict[str, Any]:
@@ -306,7 +296,10 @@ def build_screening_routes(
         try:
             result = await chat.send(
                 body.message.strip(),
-                body.context.model_dump(exclude_none=True) if body.context else None,
+                body.context.model_dump(exclude_none=True, exclude={"mail"})
+                if body.context
+                else None,
+                selection_request=body.context.mail if body.context else None,
                 conversation_id=body.conversation_id,
             )
             result["conversation"] = chat.snapshot()["conversation"]
@@ -319,6 +312,11 @@ def build_screening_routes(
             raise failure(exc) from None
 
     if personal:
+
+        @router.post("/assistant/interest", dependencies=[Depends(session)])
+        async def interest(body: ProjectInterest):
+            personal.observe(body.scope, body.project, "open")
+            return {"ok": True}
 
         @router.get("/assistant", dependencies=[Depends(session)])
         async def personal_dashboard():

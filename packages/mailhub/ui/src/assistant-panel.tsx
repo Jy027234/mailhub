@@ -1,10 +1,12 @@
-import { useEffect, useState, useRef } from "react";
+import {Desk} from "./workday.js";
+import { useContext,useEffect, useState, useRef } from "react";
 import "./assistant-panel.css";
 
 const kinds = {
-  identity: "身份",
-  role: "项目职责",
+  identity: "身份与称谓",
   focus: "重点关注",
+  role: "项目职责",
+  relationship: "业务关系",
   style: "写作习惯",
   preference: "个人偏好",
 };
@@ -17,6 +19,9 @@ interface Memory {
   kind: Kind;
   text: string;
   confirmed: boolean;
+  confidence?: "high" | "medium" | "low";
+  question?: string;
+  history?: { at: string; text: string; origin: string }[];
   project: string;
   origin: string;
   reason: string;
@@ -25,6 +30,7 @@ interface Memory {
   updated: string;
 }
 interface Reminder {
+  task:string;group:string;snooze?:string;
   id: string;
   project: string;
   due: string;
@@ -35,6 +41,14 @@ interface Reminder {
   dismissed: boolean;
 }
 interface Personal {
+  auto_style?:boolean;
+  research_available?:boolean;
+  subscriptions?:string[];
+  research_status?:Record<string,{day:string;result:string}>;
+  channels?:string[];
+  channel?:string;
+  notification?:{day:string;result:string};
+  tracking_scope?:string;
   engine: string;
   version: number;
   scope: string;
@@ -143,7 +157,8 @@ function calendar(r: Reminder) {
       .replace(/\\/g, "\\\\")
       .replace(/\r?\n|\r/g, "\\n")
       .replace(/[,;]/g, "\\$&");
-  const date = r.due.replaceAll("-", "");
+  const start = new Date(Math.max(new Date(r.due+"T09:00:00+08:00").getTime(),Date.now()+30*60000));
+  const date=start.toISOString().replace(/[-:]/g,"").split(".")[0]+"Z";
   const title = escape((r.estimated ? "[预估] " : "") + r.project + " · " + r.text);
   const stamp = new Date().toISOString().replace(/[-:]/g, "").split(".")[0] + "Z";
   const lines = [
@@ -153,7 +168,7 @@ function calendar(r: Reminder) {
     "BEGIN:VEVENT",
     "UID:" + r.id + "@mailhub.local",
     "DTSTAMP:" + stamp,
-    "DTSTART:" + date + "T010000Z",
+    "DTSTART:" + date,
     "DURATION:PT30M",
     "SUMMARY:" + title,
     "BEGIN:VALARM",
@@ -167,7 +182,9 @@ function calendar(r: Reminder) {
   ];
   return "data:text/calendar;charset=utf-8," + encodeURIComponent(lines.join("\r\n"));
 }
-const tabs = ["身份与职责", "记忆", "提醒", "项目参考"] as const;
+const tabs = ["个人画像", "记忆", "提醒", "项目参考"] as const;
+const usable = (m: Memory) => ["已确认", "自动生效", "暂定参考"].includes(m.availability);
+const conflict = (m: Memory) => m.availability === "待核实";
 const stamp = (s: string) =>
   new Date(s).toLocaleString("zh-CN", {
     month: "numeric",
@@ -186,6 +203,8 @@ export function AssistantPanel({
   open: (id: string) => void;
 }) {
   const { data: d, error, change, busy, reload } = model;
+  const desk=useContext(Desk);
+  const [undo,restore]=useState<Reminder>();
   const [tab, setTab] = useState(initialTab);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
@@ -202,31 +221,66 @@ export function AssistantPanel({
     );
   const name = (id: string) => d.projects.find((p) => p.id === id)?.name ?? (id ? "历史项目" : "");
   const source = (id: string) => d.projects.flatMap((p) => p.sources).find((s) => s.id === id);
-  const pending = d.items.filter((m) => !m.confirmed);
-  const active = d.items.filter((m) => m.availability === "已确认");
+  const active = d.items.filter(usable).sort((a, b) =>
+    Number(a.availability === "暂定参考") - Number(b.availability === "暂定参考") ||
+    Number(b.confirmed) - Number(a.confirmed) || b.updated.localeCompare(a.updated)
+  );
+  const question = d.items.find(conflict);
   const reminders = d.reminders.filter((r) => !r.dismissed);
   const locked = d.temporary || d.paused;
   const selected =
     project ||
-    d.items.find((m) => m.availability === "已确认" && m.kind === "focus" && name(m.project))?.project ||
+    active.find((m) => m.kind === "focus" && name(m.project))?.project ||
     d.projects[0]?.id ||
     "";
   const matches = d.items
     .filter((m) =>
-      tab === 0
-        ? ["role", "identity", "focus"].includes(m.kind)
-        : (filter === "all" ||
-            (filter === "pending" ? !m.confirmed : filter === "active" ? m.confirmed : m.kind === filter)) &&
-          [name(m.project), m.text, m.reason, kinds[m.kind]]
+      (filter === "all" ||
+            (filter === "pending" ? conflict(m) : filter === "active" ? usable(m) : m.kind === filter)) &&
+          [name(m.project), m.text, m.reason, m.question, kinds[m.kind]]
             .join(" ")
             .toLowerCase()
             .includes(query.trim().toLowerCase()),
     )
     .sort(
       (a, b) =>
-        Number(a.confirmed) - Number(b.confirmed) ||
-        Number(b.kind === "identity") - Number(a.kind === "identity"),
+        Number(conflict(b)) - Number(conflict(a)) || Number(usable(b)) - Number(usable(a)) ||
+        b.updated.localeCompare(a.updated),
     );
+  function manage(category = "all") {
+    setQuery("");
+    setFilter(category);
+    setTab(1);
+    edit(undefined);
+    say("");
+    setConfirm("");
+  }
+  function modify({ id, project, kind, text, expires }: Memory) {
+    edit({ id, project, kind, text, expires });
+  }
+  function basis(m: Memory) {
+    return (
+      <div className="fd-basis">
+        <p>{m.origin} · {stamp(m.updated)} · {m.availability}
+          {m.expires && " · 有效至 " + m.expires}
+        </p>
+        {m.reason && <p>{m.reason.replaceAll("my_display_name", "发件人显示名")}</p>}
+        {m.project && <p>{Object.entries(d?.relations?.[m.project] ?? {})
+          .map(([label, n]) => label + " " + n).join(" · ")}</p>}
+        {m.evidence.map((id) => (
+          <button className="source" key={id} onClick={() => open(id)}>
+            {source(id)?.subject || "查看原件"} ↗
+          </button>
+        ))}
+        {m.history?.length ? (
+          <details>
+            <summary>修改记录</summary>
+            {m.history.map((h, index) => <p key={index}>{stamp(h.at)} · {h.origin} · {h.text}</p>)}
+          </details>
+        ) : null}
+      </div>
+    );
+  }
   async function run(action: string, values = {}, success = "已更新") {
     say("");
     setConfirm("");
@@ -235,6 +289,13 @@ export function AssistantPanel({
       edit(undefined);
       if (action === "gather") write("");
     }
+  }
+  async function complete(r:Reminder,done:boolean){
+    if(!desk?.projects||!d?.tracking_scope)return;
+    try{
+      await desk.projects("/discovery/task",{method:"POST",body:{scope:d.tracking_scope,id:r.task,done,due:r.due}});
+      restore(done?r:undefined);say(done?"已标记完成":"已恢复待办");desk.refresh();
+    }catch{say("待办更新失败，请刷新后重试。")}
   }
   function destructive(id: string, label: string, action: () => void) {
     return confirm === id ? (
@@ -313,9 +374,6 @@ export function AssistantPanel({
       <header>
         <div>
           <h2>我的助理</h2>
-          <p>
-            {d.temporary ? 0 : active.length} 条记忆生效 · {pending.length} 条待确认
-          </p>
         </div>
         <button
           disabled={!!busy}
@@ -345,7 +403,7 @@ export function AssistantPanel({
       {d.temporary && <p>个人记忆已停用。对话历史仍会保留，助理仍可查看项目数据。</p>}
       {d.paused && !d.temporary && (
         <p>
-          已暂停学习。已确认的记忆仍可使用。<button onClick={() => run("resume")}>恢复学习</button>
+          已暂停学习。已有的有效记忆仍可使用。<button onClick={() => run("resume")}>恢复学习</button>
         </p>
       )}
       {error ? (
@@ -357,29 +415,52 @@ export function AssistantPanel({
       )}
       <fieldset disabled={!!busy}>
         {tab === 0 && (
-          <div className="fd-note">
+          <section className="fd-profile" aria-label="助理对你的了解">
             <div className="fd-row">
-              <strong>{d.projects.length} 个项目</strong>
-              <span>{d.analysis_at ? "更新于 " + stamp(d.analysis_at) : "根据项目原件识别"}</span>
-              <button
-                className="primary"
-                disabled={locked}
-                onClick={() => run("analyze", {}, "已重新核对项目邮件")}
-              >
-                {d.analysis_at ? "重新识别" : "识别身份与职责"}
-              </button>
+              <strong>助理对你的了解</strong>
+              <button onClick={() => manage()}>管理记忆</button>
             </div>
-            <p>职责建议经你确认后生效。抄送仅表示知情。</p>
-            <label>
-              <input
-                type="checkbox"
-                checked={d.auto}
-                disabled={locked}
-                onChange={() => run(d.auto ? "manual" : "auto")}
-              />{" "}
-              新项目邮件到达后自动更新建议
-            </label>
-          </div>
+            {!locked && <p>{active.length
+              ? "有出入时，展开查看依据并纠正，也可以直接在对话中告诉我。"
+              : "我还不了解你。可以告诉我怎么称呼你，或说说最近最关心的项目。"}</p>}
+            {locked && !active.length && <p>暂无可用的个人记忆。</p>}
+            {question && (
+              <div className="fd-note">
+                {question.question || "有一条信息与已有记忆冲突，需要你核实。"}{" "}
+                <button onClick={() => manage("pending")}>核实冲突</button>
+              </div>
+            )}
+            {(Object.keys(kinds) as Kind[]).map((kind) => {
+              const group = active.filter((m) => m.kind === kind);
+              const m = group[0];
+              if (!m) return null;
+              return (
+                <details key={m.id}>
+                  <summary>
+                    <span>{kinds[kind]}</span>
+                    <span className="fd-preview">
+                      {m.project && <b>{name(m.project)} · </b>}
+                      {m.availability === "暂定参考" && <em>初步判断 · </em>}
+                      {m.text}
+                    </span>
+                  </summary>
+                  {basis(m)}
+                  {editing?.id === m.id ? editor() : (
+                    <div className="fd-row">
+                      <button onClick={() => modify(m)}>纠正</button>
+                      {group.length > 1 && <button onClick={() => manage(kind)}>查看全部{kinds[kind]}</button>}
+                    </div>
+                  )}
+                </details>
+              );
+            })}
+            <div className="fd-row">
+              <button disabled={locked} onClick={() => run("analyze", {}, "已重新核对项目邮件")}>
+                {d.analysis_at ? "重新分析项目邮件" : "分析项目邮件"}
+              </button>
+              <span>{d.analysis_at ? "上次分析于 " + stamp(d.analysis_at) : "从项目邮件中了解你的职责和业务关系"}</span>
+            </div>
+          </section>
         )}
         {tab === 1 && (
           <>
@@ -393,8 +474,8 @@ export function AssistantPanel({
               />
               <select aria-label="筛选记忆" value={filter} onChange={(e) => setFilter(e.target.value)}>
                 <option value="all">全部记忆</option>
-                <option value="pending">待确认</option>
-                <option value="active">已确认</option>
+                <option value="pending">待核实</option>
+                <option value="active">可用记忆</option>
                 {Object.entries(kinds).map(([k, v]) => (
                   <option key={k} value={k}>
                     {v}
@@ -409,23 +490,26 @@ export function AssistantPanel({
               </button>
             </div>
             {editing?.id === "" && editor()}
-            <div className="fd-row">
-              <button
-                disabled={locked}
-                onClick={() => {
-                  setQuery("");
-                  setFilter("style");
-                  void run("style", {}, "已分析发件样本，请核对写作建议");
-                }}
-              >
-                学习写作习惯
-              </button>
-              <span>
-                {d.sample_count ? "已分析 " + d.sample_count + " 封本人发件" : "仅分析项目中本人已发送的邮件"}
-              </span>
-            </div>
             <details>
               <summary>学习与清除设置</summary>
+              <label>
+                <input type="checkbox" checked={d.auto ?? true} disabled={locked}
+                  onChange={() => run(d.auto === false ? "auto" : "manual")} />{" "}
+                根据新项目邮件自动更新画像
+              </label>
+              <p>为了解你的关注方向，助理只按项目记录近期查看和提问的次数。暂停学习后停止记录。</p>
+              <div className="fd-row">
+                <label>
+                  <input type="checkbox" checked={d.auto_style ?? true} disabled={locked}
+                    onChange={() => run(d.auto_style === false ? "auto_style" : "manual_style")} />{" "}
+                  从本人新发出的项目邮件中自动学习文风
+                </label>
+                <button disabled={locked} onClick={() => {
+                  manage("style");
+                  void run("style", {}, "已分析发件样本");
+                }}>学习写作习惯</button>
+                {d.sample_count ? <span>已分析 {d.sample_count} 封本人发件</span> : null}
+              </div>
               <p>清空后暂停学习并关闭提醒，移除本邮箱的记忆、建议和参考。原件、项目和对话历史保留。</p>
               <div className="fd-row">
                 <button onClick={() => run(d.paused ? "resume" : "pause")}>
@@ -436,78 +520,41 @@ export function AssistantPanel({
             </details>
           </>
         )}
-        {tab < 2 &&
-          matches.map((m) => (
-            <article key={m.id}>
-              <div className="fd-row">
-                <strong>{m.project ? kinds[m.kind] + " · " + name(m.project) : kinds[m.kind]}</strong>
-                <span className={m.confirmed ? "active" : "pending"}>{m.availability}</span>
-              </div>
-              {editing?.id === m.id ? (
-                editor()
-              ) : (
-                <>
-                  {m.replaces && <p>原记忆 · {d.items.find((r) => r.id === m.replaces)?.text}</p>}
-                  <div>{m.text}</div>
-                  {m.reason && <p>{m.reason.replaceAll("my_display_name", "发件人显示名")}</p>}
-                  <div className="fd-row">
-                    <span>
-                      {m.origin} · {stamp(m.updated)}
-                      {m.expires && " · 有效至 " + m.expires}
-                    </span>
-                    {m.project && (
-                      <span>
-                        {Object.entries(d.relations?.[m.project] ?? {})
-                          .map(([label, n]) => label + " " + n)
-                          .join(" · ")}
-                      </span>
-                    )}
-                    {m.evidence.length > 0 && (
-                      <details>
-                        <summary>查看依据 · {m.evidence.length}</summary>
-                        {m.evidence.map((id) => (
-                          <button className="source" key={id} onClick={() => open(id)}>
-                            {source(id)?.subject || "查看原件"} ↗
-                          </button>
-                        ))}
-                      </details>
-                    )}
-                  </div>
-                  <div className="fd-row">
-                    {!m.confirmed && (
-                      <button className="primary" onClick={() => run("accept", { id: m.id })}>
-                        {m.text === "申请遗忘" ? "确认遗忘" : m.replaces ? "确认更正" : "确认"}
-                      </button>
-                    )}
-                    {m.text !== "申请遗忘" && (
-                      <button
-                        onClick={() =>
-                          edit({
-                            id: m.id,
-                            project: m.project,
-                            kind: m.kind,
-                            text: m.text,
-                            expires: m.expires,
-                          })
-                        }
-                      >
-                        修改
-                      </button>
-                    )}
-                    {m.confirmed && (
-                      <button onClick={() => run(m.disabled ? "enable" : "disable", { id: m.id })}>
-                        {m.disabled ? "重新启用" : "停用"}
-                      </button>
-                    )}
-                    {destructive(m.id, m.confirmed ? "遗忘" : "忽略", () => run("forget", { id: m.id }))}
-                  </div>
-                </>
-              )}
-            </article>
-          ))}
-        {tab < 2 && !matches.length && (
-          <p>{tab === 0 ? "暂无职责建议。可以识别项目邮件，或在对话中介绍自己。" : "没有符合条件的记忆。"}</p>
-        )}
+        {tab === 1 && matches.map((m) => (
+          <article key={m.id}>
+            <div className="fd-row">
+              <strong>{m.project ? kinds[m.kind] + " · " + name(m.project) : kinds[m.kind]}</strong>
+              <span className={conflict(m) ? "pending" : usable(m) ? "active" : ""}>{m.availability}</span>
+            </div>
+            {editing?.id === m.id ? editor() : (
+              <>
+                {conflict(m) && m.question && <strong>{m.question}</strong>}
+                {m.replaces && d.items.some((r) => r.id === m.replaces) &&
+                  <p>原记忆 · {d.items.find((r) => r.id === m.replaces)?.text}</p>}
+                <div>{m.text}</div>
+                <details>
+                  <summary>查看依据{m.history?.length ? "与修改记录" : ""}</summary>
+                  {basis(m)}
+                </details>
+                <div className="fd-row">
+                  {(conflict(m) || m.availability === "暂定参考") && (
+                    <button className={conflict(m) ? "primary" : ""} onClick={() => run("accept", { id: m.id })}>
+                      {m.text === "申请遗忘" ? "确认遗忘" : m.replaces ? "确认更正" : "确认"}
+                    </button>
+                  )}
+                  {m.text !== "申请遗忘" && <button onClick={() => modify(m)}>修改</button>}
+                  {(usable(m) || m.availability === "已停用") && (
+                    <button onClick={() => run(m.availability === "已停用" ? "enable" : "disable", { id: m.id })}>
+                      {m.availability === "已停用" ? "重新启用" : "停用"}
+                    </button>
+                  )}
+                  {destructive(m.id, conflict(m) ? "忽略" : "遗忘", () => run("forget", { id: m.id }))}
+                </div>
+              </>
+            )}
+          </article>
+        ))}
+        {tab === 1 && !matches.length && <p>没有符合条件的记忆。</p>}
         {tab === 2 && (
           <>
             <div className="fd-note">
@@ -516,10 +563,18 @@ export function AssistantPanel({
                 工作台显示提醒
               </label>
               <p>
-                显示已逾期及未来三天的项目待办，优先列出已确认关注或职责的项目。导入日历后，按北京时间当天 9
-                点安排，提前 15 分钟提醒。
+                显示已逾期及未来三天的项目待办，优先列出你关注或负责的项目。导入日历后，按北京时间当天 9
+                点安排，若已过提醒时间则安排在半小时后，提前 15 分钟提醒。
               </p>
             </div>
+            {(!!d.channels?.length||d.channel)&&<div className="fd-note"><label>第三方提醒
+              <select value={d.channel||""} onChange={e=>run("channel",{id:e.target.value})}>
+                <option value="">不推送</option>
+                {d.channels?.map(key=><option key={key} value={key}>{key==="wecom"?"企业微信":"钉钉"}</option>)}
+              </select></label>
+              <p>开启后，在自动跟踪期间每天 9 点后推送一次近期提醒数量，不含项目名和正文。{d.notification&&d.notification.day+" · "+d.notification.result}</p>
+            </div>}
+            {undo&&<button type="button" onClick={()=>void complete(undo,false)}>撤销完成 · {undo.project}</button>}
             {d.reminders.map((r) => (
               <article key={r.id}>
                 <div className="fd-row">
@@ -527,12 +582,18 @@ export function AssistantPanel({
                   <span>
                     {r.estimated ? "预估 " : "到期 "}
                     {r.due}
-                    {r.dismissed ? " · 已忽略" : ""}
+                    {r.dismissed ? r.snooze&&Date.parse(r.snooze)>Date.now()?" · 延至 "+r.snooze.slice(5,16).replace("T"," "):" · 已忽略" : ""}
                   </span>
                 </div>
                 <div>{r.text}</div>
                 <p>{r.role || "项目提醒，个人分工待核实"}</p>
                 <div className="fd-row">
+                  {desk&&d.tracking_scope&&r.task&&<>
+                    <button onClick={()=>desk.ask({scope:d.tracking_scope!,group:r.group,source:r.source,task:r.task,label:r.project+" · "+r.text})}>交给 Frontdesk</button>
+                    <button onClick={()=>void complete(r,true)}>完成</button>
+                    {!r.dismissed&&<button onClick={()=>run("snooze",{id:r.id},"已延后两小时")}>两小时后提醒</button>}
+                    {!locked&&<button onClick={()=>{setTab(1);edit({id:"",kind:"role",project:r.group,text:""});}}>填写我的分工</button>}
+                  </>}
                   {r.source && <button onClick={() => open(r.source)}>查看原件 ↗</button>}
                   <a href={calendar(r)} download={"MailHub-" + r.due + ".ics"}>
                     导入日历
@@ -548,6 +609,10 @@ export function AssistantPanel({
         )}
         {tab === 3 && (
           <>
+            {selected&&(d.research_available||d.subscriptions?.includes(selected))&&<div className="fd-note">
+              <label><input type="checkbox" disabled={locked} checked={!!d.subscriptions?.includes(selected)} onChange={()=>run(d.subscriptions?.includes(selected)?"unsubscribe":"subscribe",{project:selected})}/>自动跟踪期间每天为此项目搜集一次已配置的资料</label>
+              {d.research_status?.[selected]&&<p>{d.research_status[selected].day} · {errors[d.research_status[selected].result]||d.research_status[selected].result}</p>}
+            </div>}
             <div className="fd-note">
               <label>
                 选择项目{" "}

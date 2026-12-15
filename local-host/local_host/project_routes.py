@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Header, Response
+from fastapi import APIRouter, Header, Response, Request
 from mailhub.projects import Period, ProjectSpec
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -74,15 +74,44 @@ class Claim(Input):
     source: int = Field(gt=0, lt=2**63)
 
 
+async def project_original(inbox: ProjectInbox, code: str, source: int) -> bytes:
+    if code == "discovery":
+        account, snapshot = inbox.tracker.current()
+        ref = snapshot.get("sources", {}).get(str(source))
+        if not ref or ref["folder"] not in {
+            item.get("folder_ref") for item in account.get("folders", [])
+        }:
+            raise ProjectError("project_not_found", 404)
+        try:
+            return await _load_raw(inbox.workspace, account, **ref)
+        except ScreeningError:
+            raise ProjectError("project_source_unavailable", 503) from None
+    account = inbox.account()
+    if code not in inbox.specs(account) or not 0 < source < 2**63:
+        raise ProjectError("project_not_found", 404)
+    return inbox.store.source(account["scope"], source, code)[0]
+
+
 def project_routes(inbox: ProjectInbox) -> APIRouter:
     router = APIRouter(prefix="/projects")
 
     @router.get("")
     async def dashboard(
-        code: str | None = None, period: Period = "week"
+        request: Request, code: str | None = None, period: Period = "week"
     ) -> dict[str, Any]:
         result = inbox.dashboard(code, period)
-        return {**result, **inbox.tracker.dashboard()}
+        data = {**result, **inbox.tracker.dashboard()}
+        personal = getattr(request.app.state, "personal", None)
+        if (
+            personal
+            and "discovery" in data
+            and "tracking" in data
+            and data["discovery"].get("events") is not None
+        ):
+            from local_host.workday import enrich
+
+            enrich(personal, data["discovery"])
+        return data
 
     @router.post("/discovery/automation")
     async def track(body: TrackingSetting) -> dict[str, bool]:
@@ -148,31 +177,14 @@ def project_routes(inbox: ProjectInbox) -> APIRouter:
         inbox.review(code, body.id, body.approve, body.expected_revision)
         return {"id": body.id, "status": "approved" if body.approve else "rejected"}
 
-    async def original(code: str, source: int) -> bytes:
-        if code == "discovery":
-            account, snapshot = inbox.tracker.current()
-            ref = snapshot.get("sources", {}).get(str(source))
-            if not ref or ref["folder"] not in {
-                item.get("folder_ref") for item in account.get("folders", [])
-            }:
-                raise ProjectError("project_not_found", 404)
-            try:
-                return await _load_raw(inbox.workspace, account, **ref)
-            except ScreeningError:
-                raise ProjectError("project_source_unavailable", 503) from None
-        account = inbox.account()
-        if code not in inbox.specs(account) or not 0 < source < 2**63:
-            raise ProjectError("project_not_found", 404)
-        return inbox.store.source(account["scope"], source, code)[0]
-
     @router.get("/{code}/sources/{source}")
     async def message(code: str, source: int) -> dict[str, Any]:
-        return await present_message(await original(code, source))
+        return await present_message(await project_original(inbox, code, source))
 
     @router.get("/{code}/sources/{source}/raw")
     async def raw(code: str, source: int) -> Response:
         return Response(
-            await original(code, source),
+            await project_original(inbox, code, source),
             media_type="message/rfc822",
             headers={
                 "Content-Disposition": 'attachment; filename="mailhub-project.eml"'

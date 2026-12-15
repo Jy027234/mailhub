@@ -7,6 +7,7 @@ import logging
 import re
 import zipfile
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import closing
 from email import policy
 from email.parser import BytesParser
 from html.parser import HTMLParser
@@ -19,6 +20,10 @@ MAX_PDF_PAGES = 40
 MAX_ZIP_ENTRIES = 1_000
 MAX_ZIP_EXPANDED_BYTES = 40 * 1024 * 1024
 MAX_DOCX_XML_BYTES = 12 * 1024 * 1024
+MAX_EXCEL_BYTES = 8 * 1024 * 1024
+MAX_EXCEL_SHEETS = 32
+MAX_EXCEL_ROWS = 10_000
+MAX_EXCEL_COLUMNS = 256
 
 
 class _HTMLTextParser(HTMLParser):
@@ -370,6 +375,127 @@ def _extract_docx(data: bytes, issues: list[str]) -> tuple[str, str]:
         return "", "unreadable"
 
 
+def _excel_text(
+    sheets: Iterable[tuple[str, Iterable[Sequence[object]]]], issues: list[str]
+) -> tuple[str, str]:
+    output = io.StringIO()
+    remaining_rows = MAX_EXCEL_ROWS
+    truncated = False
+    for index, (name, rows) in enumerate(sheets):
+        if index >= MAX_EXCEL_SHEETS:
+            _add_issue(issues, "excel_sheet_limit")
+            truncated = True
+            break
+        heading = f"[工作表 {name}]\n"
+        for number, row in enumerate(rows, 1):
+            if not remaining_rows:
+                _add_issue(issues, "excel_row_limit")
+                return output.getvalue().rstrip(), "truncated"
+            remaining_rows -= 1
+            if len(row) > MAX_EXCEL_COLUMNS:
+                truncated = True
+                _add_issue(issues, "excel_column_limit")
+            previous = 0
+            for column, value in enumerate(row[:MAX_EXCEL_COLUMNS], 1):
+                if value is None or value == "":
+                    continue
+                prefix = "" if previous else f"{heading}{number}"
+                heading = ""
+                prefix += "\t" * (column - previous)
+                previous = column
+                remaining = MAX_SOURCE_CHARS - output.tell()
+                raw = str(value)
+                cell = re.sub(r"[\r\n\t]", " ", raw[:remaining])
+                output.write((prefix + cell)[:remaining])
+                if len(prefix) + len(raw) > remaining:
+                    _add_issue(issues, "text_truncated_size_limit")
+                    return output.getvalue().rstrip(), "truncated"
+            if previous and output.tell() < MAX_SOURCE_CHARS:
+                output.write("\n")
+    if not output.tell() and not truncated:
+        _add_issue(issues, "excel_no_text")
+        return "", "unreadable"
+    return output.getvalue().rstrip(), "truncated" if truncated else "extracted"
+
+
+def _xls_rows(book: Any, index: int) -> Iterable[list[object]]:
+    import xlrd  # type: ignore[import-untyped]
+
+    sheet = book.sheet_by_index(index)
+    for row_index in range(sheet.nrows):
+        values = []
+        for cell in sheet.row(row_index):
+            value = cell.value
+            if cell.ctype == xlrd.XL_CELL_DATE:
+                value = xlrd.xldate_as_datetime(value, book.datemode)
+            elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
+                value = bool(value)
+            elif cell.ctype == xlrd.XL_CELL_ERROR:
+                value = xlrd.error_text_from_code.get(value, "#ERROR")
+            values.append(value)
+        yield values
+
+
+def _xls_sheets(book: Any) -> Iterable[tuple[str, Iterable[list[object]]]]:
+    for index, name in enumerate(book.sheet_names()):
+        yield name, _xls_rows(book, index)
+        book.unload_sheet(index)
+
+
+def _xlsx_sheets(book: Any) -> Iterable[tuple[str, Iterable[Sequence[object]]]]:
+    for sheet in book.worksheets:
+        # Ignore stale or oversized dimensions. Stream the actual rows instead.
+        sheet.reset_dimensions()
+        yield sheet.title, sheet.iter_rows(values_only=True)
+
+
+def _extract_excel(data: bytes, issues: list[str]) -> tuple[str, str]:
+    if len(data) > MAX_EXCEL_BYTES:
+        _add_issue(issues, "excel_size_limit")
+        return "", "unreadable"
+    try:
+        if data.startswith(b"PK"):
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                entries = archive.infolist()
+                if len(entries) > MAX_ZIP_ENTRIES:
+                    _add_issue(issues, "xlsx_zip_entry_limit")
+                    return "", "unreadable"
+                if sum(entry.file_size for entry in entries) > MAX_ZIP_EXPANDED_BYTES:
+                    _add_issue(issues, "xlsx_zip_expansion_limit")
+                    return "", "unreadable"
+                if any(
+                    entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                    or entry.flag_bits & 1
+                    for entry in entries
+                ):
+                    raise ValueError("Unsupported Excel archive")
+            import openpyxl  # type: ignore[import-untyped]
+
+            if not openpyxl.DEFUSEDXML:
+                raise ImportError("Excel XML protection unavailable")
+            with closing(
+                openpyxl.load_workbook(
+                    io.BytesIO(data), read_only=True, data_only=True, keep_links=False
+                )
+            ) as book:
+                return _excel_text(_xlsx_sheets(book), issues)
+
+        if not data:
+            raise ValueError("Empty workbook")
+        import xlrd
+
+        with xlrd.open_workbook(
+            file_contents=data, on_demand=True, ragged_rows=True, logfile=io.StringIO()
+        ) as legacy:
+            return _excel_text(_xls_sheets(legacy), issues)
+    except ImportError:
+        _add_issue(issues, "excel_reader_unavailable")
+        return "", "unsupported"
+    except Exception:
+        _add_issue(issues, "excel_unreadable")
+        return "", "unreadable"
+
+
 def _page_has_image(page: Any, depth: int = 0, seen: set[int] | None = None) -> bool:
     if depth > 4:
         return False
@@ -625,6 +751,15 @@ def _extract_attachment(part: Any, issues: list[str]) -> dict[str, str]:
         status = "extracted" if text else "unreadable"
         if not text:
             _add_issue(issues, "html_attachment_empty_or_unreadable")
+    elif extension in {"xlsx", "xls"} or (
+        extension not in {"txt", "csv"}
+        and mime
+        in {
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.ms-excel",
+        }
+    ):
+        text, status = _extract_excel(data, issues)
     elif mime.startswith("text/") or extension == "txt":
         text = _part_text(part, issues)
         status = "extracted" if text else "unreadable"

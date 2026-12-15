@@ -29,6 +29,7 @@ interface Dashboard {
 }
 interface Props {
   focusReport?: boolean;
+  onTab?:(tab:TrackerTab)=>void;
   requestedTab?: TrackerTab;
   api: ProjectRequest;
   code: string;
@@ -59,9 +60,9 @@ const issues: Record<string, string> = {
   project_sync_failed: "收件未完成，请检查邮箱授权和网络后重新同步。",
 };
 
-export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onGateway, onUnauthorized, model, refreshKey, focusReport, requestedTab}: Props) {
+export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onGateway, onUnauthorized, model, refreshKey, focusReport, requestedTab,onTab}: Props) {
   const [choice, setChoice] = useState<TrackerTab | undefined>(requestedTab);
-  useEffect(() => { if (refreshKey) setChoice(requestedTab); }, [refreshKey, requestedTab]);
+  useEffect(() => { if (refreshKey && requestedTab) setChoice(requestedTab); }, [refreshKey, requestedTab]);
   const pendingHeading = useRef<HTMLHeadingElement>(null);
   const [data, setData] = useState<Dashboard | null>(null);
   const [editing, setEditing] = useState(false);
@@ -91,7 +92,7 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
   useEffect(() => {
     if (refreshKey) {
       setNotice("");
-      pendingHeading.current?.closest(".resume-screening__results-column")?.scrollTo?.({top:0});
+
     }
   }, [refreshKey]);
   useEffect(() => {
@@ -127,7 +128,7 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
   const personal = !!data.tracking || !!data.discovery;
   const tab: TrackerTab = !personal ? "dedicated" : choice ?? (focusReport || !data.account ? "summary" : "dedicated");
   const switchTab = (next:TrackerTab) => {
-    setChoice(next);
+    setChoice(next);onTab?.(next);
     setEditing(false);
     setError("");
     setNotice("");

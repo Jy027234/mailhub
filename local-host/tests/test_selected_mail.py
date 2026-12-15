@@ -1,0 +1,157 @@
+"""Focused Frontdesk requests are bound to the visible originals, never the previous draft."""
+
+from dataclasses import replace
+from email.message import EmailMessage
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+
+from local_host import selected_mail
+from local_host.mail_chat import WorkspaceMailChat
+from local_host.mail_outbox import MailOutbox
+from local_host.resume_screening import ScreeningError
+from local_host.screening_chat import ScreeningChat
+from local_host.screening_routes import ChatBody
+from local_host.selected_mail import MailSelection
+from test_screening_mail import screening, settings  # noqa: F401
+
+FIRST, SECOND = "a" * 64, "b" * 64
+
+
+async def test_review_scope_history_evidence_drafts(screening, monkeypatch):  # noqa: F811
+    screening.settings = replace(
+        screening.settings, ai_gateway_url="https://test.example/v1"
+    )
+    outbox = MailOutbox(screening)
+    chat = ScreeningChat(screening, WorkspaceMailChat(screening, outbox))
+    original = EmailMessage()
+    original["From"] = "Sender <sender@example.test>"
+    original["Reply-To"] = "reply@example.test"
+    original["Subject"] = "Factory RFQ"
+    original.set_content("Please verify quotation.")
+    original.add_attachment("Delivery on Dec 30", filename="schedule.txt")
+    raw = original.as_bytes()
+
+    async def read(key):
+        assert key == FIRST
+        return raw
+
+    monkeypatch.setattr(chat.mailbox, "original", read)
+    monkeypatch.setattr(chat.mailbox, "ensure", lambda: None)
+    chat.mailbox.account = screening.store.config("account")
+    chat.mailbox.sources = {FIRST: ("INBOX", "42", 1), SECOND: ("INBOX", "42", 2)}
+    reader = SimpleNamespace(
+        fetch_many_by_uid=lambda *args: [
+            SimpleNamespace(uid=i, raw_message=raw, error_code=None) for i in args[-1]
+        ]
+    )
+    monkeypatch.setattr(screening, "reader", lambda _: reader)
+    calls = []
+
+    async def model(_settings, *, payload, **kwargs):
+        calls.append(payload)
+        return {
+            "answer": "需要核实交货日期。",
+            "action": "forward",
+            "sources": [1, 99],
+            "body": "请核实。",
+            "to": ["bad@example.test"],
+        }
+
+    monkeypatch.setattr(selected_mail, "call_structured_model", model)
+
+    def focus(ids, action=None):
+        request = ChatBody.model_validate(
+            dict(
+                message="test",
+                context=dict(
+                    view="mailbox", mail=dict(origin="mailbox", ids=ids, action=action)
+                ),
+            )
+        )
+        return request.context.mail
+
+    result = await chat.send("总结", selection_request=focus([FIRST], "summary"))
+    assert not result["outbox"] and result["frontdesk"] == "selected_mail"
+    assert "Delivery on Dec 30" in calls[0]["mail"][0]["attachments"][0]["text"]
+    assert result["messages"][-1]["mail_sources"] == [
+        dict(origin="mailbox", id=FIRST, subject="Factory RFQ")
+    ]
+    group = await chat.send("比较", selection_request=focus([FIRST, SECOND]))
+    assert "2/2" in group["messages"][-1]["content"] and not group["outbox"]
+    assert calls[-1]["history"] == [] and not calls[-1]["can_draft"]
+    assert not outbox.list()
+    await chat.send("还有什么？", selection_request=focus([SECOND, FIRST]))
+    assert calls[-1]["history"][0]["text"] == "比较"
+    draft = await chat.send(
+        "转发给 alice@example.test", selection_request=focus([FIRST])
+    )
+    assert (
+        draft["outbox"]["to"] == ["alice@example.test"]
+        and draft["outbox"]["status"] == "draft"
+    )
+    reply = await chat.send("回复", selection_request=focus([FIRST], "reply"))
+    assert (
+        reply["outbox"]["to"] == ["reply@example.test"]
+        and reply["outbox"]["kind"] == "reply"
+    )
+    assert len(calls) == 4
+    assert all(r["status"] == "draft" for r in outbox.list())
+    with pytest.raises(ScreeningError, match="mail_selection_changed"):
+        await chat.send("查邮件", selection_request=focus([FIRST, "f" * 64]))
+    with pytest.raises(ValidationError):
+        focus([FIRST, SECOND], "forward")
+    with pytest.raises(ValidationError):
+        MailSelection(origin="mailbox", ids=["unlisted"])
+
+
+async def test_private_message_does_not_reach_model(screening, monkeypatch):  # noqa: F811
+    screening.settings = replace(
+        screening.settings, ai_gateway_url="https://test.example/v1"
+    )
+    chat = ScreeningChat(screening)
+
+    async def read(key):
+        return b"Subject: verification code\r\n\r\n123456"
+
+    monkeypatch.setattr(chat.mailbox, "original", read)
+    result = await chat.send(
+        "总结", selection_request=MailSelection(origin="mailbox", ids=[FIRST])
+    )
+    assert "受保护" in result["messages"][-1]["content"] and not result["outbox"]
+
+
+async def test_large_group_reduces_every_batch_before_final_analysis(
+    screening,  # noqa: F811
+    monkeypatch,
+):
+    screening.settings = replace(
+        screening.settings, ai_gateway_url="https://test.example/v1"
+    )
+    chat = ScreeningChat(screening)
+    keys = [f"{i:064x}" for i in range(12)]
+
+    async def read(*args):
+        for i in range(1, 13):
+            yield i, b"Subject: test\r\n\r\n" + b"a " * 3500
+
+    seen = []
+
+    async def model(_settings, *, payload, **kwargs):
+        if "can_draft" not in payload:
+            seen.extend(m["id"] for m in payload["mail"])
+            return {"answer": "批次原件"}
+        assert payload["mail"] and all(m == "批次原件" for m in payload["mail"])
+        return {"answer": "核对完成", "sources": [2, 8]}
+
+    monkeypatch.setattr(selected_mail, "originals", read)
+    monkeypatch.setattr(selected_mail, "call_structured_model", model)
+    result = await chat.send(
+        "汇总",
+        selection_request=MailSelection(origin="mailbox", ids=keys, action="summary"),
+    )
+    assert sorted(seen) == list(range(1, 13))
+    answer = result["messages"][-1]
+    assert "12/12" in answer["content"]
+    assert [m["id"] for m in answer["mail_sources"]] == [keys[1], keys[7]]

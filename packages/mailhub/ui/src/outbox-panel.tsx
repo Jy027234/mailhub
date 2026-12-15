@@ -218,7 +218,7 @@ export function OutboxPanel(props: {
                     <h3>{recordTitle(record)}</h3>
                     <span className={"outbox-panel__status outbox-panel__status--" + displayStatus}>{statusLabel(displayStatus)}</span>
                   </div>
-                  <p>{record.kind === "forward" ? "转发邮件" : "撰写邮件"} · 更新于 {formatDate(record.updated_at)}</p>
+                  <p>{record.kind === "forward" ? "转发邮件" : record.kind === "reply" ? "回复邮件" : "撰写邮件"} · 更新于 {formatDate(record.updated_at)}</p>
                 </div>
                 {record.status === "sent" && record.items.length === 1 && record.items[0].status === "sent" ? <a className="resume-screening__button resume-screening__button--secondary" href={rawUrl(record.id, record.items[0].id)} download="mailhub-sent-message.eml">下载已发邮件 (.eml)</a> : null}
               </div>
@@ -226,6 +226,8 @@ export function OutboxPanel(props: {
 
               {record.status === "draft" ? (
                 <form className="outbox-panel__editor" onSubmit={(event) => { event.preventDefault(); void saveDraft(); }}>
+                  {record.kind === "reply" ? <p className="outbox-panel__muted">回复不附带原邮件和附件。请核对收件人并补充正文，点击“发送邮件”后才会发送。</p> : null}
+                  {record.kind === "forward" ? <p className="outbox-panel__muted">转发会包含原邮件（.eml）及其附件。请核对收件人和转发内容，点击“发送邮件”后才会发送。</p> : null}
                   <label htmlFor="outbox-recipients">收件人 <span>多个地址用逗号分隔</span></label>
                   <input id="outbox-recipients" type="text" autoComplete="email" value={toText} onChange={(event) => setToText(event.target.value)} disabled={working !== null} />
                   <label htmlFor="outbox-subject">主题</label>
@@ -264,8 +266,8 @@ export function OutboxPanel(props: {
                       <li key={item.id}>
                         <div className="outbox-panel__item-copy">
                           <strong>{item.subject || "（无主题）"}</strong>
-                          <span className={"outbox-panel__status outbox-panel__status--" + item.status}>{itemStatusLabel(item.status)}</span>
-                          <small>已发副本：{copyStatusLabel(item.sent_copy_status)}</small>
+                          <span className={"outbox-panel__status outbox-panel__status--" + item.status}>{record.status === "draft" ? "尚未发送" : itemStatusLabel(item.status)}</span>
+                          {record.status !== "draft" ? <small>已发副本：{copyStatusLabel(item.sent_copy_status)}</small> : null}
                         </div>
                         {record.source_job_id && item.source_result_id ? <button type="button" className="resume-screening__link-button" onClick={() => props.onOpenMessage(record.source_job_id!, item.source_result_id!)}>查看原邮件</button> : null}
                         {item.status === "sent" ? <a href={rawUrl(record.id, item.id)} download="mailhub-sent-message.eml">下载此封 (.eml)</a> : null}

@@ -117,6 +117,59 @@ function makeClient(overrides: Partial<ResumeScreeningClient> = {}): ResumeScree
 }
 
 describe("ResumeScreeningWorkspace", () => {
+  it("focuses an open message over the checked set, preserving both the reader and the selection", async () => {
+    const page = {
+      folders:[{ref:"in", name:"收件箱", count:2, reported:2, status:"ready"}],
+      items:["one","two"].map(id=>({id,folder:"in",name:"访客",address:"a@example.test",subject:id,date:""})),
+      loading:false, failed:false, total:2, matched:2, page:1, page_size:30, groups:[],
+    };
+    const sendChat = vi.fn(async()=>({messages:[{id:"analysis",role:"assistant" as const,created_at:"2026-01-02",content:"本次核实完毕"}],
+      frontdesk:"selected_mail",view:"mailbox" as const,job:null}));
+    const client = makeClient({workspace: (async () => page) as NonNullable<ResumeScreeningClient["workspace"]>,sendChat});
+    render(<ResumeScreeningWorkspace client={client}/>);
+    fireEvent.click(await screen.findByRole("button",{name:"邮件"}));
+    fireEvent.click(await screen.findByLabelText("选择邮件 访客 one"));
+    fireEvent.click(screen.getByLabelText("选择邮件 访客 two"));
+    expect(screen.getByText("已选 2 封邮件")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button",{name:/访客 two/}));
+    await screen.findByRole("region",{name:"完整邮件视图"});
+    fireEvent.click(screen.getByRole("button",{name:"总结邮件"}));
+    await screen.findByText("本次核实完毕");
+    expect(sendChat).toHaveBeenCalledWith(expect.objectContaining({context:{view:"mailbox",mail:{origin:"mailbox",ids:["two"],action:"summary"}}}));
+    fireEvent.click(screen.getByRole("button",{name:"返回邮件列表"}));
+    await screen.findByText("已选 2 封邮件");
+    fireEvent.change(screen.getByRole("textbox",{name:/消息/}),{target:{value:"请对比"}})
+    fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
+    await waitFor(()=>expect(sendChat).toHaveBeenLastCalledWith({message:"请对比",context:{view:"mailbox",mail:{origin:"mailbox",ids:["one","two"]}}}));
+  });
+
+  it("browses all folders without AI, then returns to the selected folder from the original", async () => {
+    const list = {
+      folders:[{ref:"in",name:"收件箱",count:1,reported:3,status:"partial"}],
+      items:[{id:"readable",folder:"in",name:"访客",address:"a@example.test",subject:"核对费用",date:""}],
+      loading:false, failed:false, total:1, matched:1, page:1, page_size:30,
+    };
+    const workspace = vi.fn(async () => list);
+    const client = makeClient({
+      workspace: workspace as NonNullable<ResumeScreeningClient["workspace"]>,
+      getStatus: async () => ({...readyStatus,gateway:{status:"unconfigured"}}),
+    });
+    render(<ResumeScreeningWorkspace client={client}/>);
+    fireEvent.click(await screen.findByRole("button",{name:"邮件"}));
+    expect(await screen.findByText(/可见 1 封.*服务器报告 3 封/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("邮件文件夹"),{target:{value:"in"}});
+    await waitFor(()=>expect(workspace).toHaveBeenCalledWith("/mailbox/list",expect.objectContaining({body:expect.objectContaining({folder:"in"})})));
+    fireEvent.click(screen.getByRole("button",{name:/核对费用/}));
+    await screen.findByRole("region",{name:"完整邮件视图"});
+    expect(client.getFullMessage).toHaveBeenCalledWith("mailbox","readable");
+    for (const link of screen.getAllByText("下载原始邮件 (.eml)")) expect(link.getAttribute("href")).toBe("/api/workspace/mailbox/messages/readable/raw");
+    fireEvent.click(screen.getByRole("button",{name:"返回邮件列表"}));
+    expect((await screen.findByRole("combobox",{name:"邮件文件夹"}) as HTMLSelectElement).value).toBe("in");
+    fireEvent.click(screen.getByRole("button",{name:"草稿与发送记录"}));
+    expect(screen.queryByText("核对费用")).toBeNull();
+    expect(client.sendChat).not.toHaveBeenCalled();
+  });
+
   it("sends read-only organization instructions and returns from the original with its group selected", async () => {
     const item={id:"source1",date:"2026-12-14T08:00:00+08:00",subject:"核对报价",sender:"供应商",folder:"收件",
       group:"待回复",quote:"请确认金额",partial:false,summary:"等待确认报价。"};

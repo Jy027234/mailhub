@@ -2862,3 +2862,29 @@
   .outbox-panel__header-actions { justify-content:flex-start; }
   .outbox-panel__detail-heading h3 { font-size:24px; }
 }
+
+.resume-screening__composer { grid-template-columns:minmax(0,1fr); }
+.mail-focus { min-width:0; display:grid; grid-template-columns:minmax(0,1fr); gap:6px; }
+.mail-quick { display:flex; align-items:center; gap:7px; flex-wrap:wrap; }
+.resume-screening .mail-quick button {
+  background:var(--rs-soft);
+  color:var(--rs-accent-text);
+  border:1px solid var(--rs-border);
+  border-radius:7px;
+  padding:5px 13px;
+  font-size:15px;
+  line-height:1.45;
+  cursor:pointer;
+}
+.mail-quick button:disabled { opacity:.55; cursor:default; }
+.mail-quick button:enabled:hover { background:var(--rs-soft-strong);border-color:var(--rs-accent-text); }
+.resume-screening__email-toolbar { flex-wrap:wrap; }
+.resume-screening__email-toolbar .mail-quick { margin-left:auto; }
+.resume-screening__chat-message .mail-source-link {
+  display:block;
+  text-align:left;
+  max-width:100%;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}

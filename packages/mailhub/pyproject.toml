@@ -38,7 +38,10 @@ postgres = [
   "asyncpg>=0.30,<1",
 ]
 screening = [
+  "defusedxml>=0.7.1,<1",
+  "openpyxl>=3.1.5,<4",
   "pypdf>=5,<7",
+  "xlrd>=2.0.2,<3",
 ]
 observability = [
   "opentelemetry-api>=1.25,<2",

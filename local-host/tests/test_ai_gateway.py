@@ -289,7 +289,7 @@ async def test_repeated_length_finish_reports_output_truncated(
     assert len(requests) == 2
     assert [json.loads(request.content)["max_tokens"] for request in requests] == [
         4_000,
-        6_000,
+        8_000,
     ]
 
 

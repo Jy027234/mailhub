@@ -185,7 +185,16 @@ async def _extract_cached_or_raw(
     service: ScreeningService, key: str, raw: bytes
 ) -> dict[str, Any]:
     parsed = service.store.cached(key)
-    if parsed is None:
+    if parsed is None or (
+        isinstance(parsed, dict)
+        and isinstance(parsed.get("attachments"), list)
+        and any(
+            isinstance(a, dict)
+            and a.get("status") == "unsupported"
+            and str(a.get("name", "")).lower().endswith((".xls", ".xlsx"))
+            for a in parsed["attachments"]
+        )
+    ):
         try:
             parsed = await asyncio.to_thread(extract_message, raw)
         except Exception:

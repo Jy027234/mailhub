@@ -1,3 +1,4 @@
+import {TaskTools} from "./workday.js";
 import { useState } from "react";
 import type { CalendarEvent, Discovery, Save, Task } from "./discovery-report.js";
 import "./project-calendar.css";
@@ -22,10 +23,11 @@ export function TaskLine({task, name, priority, open, save, busy}: Controls & {t
         <input type="date" aria-label={"日期 "+task.text} disabled={busy || task.done} value={task.due ?? ""}
           onChange={e => {if (e.target.validity.valid) void save("task",{id:task.id,done:task.done,due:e.target.value || null});}}/>
         {overdue && <span className="is-due">日期已过，待核实</span>}
-        <button type="button" onClick={() => open(task.source)}>查看原件 ↗</button>
+        <button type="button" aria-label={"查看原件 · "+task.text} onClick={() => open(task.source)}>查看原件 ↗</button>
         {task.date_source && task.date_source !== task.source && <button type="button" onClick={() => open(task.date_source!)}>日期依据 ↗</button>}
         {task.closed_by && <button type="button" onClick={() => open(task.closed_by!)}>完成依据 ↗</button>}
       </div>
+      <TaskTools task={task} name={name}/>
     </div>
   </div>;
 }
@@ -40,11 +42,11 @@ function daysOfMonth(day:string) {
     new Date(Date.UTC(year,month-1,1-offset+i)).toISOString().slice(0,10));
 }
 
-interface Props extends Controls { report?: Discovery; tasks: {name:string; t:Task; priority:boolean}[]; }
+interface Props extends Controls { selectedDay?:string; setDay:(day:string)=>void; report?: Discovery; tasks: {name:string; t:Task; priority:boolean}[]; }
 
-export function ProjectCalendar({report,tasks,open,busy,save}:Props) {
+export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:select}:Props) {
   const today = todayInShanghai();
-  const [day, select] = useState(today);
+  const day=selectedDay??today;
   const [draft,setDraft] = useState<CalendarEvent|null>(null);
   const [confirmRemove,confirm] = useState(false);
   const [year,month] = day.split("-").map(Number);
@@ -78,7 +80,7 @@ export function ProjectCalendar({report,tasks,open,busy,save}:Props) {
         <button type="button" aria-label="下个月" onClick={()=>changeMonth(1)}>›</button>
       </div>
     </header>
-    <div className="project-calendar__legend"><span>北京时间</span><span>待办</span><span>日程</span><span>邮件</span></div>
+    <div className="project-calendar__legend"><span>北京时间</span><span>待办 · ! 含高优先级</span><span>日程</span><span>邮件</span></div>
     <div className="project-calendar__layout">
       <div className="project-calendar__grid">
         {Array.from("一二三四五六日").map(d=><span key={d}>周{d}</span>)}
@@ -125,6 +127,9 @@ export function ProjectCalendar({report,tasks,open,busy,save}:Props) {
         </button>)}
       </aside>
     </div>
+    {tasks.some(x=>!x.t.done&&!x.t.due)&&<details className="desk-unscheduled"><summary>未排期 · {tasks.filter(x=>!x.t.done&&!x.t.due).length} 项</summary>
+      {tasks.filter(x=>!x.t.done&&!x.t.due).map(({name,t,priority})=><TaskLine key={t.id} task={t} priority={priority} name={name} open={open} busy={busy} save={save}/>)}
+    </details>}
     <h3>接下来 30 天</h3>
     {upcoming.length ? upcoming.map((x,i)=><button key={i} type="button" className="calendar-item" onClick={()=>select(x.date)}>
         <strong>{x.date.slice(5,7)}/{x.date.slice(8)}</strong> {x.text}
