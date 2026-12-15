@@ -17,6 +17,13 @@
 
 以后可直接双击仓库根目录的 `启动MailHub.cmd`。启动时会重新校验 Agentctl 和构建页面，请保留 Node.js 与 npm。需要避免自动打开浏览器时使用 `.\local-host\scripts\start_product.ps1 -NoOpen`。首次进入工作台后在设置中连接邮箱和配置模型，见[使用说明](README.md#使用邮件工作台)。
 
+## 处理密钥配置错误
+
+安装和启动时，非空进程环境变量优先于 `.env`。修改文件后请在新的 PowerShell 会话中重试，并确认系统或用户环境变量没有覆盖文件。若 `MAILHUB_HOST_SERVICE_TOKEN` 或 `HOST_ENCRYPTION_SECRET` 缺失、过短或使用公开示例值，脚本会停止并指出变量名，保留已有文件。
+
+- 已有数据库时，恢复与数据库配套的原始私密配置。若原库使用了公开示例密钥，先离线备份并安排数据迁移。直接换密钥会导致旧数据无法解密。
+- 仅首次使用且确认没有旧数据时，可分别运行两次 `python -c "import secrets; print(secrets.token_urlsafe(32))"`，将两个不同的结果分别填入上述变量。仅使用本机工作台时可让安装器自行创建新配置，无需复制 `.env.example`。
+
 ## 选择附件解析方式
 
 安装器默认查找与 MailHub 同级的 `JXZTtool` Git 仓库。能读取指定提交且具备 64 位 Python 3.13 时，自动安装本机 ParseCore。未找到源码或缺少对应 Python 时，会提示并保留原有解析配置。未配置其他解析器时可使用基础解析。可用 `-SkipParseCore` 跳过安装，这不会禁用已安装的解析器。
@@ -68,6 +75,37 @@ Pop-Location
     -SourceArchive 'D:\media\parsecore.zip' `
     -ArchiveSha256 '替换为可信发布方提供的64位十六进制摘要'
 ```
+
+### 目标机不安装开发工具
+
+此方式仅限已获授权的发布材料。目标机需 Windows PowerShell 和带 venv、ensurepip 的 Python 3.11+。使用本机 ParseCore 时需 Windows x64 Python 3.13。安装和启动均无需 Git、GitHub CLI、Node.js 或 npm。
+
+发布方在可信的同版本干净检出上按上文准备 Agentctl、wheel 和可选的 ParseCore 归档。在准备机完成 npm ci 后执行以下命令。
+
+~~~powershell
+Push-Location .\packages\mailhub\ui
+npm.cmd run build:app
+Pop-Location
+python -I -B .\local-host\scripts\verify_web.py
+~~~
+
+交付完整同版本源码与构建好的 `local-host/local_host/web_dist` 目录。不要携带准备机的 `.env`、数据、凭据、venv 或 node_modules。通过独立可信渠道交付构建摘要并核验发布包来源。前端摘要只覆盖前端目录，不能证明其余源码或 wheel 的来源。升级时完整替换前端目录，避免混入旧资源。
+
+目标机在仓库根目录执行以下命令。用发布方给出的摘要替换占位文字。此模式默认跳过 ParseCore 安装，需要时追加上文的 `-SourceArchive` 和 `-ArchiveSha256`。
+
+~~~powershell
+.\local-host\scripts\install_workspace.ps1 -AgentctlReleaseDirectory 'D:\media\agentctl' -WheelDirectory 'D:\media\wheels' -PrebuiltWebSha256 '替换为可信的64位前端摘要'
+.\local-host\scripts\check_workspace.ps1
+.\local-host\scripts\start_product.ps1
+~~~
+
+安装、独立自检和启动时都会校验预构建目录。启动器直接复用前端。若改为源码构建，按首次安装流程重跑安装器。
+
+### 安装自检
+
+直接从仓库运行的开发环境可用 `check_workspace.ps1 -SourceCheckout` 校验本机前端资源和源码导入。此模式使用系统 Python，不验证安装器创建的独立环境。正式安装请运行不带该参数的自检。
+
+运行 `.\local-host\scripts\check_workspace.ps1` 可离线检查工作台环境、前端入口和引用资源、Agentctl 发布包校验和及运行时版本、已安装的本机 ParseCore 和依赖。追加 `-RequireParseCore` 可将缺少本机解析器视为错误。自检不启动服务、不读取邮箱或数据库，也不检查远端解析服务。未安装可选解析器时保留基础解析。若报告已安装的解析器不完整，按上文补装。
 
 ## 升级与排错
 

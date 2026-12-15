@@ -2,7 +2,8 @@
 param(
     [string]$ReleaseDirectory,
     [string]$PythonExe = 'python',
-    [switch]$VerifyOnly
+    [switch]$VerifyOnly,
+    [switch]$OfflineOnly
 )
 $ErrorActionPreference = "Stop"
 $runtime = Join-Path (Split-Path $PSScriptRoot -Parent) "data\runtime"
@@ -14,7 +15,7 @@ $source = if ($ReleaseDirectory) { $ReleaseDirectory } else { $release }
 $missing = @($files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $source $_) -PathType Leaf) })
 if ($missing.Count) {
     $message = "Agentctl 0.3.0b8 missing in '$source': $($missing -join ', ')."
-    if ($ReleaseDirectory) { throw "$message Supply the complete offline release directory." }
+    if ($ReleaseDirectory -or $OfflineOnly) { throw "$message Supply the complete offline release directory." }
     if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
         throw "$message Provide -ReleaseDirectory or install GitHub CLI (gh) with read access to Jy027234/Agent."
     }

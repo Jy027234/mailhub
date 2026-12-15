@@ -10,6 +10,11 @@ from urllib.parse import urlsplit
 from local_host.outbound import folder_list
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_PUBLIC_EXAMPLES = {
+    "replace-with-secrets.token_urlsafe(32)",
+    "replace-with-another-32+char-secret",
+    "replace-with-a-third-32+char-secret",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +86,9 @@ class HostSettings:
             ai_gateway_api_key=os.getenv("HOST_AI_GATEWAY_API_KEY", ""),
             imap_host=os.getenv("MAILHUB_IMAP_HOST", ""),
             imap_port=int(os.getenv("MAILHUB_IMAP_PORT", "993")),
-            outbound_folders=folder_list(os.getenv("HOST_OUTBOUND_FOLDERS", "")),
+            outbound_folders=folder_list(
+                os.getenv("HOST_OUTBOUND_FOLDERS", ""), default=()
+            ),
             vault_addr=os.getenv("HOST_VAULT_ADDR", "").rstrip("/"),
             vault_token=os.getenv("HOST_VAULT_TOKEN", ""),
             vault_mount=os.getenv("HOST_VAULT_MOUNT", "secret"),
@@ -94,6 +101,15 @@ class HostSettings:
         return settings
 
     def validate(self) -> None:
+        for name, value in (
+            ("MAILHUB_HOST_SERVICE_TOKEN", self.service_token),
+            ("HOST_ENCRYPTION_SECRET", self.encryption_secret),
+        ):
+            if value.strip().strip("\"'").strip() in _PUBLIC_EXAMPLES:
+                raise ValueError(
+                    f"{name} uses a public example. Restore the original private "
+                    "configuration for existing data or generate private secrets for first use."
+                )
         if not 1 <= self.smtp_port <= 65535:
             raise ValueError("MAILHUB_SMTP_PORT invalid")
         if len(self.smtp_host) > 253 or any(

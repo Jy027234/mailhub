@@ -1,4 +1,4 @@
-# Install a daily 08:00 MailHub digest task (Windows Task Scheduler).
+﻿# Install a daily 08:00 MailHub digest task (Windows Task Scheduler).
 # The task runs b4_daily.py with the local-host environment; logs to
 # local-host/logs/daily-task.log.  Rerun to update the schedule.
 $ErrorActionPreference = 'Stop'

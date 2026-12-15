@@ -6,6 +6,7 @@ param(
     [string]$ArchiveSha256,
     [string]$WheelDirectory,
     [string]$NpmCache,
+    [string]$PrebuiltWebSha256,
     [switch]$SkipParseCore
 )
 $ErrorActionPreference = 'Stop'
@@ -20,7 +21,10 @@ $envFile = Join-Path $localRoot '.env'
 $frontdesk = Join-Path $PSScriptRoot 'install_frontdesk.ps1'
 
 function Assert-MailHubNewConfigurationSafe {
-    if (Test-Path -LiteralPath $envFile -PathType Leaf) { return }
+    if (Test-Path -LiteralPath $envFile -PathType Leaf) {
+        & (Join-Path $PSScriptRoot 'load_env.ps1') -EnvFile $envFile -ValidateHostSecrets -CheckOnly
+        return
+    }
     $oldDb = $null
     if (Test-Path -LiteralPath $dataDir) {
         $oldDb = Get-ChildItem -LiteralPath $dataDir -File -Force |
@@ -37,6 +41,13 @@ if ($listeners | Where-Object { $_.Port -eq 8090 -and $_.Address.ToString() -in 
     throw 'Port 8090 is in use. Check the owner. If MailHub is running, stop it before upgrading and restart after installation. No process was stopped.'
 }
 $autoParser = -not ($SourceRepository -or $SourceArchive -or $ArchiveSha256)
+$prebuilt = $PSBoundParameters.ContainsKey('PrebuiltWebSha256')
+if ($prebuilt) {
+    if ($PrebuiltWebSha256 -notmatch '^[a-f0-9]{64}$' -or -not $AgentctlReleaseDirectory -or -not $WheelDirectory -or $NpmCache) {
+        throw 'Offline installation requires -PrebuiltWebSha256 (trusted 64 hex digits), -AgentctlReleaseDirectory and -WheelDirectory. Omit -NpmCache.'
+    }
+    if ($autoParser) { $SkipParseCore = $true }
+}
 if ($SkipParseCore -and -not $autoParser) { throw 'Do not combine -SkipParseCore with a ParseCore source.' }
 foreach ($file in @((Join-Path $localRoot 'requirements.txt'), (Join-Path $uiRoot 'package-lock.json'), (Join-Path $projectRoot 'packages\mailhub\pyproject.toml'), $frontdesk)) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Incomplete MailHub checkout. Missing $file" }
@@ -52,11 +63,13 @@ if ($NpmCache) {
     if (-not (Test-Path -LiteralPath $NpmCache -PathType Container)) { throw "npm cache missing: $NpmCache" }
     $npmArgs = @('--offline', '--cache', (Resolve-Path -LiteralPath $NpmCache).Path)
 }
-if (-not (Get-Command node.exe -ErrorAction SilentlyContinue) -or -not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
-    throw 'Install Node.js with npm on PATH. Node.js 24 LTS is recommended.'
+if (-not $prebuilt) {
+    if (-not (Get-Command node.exe -ErrorAction SilentlyContinue) -or -not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
+        throw 'Install Node.js with npm on PATH. Node.js 24 LTS is recommended.'
+    }
+    node.exe -e "const [major,minor]=process.versions.node.split('.').map(Number); process.exit((major===22 && minor>=13) || major===24 || major>=26 ? 0 : 1)"
+    if ($LASTEXITCODE -ne 0) { throw 'UI dependencies require Node.js 22.13+ (22.x), 24.x or >=26.' }
 }
-node.exe -e "const [major,minor]=process.versions.node.split('.').map(Number); process.exit((major===22 && minor>=13) || major===24 || major>=26 ? 0 : 1)"
-if ($LASTEXITCODE -ne 0) { throw 'UI dependencies require Node.js 22.13+ (22.x), 24.x or >=26.' }
 $launcher = $python
 $launcherArgs = @()
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
@@ -71,6 +84,10 @@ if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
 }
 & $launcher @launcherArgs -I -c "import sys, venv, ensurepip; sys.exit(sys.version_info < (3,11))"
 if ($LASTEXITCODE -ne 0) { throw 'Python 3.11+ with venv and ensurepip is required.' }
+if ($prebuilt) {
+    & $launcher @launcherArgs -I -B (Join-Path $PSScriptRoot 'verify_web.py') $PrebuiltWebSha256
+    if ($LASTEXITCODE -ne 0) { throw 'Restore the authorized prebuilt UI and check the trusted digest.' }
+}
 $parseCore = Join-Path $PSScriptRoot 'install_parsecore.ps1'
 $parseArgs = @{
     SourceRepository = $SourceRepository
@@ -100,13 +117,18 @@ try {
     } finally { $env:PYTHONPATH = $oldPythonPath }
 } finally { Pop-Location }
 
-Push-Location -LiteralPath $uiRoot
-try {
-    npm.cmd ci --include=dev --no-audit --no-fund @npmArgs
-    if ($LASTEXITCODE -ne 0) { throw 'UI dependency installation failed. Check npm output and the package cache if using -NpmCache.' }
-    npm.cmd run build:app
-    if ($LASTEXITCODE -ne 0) { throw 'Workspace build failed.' }
-} finally { Pop-Location }
+$marker = 'ready'
+if ($prebuilt) {
+    $marker = "web:$PrebuiltWebSha256"
+} else {
+    Push-Location -LiteralPath $uiRoot
+    try {
+        npm.cmd ci --include=dev --no-audit --no-fund @npmArgs
+        if ($LASTEXITCODE -ne 0) { throw 'UI dependency installation failed. Check npm output and the package cache if using -NpmCache.' }
+        npm.cmd run build:app
+        if ($LASTEXITCODE -ne 0) { throw 'Workspace build failed.' }
+    } finally { Pop-Location }
+}
 
 Assert-MailHubNewConfigurationSafe
 if (-not (Test-Path -LiteralPath $envFile -PathType Leaf)) {
@@ -120,8 +142,10 @@ with open(sys.argv[1], "x", encoding="ascii") as config:
 '@ | & $python -I - $envFile
     if ($LASTEXITCODE -ne 0) { throw 'Could not create local-host\.env. Check the file before retrying.' }
     Write-Host 'Created private local-host\.env. Back it up securely with the database.'
+    Assert-MailHubNewConfigurationSafe
 }
-Set-Content -LiteralPath (Join-Path $workspace 'ready') -Value 'ready' -Encoding ascii
+& (Join-Path $PSScriptRoot 'check_workspace.ps1') -PendingMarker $marker
+Set-Content -LiteralPath (Join-Path $workspace 'ready') -Value $marker -Encoding ascii
 Write-Host "MailHub base workspace installed with $python"
 if (-not $SkipParseCore) { & $parseCore @parseArgs }
 Write-Host 'Installation complete. Start or restart MailHub with local-host\scripts\start_product.ps1.'

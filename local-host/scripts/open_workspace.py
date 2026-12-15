@@ -19,7 +19,7 @@ sys.path[:0] = [str(LOCAL), str(ROOT / "packages/mailhub/src")]
 from local_host.config import HostSettings  # noqa: E402
 from local_host.resume_screening import cache_key  # noqa: E402
 from local_host.screening_routes import sign_token  # noqa: E402
-from local_host.screening_store import ScreeningStore  # noqa: E402
+from local_host.screening_store import ScreeningStore, cache_identity  # noqa: E402
 
 
 def main() -> None:
@@ -53,8 +53,10 @@ def main() -> None:
                 ).splitlines()
                 if s.strip()
             ]
+            if len(rows) < 2:
+                raise SystemExit("credential_file_format_invalid")
             match = re.search(r"[\w.+-]+@[\w.-]+", rows[0])
-            if not match or len(rows) < 2:
+            if not match:
                 raise SystemExit("credential_file_format_invalid")
             email = match.group()
             password = re.sub(r"^[\u4e00-\u9fff]{1,10}[：:]\s*", "", rows[1])
@@ -94,7 +96,7 @@ def main() -> None:
                             ),
                             folder,
                         )
-                        key = "coverage:" + cache_key(account["email_address"], folder)
+                        key = "coverage:" + cache_key(cache_identity(account), folder)
                         previous = store.config(key) or {}
                         store.set_config(
                             key,
