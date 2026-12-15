@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import smtplib
+import ssl
+from contextlib import suppress
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -13,8 +16,15 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from mailhub.connectors.endpoints import imap_endpoint
-from mailhub.connectors.imap_inventory import ImapMailboxReader
+from mailhub.connectors.endpoints import imap_endpoint, smtp_endpoint
+from mailhub.connectors.imap_inventory import (
+    ImapMailboxReader,
+    ImapInventoryError,
+    _logout,
+    _search_uids,
+    _select_readonly,
+    _status_counts,
+)
 from local_host.attachment_parser import (
     parse_mail,
     needs_parse,
@@ -43,6 +53,36 @@ class ScreeningError(RuntimeError):
     def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
+
+
+def open_smtp(account: dict[str, Any], settings: HostSettings) -> smtplib.SMTP:
+    """Use the same verified transport for login checks and explicit sends."""
+    try:
+        host, port = smtp_endpoint(
+            account["email_address"],
+            account.get("smtp_host", settings.smtp_host),
+            account.get("smtp_port", settings.smtp_port),
+        )
+    except ValueError as exc:
+        raise ScreeningError(str(exc)) from None
+    context = ssl.create_default_context()
+    implicit = port != 587 if account.get("custom_servers") else port == 465
+    client = (
+        smtplib.SMTP_SSL(host, port, timeout=30, context=context)
+        if implicit
+        else smtplib.SMTP(host, port, timeout=30)
+    )
+    try:
+        client.ehlo()
+        if not implicit:
+            if not client.has_extn("starttls"):
+                raise ScreeningError("smtp_tls_unavailable")
+            client.starttls(context=context)
+            client.ehlo()
+        return client
+    except Exception:
+        client.close()
+        raise
 
 
 def cache_key(*parts: Any) -> str:
@@ -115,6 +155,17 @@ class ScreeningService:
             "account": {
                 "email_address": account.get("email_address", ""),
                 "connected": bool(account),
+                **{
+                    k: account[k]
+                    for k in (
+                        "custom_servers",
+                        "imap_host",
+                        "imap_port",
+                        "smtp_host",
+                        "smtp_port",
+                    )
+                    if k in account
+                },
             },
             "folders": account.get("folders", []),
             "gateway": gateway,
@@ -149,16 +200,117 @@ class ScreeningService:
             raise ScreeningError("mailbox_credential_unavailable")
         return credential
 
+    def mail_servers(
+        self,
+        email: str,
+        imap_host: str = "",
+        imap_port: int = 993,
+        smtp_host: str = "",
+        smtp_port: int = 465,
+    ) -> dict[str, Any]:
+        custom = bool(imap_host or smtp_host)
+        if custom and not (imap_host and smtp_host):
+            raise ScreeningError("mailbox_servers_incomplete")
+        try:
+            host, port = imap_endpoint(
+                email,
+                imap_host if custom else self.settings.imap_host,
+                imap_port if custom else self.settings.imap_port,
+            )
+            try:
+                outgoing, submission = smtp_endpoint(
+                    email,
+                    smtp_host if custom else self.settings.smtp_host,
+                    smtp_port if custom else self.settings.smtp_port,
+                )
+            except ValueError:
+                if custom:
+                    raise
+                # Legacy IMAP-only accounts remain usable for reading.
+                outgoing, submission = "", 465
+        except ValueError as exc:
+            raise ScreeningError(str(exc)) from None
+        if custom and (
+            host != imap_host.casefold().rstrip(".")
+            or outgoing != smtp_host.casefold().rstrip(".")
+        ):
+            raise ScreeningError("mailbox_provider_mismatch")
+        return dict(
+            email_address=email,
+            imap_host=host,
+            imap_port=port,
+            smtp_host=outgoing,
+            smtp_port=submission,
+            custom_servers=custom,
+        )
+
+    def _probe_inbox(self, account: dict[str, Any], password: str) -> dict[str, Any]:
+        try:
+            client = self.reader(account)._connect(
+                {"username": account["email_address"], "password": password}
+            )
+            try:
+                total = _status_counts(client, "INBOX").get("MESSAGES", 0)
+                _, selected = _select_readonly(client, "INBOX", None)
+                status, data = client.uid("SEARCH", "", "ALL")
+                if (
+                    status != "OK"
+                    or not data
+                    or not any(isinstance(row, bytes) for row in data)
+                ):
+                    raise ImapInventoryError("imap_search_failed")
+                visible = len(_search_uids(data))
+                total = max(
+                    total,
+                    selected,
+                    visible,
+                    _status_counts(client, "INBOX").get("MESSAGES", 0),
+                )
+                return {"ok": True, "reported": total, "visible": visible}
+            finally:
+                _logout(client)
+        except Exception:
+            return {"ok": False, "code": "imap_check_failed"}
+
+    def _probe_smtp(self, account: dict[str, Any], password: str) -> dict[str, Any]:
+        try:
+            client = open_smtp(account, self.settings)
+            try:
+                client.login(account["email_address"], password)
+            finally:
+                with suppress(Exception):
+                    client.quit()
+        except ScreeningError as exc:
+            return {"ok": False, "code": exc.code}
+        except smtplib.SMTPAuthenticationError:
+            return {"ok": False, "code": "smtp_authentication_failed"}
+        except Exception:
+            return {"ok": False, "code": "smtp_connection_failed"}
+        return {"ok": True}
+
+    async def check_mailbox(
+        self, email: str, password: str, **servers: Any
+    ) -> dict[str, Any]:
+        account = self.mail_servers(email, **servers)
+        inbox, outgoing = await asyncio.gather(
+            asyncio.to_thread(self._probe_inbox, account, password),
+            asyncio.to_thread(self._probe_smtp, account, password),
+        )
+        return {"imap": inbox, "smtp": outgoing}
+
     async def connect(
         self,
         email: str,
         password: str,
         *,
         before_switch: Callable[[], None] | None = None,
+        **servers: Any,
     ) -> dict[str, Any]:
         previous = self.store.config("account")
         async with self.start_lock:
-            return await self._connect(email, password, previous, before_switch)
+            return await self._connect(
+                email, password, previous, before_switch, **servers
+            )
 
     async def _connect(
         self,
@@ -166,19 +318,18 @@ class ScreeningService:
         password: str,
         previous: dict[str, Any] | None,
         before_switch: Callable[[], None] | None,
+        **servers: Any,
     ) -> dict[str, Any]:
         if self.active_id():
             raise ScreeningError("screening_job_active")
-        try:
-            host, port = imap_endpoint(
-                email, self.settings.imap_host, self.settings.imap_port
-            )
-        except ValueError as exc:
-            raise ScreeningError(str(exc)) from exc
-        account = {"email_address": email, "imap_host": host, "imap_port": port}
+        account = self.mail_servers(email, **servers)
         folders = await asyncio.to_thread(
             self.reader(account).list_folders, {"username": email, "password": password}
         )
+        if account["custom_servers"]:
+            smtp = await asyncio.to_thread(self._probe_smtp, account, password)
+            if not smtp["ok"]:
+                raise ScreeningError(smtp["code"])
         if previous != self.store.config("account"):
             raise ScreeningError("screening_account_changed")
         if before_switch:
@@ -207,7 +358,11 @@ class ScreeningService:
             workspace_ref=binding["workspace_ref"],
             cache_scope=binding["cache_scope"],
             folders=[
-                {"name": f.name, "folder_ref": f.folder_ref}
+                {
+                    "name": f.name,
+                    "folder_ref": f.folder_ref,
+                    "attributes": list(getattr(f, "attributes", ())),
+                }
                 for f in folders
                 if f.selectable
             ],
@@ -358,7 +513,7 @@ class ScreeningService:
         for folder in criteria.folders:
             self._check_cancel(job)
             snapshot = await asyncio.to_thread(reader.read_headers, credential, folder)
-            memory_key = "coverage:" + cache_key(account["email_address"], folder)
+            memory_key = "coverage:" + cache_key(cache_identity(account), folder)
             previous = self.store.config(memory_key) or {}
             reported = max(
                 snapshot.known_total_count or 0, previous.get("reported_total", 0)

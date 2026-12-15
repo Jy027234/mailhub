@@ -11,7 +11,7 @@ import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mailhub.resumes.screening import Criteria
 from local_host.gateway_profiles import gateway_routes
@@ -75,6 +75,29 @@ class ConnectBody(BaseModel):
         min_length=3, max_length=254, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$"
     )
     authorization_code: str = Field(min_length=1, max_length=512)
+    imap_host: str = Field(default="", max_length=253, pattern=r"^[A-Za-z0-9.-]+$")
+    imap_port: int = Field(default=993, strict=True, ge=1, le=65535)
+    smtp_host: str = Field(default="", max_length=253, pattern=r"^[A-Za-z0-9.-]+$")
+    smtp_port: int = Field(default=465, strict=True, ge=1, le=65535)
+
+    @model_validator(mode="after")
+    def validate_servers(self) -> ConnectBody:
+        if self.model_fields_set & {"imap_host", "smtp_host", "imap_port", "smtp_port"}:
+            for host in (self.imap_host, self.smtp_host):
+                if any(
+                    not label
+                    or len(label) > 63
+                    or label.startswith("-")
+                    or label.endswith("-")
+                    for label in host.rstrip(".").split(".")
+                ):
+                    raise ValueError("invalid_mail_server")
+        return self
+
+    def servers(self) -> dict[str, Any]:
+        return self.model_dump(
+            exclude={"email_address", "authorization_code"}, exclude_unset=True
+        )
 
 
 class ChatContext(BaseModel):
@@ -94,6 +117,7 @@ class ChatContext(BaseModel):
         default=None, pattern=r"^[A-Z0-9][A-Z0-9_-]{1,39}$"
     )
     outbox_id: str | None = Field(default=None, min_length=1, max_length=200)
+    outbox_revision: int | None = Field(default=None, ge=1, strict=True)
     job_id: str | None = Field(default=None, min_length=1, max_length=200)
 
 
@@ -124,6 +148,7 @@ class UpdateMailBody(SendMailBody):
     to: list[str] = Field(max_length=10)
     cc: list[str] | None = Field(default=None, max_length=10)
     bcc: list[str] | None = Field(default=None, max_length=10)
+    attachments: list[dict[str, str]] | None = None
     subject: str = Field(max_length=300)
     body_text: str = Field(max_length=20000)
 
@@ -184,6 +209,8 @@ def build_screening_routes(
                 "screening_account_changed",
                 "outbox_busy",
                 "project_sync_active",
+                "project_assignment_changed",
+                "project_source_unavailable",
                 "mail_outbox_revision_conflict",
                 "mail_outbox_not_editable",
                 "mail_outbox_not_sendable",
@@ -208,9 +235,14 @@ def build_screening_routes(
             if str(code).startswith(
                 (
                     "chat_action_invalid",
+                    "mailbox_provider_mismatch",
+                    "mailbox_servers_incomplete",
+                    "imap_host_unconfigured",
+                    "smtp_host_unconfigured",
                     "mail_outbox_recipient_",
                     "mail_outbox_subject_",
                     "mail_outbox_body_",
+                    "mail_outbox_attachment_",
                     "mail_outbox_source_",
                     "mail_outbox_message_too_large",
                 )
@@ -254,6 +286,15 @@ def build_screening_routes(
         if projects and projects.tracker.live_key:
             raise ScreeningError("project_sync_active")
 
+    @router.post("/connect/check", dependencies=[Depends(session)])
+    async def check_mailbox(body: ConnectBody) -> dict[str, Any]:
+        try:
+            return await service.check_mailbox(
+                body.email_address, body.authorization_code, **body.servers()
+            )
+        except Exception as exc:
+            raise failure(exc) from None
+
     @router.post("/connect", dependencies=[Depends(session)])
     async def connect(body: ConnectBody) -> dict[str, Any]:
         try:
@@ -263,6 +304,7 @@ def build_screening_routes(
                 body.email_address,
                 body.authorization_code,
                 before_switch=require_switch_idle,
+                **body.servers(),
             )
         except Exception as exc:
             raise failure(exc) from None
@@ -335,10 +377,10 @@ def build_screening_routes(
 
     @router.post("/chat/plan/{message_id}/{action}", dependencies=[Depends(session)])
     async def plan(
-        message_id: str, action: Literal["apply", "dismiss"]
+        message_id: str, action: Literal["apply", "dismiss"], index: int | None = None
     ) -> dict[str, Any]:
         try:
-            return apply_steps(chat, message_id, action == "dismiss")
+            return apply_steps(chat, message_id, action == "dismiss", index)
         except Exception as exc:
             raise failure(exc) from None
 
@@ -454,6 +496,7 @@ def build_screening_routes(
                 body.body_text,
                 cc=body.cc,
                 bcc=body.bcc,
+                attachments=body.attachments,
             )
             chat.select_mail(record)
             return record

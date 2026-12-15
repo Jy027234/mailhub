@@ -308,3 +308,21 @@ async def test_uid_reconciliation_and_cancel(screening, inventory, monkeypatch):
         release.set()
         await index.close()
     assert not index.documents
+
+
+def test_cached_attachment_retry_is_time_dependent(monkeypatch):
+    import time
+    from local_host.mail_index import Document
+
+    monkeypatch.setattr(time, "time", lambda: 100)
+    doc = Document.from_message(
+        None,
+        dict(
+            body_text="",
+            attachments=[{"name": "f.pdf", "status": "timeout"}],
+            parser_retry_after=400,
+        ),
+    )
+    assert not doc.outdated
+    monkeypatch.setattr(time, "time", lambda: 400)
+    assert doc.outdated

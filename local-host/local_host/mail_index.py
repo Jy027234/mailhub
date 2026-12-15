@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 import zlib
 from dataclasses import dataclass
 from typing import Any
@@ -59,8 +60,15 @@ class Document:
     contacts: bytes
     files: tuple[tuple[str, bytes], ...]
     partial: int
-    outdated: bool
+    needs_refresh: bool
     inline: int = 0
+    retry_after: float = 0
+
+    @property
+    def outdated(self) -> bool:
+        return self.needs_refresh or bool(
+            self.retry_after and time.time() >= self.retry_after
+        )
 
     @classmethod
     def from_message(cls, service: ScreeningService, parsed: Record) -> Document:
@@ -72,6 +80,7 @@ class Document:
             sum(a.get("status") not in {"ok", "extracted"} for a in files),
             needs_parse(service, parsed),
             sum(bool(a.get("inline")) for a in files),
+            parsed.get("parser_retry_after") or 0,
         )
 
     def match(self, needle: str) -> str:

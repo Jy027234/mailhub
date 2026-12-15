@@ -188,6 +188,61 @@ async def test_recommendations_preserve_user_marks_and_reject_foreign_sources(
             workday.selection(p, dict(scope=scope, source=source, task="t2"))
 
 
+@pytest.mark.asyncio
+async def test_workday_batches_keep_coverage_and_retry(monkeypatch):
+    import json
+
+    pytest.importorskip("agentctl")
+    from local_host import workday
+
+    state = dict(temporary=False, paused=False)
+    tasks = [
+        dict(id=str(i), text="核对合同" * 130, quote="签收" * 60, done=False)
+        for i in range(116)
+    ]
+    group = dict(
+        id="g",
+        name="合同",
+        status="跟进",
+        latest=str(workday.today()),
+        summary="",
+        sources=[],
+        tasks=tasks,
+    )
+    p = SimpleNamespace(
+        service=SimpleNamespace(model_settings=lambda _: None),
+        groups=lambda: [group],
+        state=lambda: state,
+        context=lambda: {},
+    )
+    visits = []
+
+    async def ask(*args, payload, **kwargs):
+        assert (
+            len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) <= 24000
+        )
+        ids = [t["id"] for g in payload.get("projects", []) for t in g["tasks"]]
+        if ids:
+            visits.extend(ids)
+            if "46" in ids and len(visits) <= 116:
+                raise workday.GatewayError("model_gateway_timeout")
+        return dict(
+            today="核对合同",
+            week="有新进展",
+            risk="",
+            order=[dict(id=i, level="normal", reason="待核对") for i in ids],
+        )
+
+    monkeypatch.setattr(workday, "call_structured_model", ask)
+    await workday.generate(p, state)
+    assert visits == [t["id"] for t in tasks]
+    assert state["brief"]["partial"] and "46" not in {
+        p["id"] for p in state["brief"]["order"]
+    }
+    await workday.generate(p, state, force=True)
+    assert not state["brief"]["partial"] and len(state["brief"]["order"]) == 116
+
+
 def test_personal_tasks_require_explicit_uncontested_ownership():
     pytest.importorskip("agentctl")
     from local_host import workday

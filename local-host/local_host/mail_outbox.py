@@ -8,9 +8,9 @@ import binascii
 import builtins
 import copy
 import hashlib
+import mimetypes
 import re
 import smtplib
-import ssl
 from datetime import UTC, datetime
 from email import policy
 from email.headerregistry import Address
@@ -20,16 +20,21 @@ from email.utils import format_datetime, getaddresses
 from typing import Any
 from uuid import uuid4
 
-from local_host.resume_screening import ScreeningError, ScreeningService
+from local_host.project_tracking import SENT_NAMES
+from local_host.resume_screening import ScreeningError, ScreeningService, open_smtp
 from local_host.screening_mail import raw_mail
-from mailhub.connectors.endpoints import smtp_endpoint
+from local_host.screening_store import mailbox_scope, valid_mailbox
 from mailhub.mime import MAX_MESSAGE_BYTES
 
 _MAX_RECIPIENTS = 10
 _MAX_SUBJECT = 300
 _MAX_BODY = 20_000
+_MAX_FILES = 10
+_MAX_FILE_BYTES = 10 * 1024 * 1024
+_MAX_TOTAL_FILE_BYTES = 16 * 1024 * 1024
+# Base64 expansion plus a bounded allowance for JSON and draft text.
+MAX_DRAFT_REQUEST_BYTES = 4 * ((_MAX_TOTAL_FILE_BYTES + 2) // 3) + 512 * 1024
 _SMTP_POLICY = policy.SMTP.clone(cte_type="7bit")
-_SMTP_TIMEOUT = 30
 _THREAD_ID = re.compile(
     r"<[^<>@\x00-\x20\x7f-\U0010ffff]+@[^<>@\x00-\x20\x7f-\U0010ffff]+>"
 )
@@ -111,6 +116,53 @@ def _message_id(sender: str) -> str:
     return f"<mailhub-{uuid4().hex}@{domain}>"
 
 
+def _attachments(record: dict[str, Any], changes: object) -> list[dict[str, Any]]:
+    """Replace the ordered list, accepting references only to this revision."""
+    if record["kind"] not in {"compose", "reply"} or not isinstance(changes, list):
+        raise MailOutboxError("mail_outbox_attachment_invalid")
+    if len(changes) > _MAX_FILES:
+        raise MailOutboxError("mail_outbox_attachment_count_invalid")
+    existing = {item["id"]: item for item in record.get("_attachments", [])}
+    files = []
+    total = 0
+    for change in changes:
+        if not isinstance(change, dict):
+            raise MailOutboxError("mail_outbox_attachment_invalid")
+        if set(change) == {"id"} and isinstance(change["id"], str):
+            saved = existing.pop(change["id"], None)
+            if not saved:
+                raise MailOutboxError("mail_outbox_attachment_invalid")
+        else:
+            name, data = change.get("name"), change.get("data_base64")
+            if (
+                set(change) != {"name", "data_base64"}
+                or not isinstance(name, str)
+                or not name.strip()
+                or name in {".", ".."}
+                or len(name) > 255
+                or re.search(
+                    r"[/\\:\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]",
+                    name,
+                )
+                or not isinstance(data, str)
+            ):
+                raise MailOutboxError("mail_outbox_attachment_invalid")
+            if len(data) > 4 * ((_MAX_FILE_BYTES + 2) // 3):
+                raise MailOutboxError("mail_outbox_attachment_too_large")
+            try:
+                size = len(base64.b64decode(data, validate=True))
+            except (ValueError, binascii.Error):
+                raise MailOutboxError("mail_outbox_attachment_invalid") from None
+            if size > _MAX_FILE_BYTES:
+                raise MailOutboxError("mail_outbox_attachment_too_large")
+            saved = {"id": uuid4().hex, "name": name, "size": size, "_data": data}
+        total += saved["size"]
+        if total > _MAX_TOTAL_FILE_BYTES:
+            raise MailOutboxError("mail_outbox_attachment_total_too_large")
+        files.append(saved)
+    return files
+
+
 def _decode_wire(value: object) -> bytes:
     if not isinstance(value, str):
         raise MailOutboxError("mail_outbox_wire_not_prepared")
@@ -181,11 +233,16 @@ def _public(record: dict[str, Any]) -> dict[str, Any]:
         "to": list(record["to"]),
         "cc": list(record.get("cc", [])),
         "bcc": list(record.get("bcc", [])),
+        "attachments": [
+            {"id": item["id"], "name": item["name"], "size": item["size"]}
+            for item in record.get("_attachments", [])
+        ],
         "requires_review": bool(
             record["kind"] != "compose"
             or record.get("_to_changed")
             or record.get("cc")
             or record.get("bcc")
+            or record.get("_attachments")
         ),
         "has_source": len(record["items"]) == 1
         and bool(record["items"][0].get("_source_raw")),
@@ -218,12 +275,12 @@ class MailOutbox:
 
     def initialize(self) -> None:
         self.service.store.initialize()
-        self._recover()
         self._import_legacy_forwards()
+        self._recover()
 
     def _current_account(self) -> dict[str, Any]:
         account = self.service.store.config("account")
-        if not isinstance(account, dict):
+        if not isinstance(account, dict) or not valid_mailbox(account):
             raise MailOutboxError("mailbox_not_connected")
         email_address = account.get("email_address")
         if not isinstance(email_address, str):
@@ -236,34 +293,41 @@ class MailOutbox:
             raise MailOutboxError("mailbox_not_connected")
         return account
 
-    def _sender(self) -> str:
-        email_address = self._current_account().get("email_address")
-        if not isinstance(email_address, str):
-            raise MailOutboxError("mailbox_not_connected")
-        return email_address.strip()
+    @staticmethod
+    def _belongs_to(record: dict[str, Any], account: dict[str, Any]) -> bool:
+        return (
+            record.get("account_scope") == mailbox_scope(account)
+            and str(record.get("sender", "")).casefold()
+            == account["email_address"].casefold()
+        )
+
+    def _account_for_record(self, record: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            account = self._current_account()
+        except MailOutboxError:
+            return None
+        return account if self._belongs_to(record, account) else None
 
     def _owned(self, record_id: str) -> dict[str, Any]:
         record = self.service.store.outbox_get(record_id)
         if record is None:
             raise MailOutboxError("mail_outbox_record_not_found")
-        try:
-            sender = self._sender()
-        except MailOutboxError:
-            raise MailOutboxError("mail_outbox_account_changed") from None
-        if str(record.get("sender", "")).casefold() != sender.casefold():
+        if self._account_for_record(record) is None:
             raise MailOutboxError("mail_outbox_account_changed")
         return record
 
     def list(self) -> builtins.list[dict[str, Any]]:
         try:
-            sender = self._sender()
+            account = self._current_account()
         except MailOutboxError:
             return []
-        return [
-            _public(record)
-            for record in self.service.store.outbox_list(100)
-            if str(record.get("sender", "")).casefold() == sender.casefold()
-        ]
+        records = []
+        for record in self.service.store.outbox_iter():
+            if self._belongs_to(record, account):
+                records.append(_public(record))
+                if len(records) == 100:
+                    break
+        return records
 
     def get(self, record_id: str) -> dict[str, Any]:
         return _public(self._owned(record_id))
@@ -271,13 +335,14 @@ class MailOutbox:
     async def draft(
         self, to: builtins.list[str], subject: str, body_text: str
     ) -> dict[str, Any]:
-        sender = self._sender()
+        account = self._current_account()
+        sender = account["email_address"]
         recipients = _recipients(to, allow_empty=True)
         subject, body_text = _content(subject, body_text)
         item = self._new_item(subject, None, sender)
         record = self._new_record(
             kind="compose",
-            sender=sender,
+            account=account,
             to=recipients,
             subject=subject,
             body_text=body_text,
@@ -298,7 +363,8 @@ class MailOutbox:
         to: builtins.list[str],
         body_text: str,
     ) -> dict[str, Any]:
-        current = self._sender()
+        account = self._current_account()
+        current = account["email_address"]
         if current.casefold() != sender.casefold():
             raise MailOutboxError("mail_outbox_account_changed")
         if action not in {"reply", "forward"} or not raw:
@@ -363,7 +429,7 @@ class MailOutbox:
             recipients = _recipients(to, allow_empty=True)
         record = self._new_record(
             kind=action,
-            sender=current,
+            account=account,
             to=recipients,
             subject=subject,
             body_text=body_text,
@@ -382,11 +448,12 @@ class MailOutbox:
         result_ids: builtins.list[str],
         body_text: str = "",
     ) -> dict[str, Any]:
-        sender = self._sender()
+        account = self._current_account()
+        sender = account["email_address"]
         recipients = _recipients(to, allow_empty=True)
         _, body_text = _content("", body_text)
         source_ids = self._source_ids(result_ids)
-        existing = self._matching_forward(sender, recipients, job_id, source_ids)
+        existing = self._matching_forward(account, recipients, job_id, source_ids)
         if existing is not None:
             return _public(existing)
 
@@ -396,6 +463,8 @@ class MailOutbox:
                 raw = await raw_mail(self.service, job_id, result_id)
             except ScreeningError as exc:
                 raise MailOutboxError(exc.code) from None
+            if not self._current_account_is(account):
+                raise MailOutboxError("mail_outbox_account_changed")
             original = BytesParser(policy=policy.default).parsebytes(raw)
             original_subject = str(original.get("Subject", "简历邮件"))
             original_subject = " ".join(
@@ -418,7 +487,7 @@ class MailOutbox:
         )
         record = self._new_record(
             kind="forward",
-            sender=sender,
+            account=account,
             to=recipients,
             subject=record_subject,
             body_text=body_text,
@@ -439,6 +508,7 @@ class MailOutbox:
         *,
         cc: builtins.list[str] | None = None,
         bcc: builtins.list[str] | None = None,
+        attachments: builtins.list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         record = self._owned(record_id)
         if record.get("revision") != revision:
@@ -457,6 +527,8 @@ class MailOutbox:
             record["cc"] = _recipients(cc, allow_empty=True)
         if bcc is not None:
             record["bcc"] = _recipients(bcc, allow_empty=True)
+        if attachments is not None:
+            record["_attachments"] = _attachments(record, attachments)
         _envelope(record)
         record["subject"] = subject
         record["body_text"] = body_text
@@ -480,9 +552,13 @@ class MailOutbox:
             raise MailOutboxError("mail_outbox_revision_conflict")
         if record.get("status") == "sending":
             return _public(record)
-        if record.get("status") in {"sent", "unknown"}:
+        if record.get("status") == "unknown":
             return _public(record)
-        if record.get("status") not in {"draft", "failed", "partial"}:
+        if record.get("status") not in {"draft", "failed", "partial", "sent"}:
+            raise MailOutboxError("mail_outbox_not_sendable")
+        if record["status"] == "sent" and any(
+            item.get("status") != "sent" for item in record["items"]
+        ):
             raise MailOutboxError("mail_outbox_not_sendable")
         if not record.get("to"):
             raise MailOutboxError("mail_outbox_recipient_required")
@@ -495,13 +571,13 @@ class MailOutbox:
             if item.get("status") in {"pending", "failed"}
             or (
                 item.get("status") == "sent"
-                and item.get("sent_copy_status") in {"pending", "failed"}
+                and item.get("sent_copy_status") in {"pending", "failed", "unknown"}
             )
         ]
         if not eligible:
             return _public(record)
         for item in eligible:
-            if not item.get("_wire"):
+            if item["status"] != "sent" and not item.get("_wire"):
                 self._prepare_if_complete(record, item)
             _outgoing_wire(record, item)
         record["status"] = "sending"
@@ -579,7 +655,7 @@ class MailOutbox:
         self,
         *,
         kind: str,
-        sender: str,
+        account: dict[str, Any],
         to: builtins.list[str],
         subject: str,
         body_text: str,
@@ -595,7 +671,8 @@ class MailOutbox:
             "revision": 1,
             "created_at": now,
             "updated_at": now,
-            "sender": sender,
+            "sender": account["email_address"],
+            "account_scope": mailbox_scope(account),
             "to": to,
             "cc": [],
             "bcc": [],
@@ -623,6 +700,7 @@ class MailOutbox:
             item,
             raw,
             cc=record.get("cc", []),
+            attachments=record.get("_attachments", []),
         )
         item["_wire"] = base64.b64encode(wire).decode("ascii")
 
@@ -636,6 +714,7 @@ class MailOutbox:
         raw: bytes | None,
         *,
         cc: builtins.list[str] | None = None,
+        attachments: builtins.list[dict[str, Any]] | None = None,
     ) -> bytes:
         message = EmailMessage(policy=_SMTP_POLICY)
         message["From"] = sender
@@ -662,6 +741,20 @@ class MailOutbox:
             message.make_mixed()
             message.attach(original_body)
             message.add_attachment(original, filename="原始邮件.eml")
+        for attachment in attachments or []:
+            mime = (
+                mimetypes.guess_type(attachment["name"])[0]
+                or "application/octet-stream"
+            )
+            if mime.startswith(("message/", "multipart/")):
+                mime = "application/octet-stream"
+            maintype, subtype = mime.split("/", 1)
+            message.add_attachment(
+                base64.b64decode(attachment["_data"], validate=True),
+                maintype=maintype,
+                subtype=subtype,
+                filename=attachment["name"],
+            )
         wire = message.as_bytes(policy=_SMTP_POLICY)
         if not wire:
             raise MailOutboxError("mail_outbox_wire_invalid")
@@ -671,17 +764,17 @@ class MailOutbox:
 
     def _matching_forward(
         self,
-        sender: str,
+        account: dict[str, Any],
         recipients: builtins.list[str],
         job_id: str,
         source_ids: builtins.list[str],
     ) -> dict[str, Any] | None:
         wanted_recipients = {item.casefold() for item in recipients}
         wanted_sources = set(source_ids)
-        for record in self.service.store.outbox_all():
+        for record in self.service.store.outbox_iter():
             if (
                 record.get("kind") == "forward"
-                and str(record.get("sender", "")).casefold() == sender.casefold()
+                and self._belongs_to(record, account)
                 and record.get("source_job_id") == job_id
                 and set(record.get("source_result_ids", [])) == wanted_sources
                 and {str(item).casefold() for item in record.get("to", [])}
@@ -700,8 +793,15 @@ class MailOutbox:
         self.service.store.outbox_save(record)
 
     def _recover(self) -> None:
-        for record in self.service.store.outbox_all():
-            changed = False
+        for record in self.service.store.outbox_iter():
+            # The parent is persisted before the worker starts and between
+            # items. A crash can leave it sending without a single active item.
+            changed = record.get("status") == "sending"
+            if "account_scope" not in record:
+                scope = self.service.store.legacy_forward_scope(record)
+                if scope:
+                    record["account_scope"] = scope
+                    self.service.store.outbox_save(record)
             for item in record.get("items", []):
                 if item.get("status") == "sending":
                     item["status"] = "unknown"
@@ -827,18 +927,25 @@ class MailOutbox:
         try:
             for item in record["items"]:
                 if item.get("status") == "sent":
-                    if item.get("sent_copy_status") not in {"pending", "failed"}:
+                    if item.get("sent_copy_status") not in {
+                        "pending",
+                        "failed",
+                        "unknown",
+                    }:
                         continue
-                    account = self._account_for_sender(record["sender"])
+                    unavailable = (
+                        "unknown" if item["sent_copy_status"] == "unknown" else "failed"
+                    )
+                    account = self._account_for_record(record)
                     if account is None:
-                        item["sent_copy_status"] = "failed"
+                        item["sent_copy_status"] = unavailable
                         self._save(record)
                         continue
                     try:
                         credential = self.service.credential(account)
                         wire = _decode_wire(item.get("_wire"))
                     except Exception:
-                        item["sent_copy_status"] = "failed"
+                        item["sent_copy_status"] = unavailable
                         self._save(record)
                         continue
                     item["sent_copy_status"] = await asyncio.to_thread(
@@ -851,7 +958,7 @@ class MailOutbox:
                     item["error_code"] = None
                     item["_sent_copy_state"] = "not_started"
                     self._save(record)
-                    account = self._account_for_sender(record["sender"])
+                    account = self._account_for_record(record)
                     if account is None:
                         item["status"] = "failed"
                         item["error_code"] = "mail_outbox_account_changed"
@@ -920,22 +1027,6 @@ class MailOutbox:
             self._refresh_status(record)
             self._save(record)
 
-    def _account_for_sender(self, sender: str) -> dict[str, Any] | None:
-        account = self.service.store.config("account")
-        if not isinstance(account, dict):
-            return None
-        current = account.get("email_address")
-        if not isinstance(current, str) or current.casefold() != sender.casefold():
-            return None
-        return account
-
-    def _smtp_settings(self, sender: str) -> tuple[str, int]:
-        settings = self.service.settings
-        try:
-            return smtp_endpoint(sender, settings.smtp_host, settings.smtp_port)
-        except ValueError as exc:
-            raise MailOutboxError(str(exc)) from exc
-
     def _smtp_deliver(
         self,
         sender: str,
@@ -946,41 +1037,30 @@ class MailOutbox:
     ) -> tuple[str, str | None]:
         if len(wire) > MAX_MESSAGE_BYTES:
             return "failed", "mail_outbox_message_too_large"
-        try:
-            host, port = self._smtp_settings(sender)
-        except MailOutboxError as exc:
-            return "failed", exc.code
         smtp: smtplib.SMTP | None = None
         data_started = False
         try:
-            context = ssl.create_default_context()
-            if port == 465:
-                smtp = smtplib.SMTP_SSL(
-                    host, port, timeout=_SMTP_TIMEOUT, context=context
-                )
-                smtp.ehlo()
-            else:
-                smtp = smtplib.SMTP(host, port, timeout=_SMTP_TIMEOUT)
-                smtp.ehlo()
-                if not smtp.has_extn("starttls"):
-                    return "failed", "smtp_tls_unavailable"
-                smtp.starttls(context=context)
-                smtp.ehlo()
-            if not self._current_account_is(sender):
+            smtp = open_smtp(account, self.service.settings)
+            if not self._current_account_is(account):
                 return "failed", "mail_outbox_account_changed"
             smtp.login(sender, password)
+            if not self._current_account_is(account):
+                return "failed", "mail_outbox_account_changed"
             code, _ = smtp.mail(sender)
             if code // 100 != 2:
                 return "failed", "smtp_sender_rejected"
             refused: builtins.list[str] = []
             for recipient in recipients:
+                if not self._current_account_is(account):
+                    smtp.rset()
+                    return "failed", "mail_outbox_account_changed"
                 code, _ = smtp.rcpt(recipient)
                 if code // 100 != 2:
                     refused.append(recipient)
             if refused:
                 smtp.rset()
                 return "failed", "smtp_recipient_rejected"
-            if not self._current_account_is(sender):
+            if not self._current_account_is(account):
                 smtp.rset()
                 return "failed", "mail_outbox_account_changed"
             data_started = True
@@ -988,6 +1068,8 @@ class MailOutbox:
             if code == 250:
                 return "sent", None
             return "failed", "smtp_data_rejected"
+        except ScreeningError as exc:
+            return "failed", exc.code
         except smtplib.SMTPDataError:
             return "failed", "smtp_data_rejected"
         except smtplib.SMTPRecipientsRefused:
@@ -1013,15 +1095,20 @@ class MailOutbox:
                 except Exception:
                     pass
 
-    def _current_account_is(self, sender: str) -> bool:
-        account = self.service.store.config("account")
-        email_address = (
-            account.get("email_address") if isinstance(account, dict) else None
-        )
-        return (
-            isinstance(email_address, str)
-            and email_address.casefold() == sender.casefold()
-        )
+    def _current_account_is(self, expected: dict[str, Any]) -> bool:
+        try:
+            current = self._current_account()
+            return mailbox_scope(current) == mailbox_scope(expected) and all(
+                current.get(key) == expected.get(key)
+                for key in (
+                    "smtp_host",
+                    "smtp_port",
+                    "custom_servers",
+                    "credential_ref",
+                )
+            )
+        except MailOutboxError:
+            return False
 
     def _save_sent_copy(
         self,
@@ -1031,39 +1118,51 @@ class MailOutbox:
         item: dict[str, Any],
         wire: bytes,
     ) -> str:
-        sent_folders = self._sent_folders(account)
-        if not sent_folders:
-            return "failed"
-        if not self._current_account_is(str(account.get("email_address", ""))):
-            return "failed"
+        folder = self._sent_folder(account)
+        # A lost APPEND acknowledgement is never a reason to append again.
+        # A folder that could not be identified, however, caused no write.
+        verify_only = item.get("_sent_copy_state") in {"unknown", "appending"} or (
+            item.get("sent_copy_status") == "unknown"
+            and item.get("_sent_copy_state") != "unresolved_folder"
+        )
+        if not folder:
+            if not verify_only:
+                item["_sent_copy_state"] = "unresolved_folder"
+            return "unknown"
+        unavailable = "unknown" if verify_only else "failed"
+        if not self._current_account_is(account):
+            return unavailable
         try:
             client = self.service.reader(account)._connect(credential)
         except Exception:
-            return "failed"
+            return unavailable
         try:
-            for folder in sent_folders:
-                try:
-                    status, _ = client.select(folder, readonly=True)
-                    if status != "OK":
-                        continue
-                    status, rows = client.uid(
-                        "SEARCH",
-                        "HEADER",
-                        "Message-ID",
-                        f'"{item["message_id"]}"',
-                    )
-                except Exception:
-                    continue
-                if status == "OK" and self._has_search_result(rows):
-                    item["_sent_folder"] = folder
-                    item["_sent_copy_state"] = "saved"
-                    return "saved"
-            folder = sent_folders[0]
-            if not self._current_account_is(str(account.get("email_address", ""))):
+            if not self._current_account_is(account):
+                return unavailable
+            status, _ = client.select(folder, readonly=True)
+            if status != "OK":
+                return unavailable
+            status, rows = client.uid(
+                "SEARCH", "HEADER", "Message-ID", f'"{item["message_id"]}"'
+            )
+            if status != "OK" or not isinstance(rows, (list, tuple)) or not rows:
+                return unavailable
+            if self._has_search_result(rows):
+                item["_sent_folder"] = folder
+                item["_sent_copy_state"] = "saved"
+                return "saved"
+            if verify_only or any(
+                not isinstance(row, bytes) or row.strip() for row in rows
+            ):
+                return unavailable
+            if not self._current_account_is(account):
                 return "failed"
             item["_sent_copy_state"] = "appending"
             item["_sent_folder"] = folder
             self._save(record)
+            if not self._current_account_is(account):
+                item["_sent_copy_state"] = "failed"
+                return "failed"
             status, _ = client.append(folder, "(\\Seen)", None, wire)
             if status == "OK":
                 item["_sent_copy_state"] = "saved"
@@ -1071,7 +1170,7 @@ class MailOutbox:
             item["_sent_copy_state"] = "failed"
             return "failed"
         except Exception:
-            if item.get("_sent_copy_state") == "appending":
+            if verify_only or item.get("_sent_copy_state") == "appending":
                 item["_sent_copy_state"] = "unknown"
                 return "unknown"
             item["_sent_copy_state"] = "failed"
@@ -1082,12 +1181,18 @@ class MailOutbox:
             except Exception:
                 pass
 
-    def _sent_folders(self, account: dict[str, Any]) -> builtins.list[str]:
+    def _sent_folder(self, account: dict[str, Any]) -> str | None:
         folders = account.get("folders", [])
         if not isinstance(folders, list):
-            return []
-        preferred: builtins.list[str] = []
-        configured = set(self.service.settings.outbound_folders)
+            return None
+        configured = {
+            value
+            for value in self.service.settings.outbound_folders
+            if value.strip('"').casefold() != "inbox"
+        }
+        explicit: set[str] = set()
+        flagged: set[str] = set()
+        named: set[str] = set()
         for item in folders:
             if not isinstance(item, dict):
                 continue
@@ -1095,18 +1200,28 @@ class MailOutbox:
             name = item.get("name")
             if not isinstance(folder_ref, str) or not folder_ref:
                 continue
-            normalized = (name if isinstance(name, str) else folder_ref).casefold()
-            if folder_ref in configured or any(
-                token in normalized for token in ("sent", "已发送", "发件", "发送")
+            name = name if isinstance(name, str) else folder_ref.strip('"')
+            if "inbox" in {name.casefold(), folder_ref.strip('"').casefold()}:
+                continue
+            if folder_ref in configured or name in configured:
+                explicit.add(folder_ref)
+            if any(
+                str(attr).casefold() == "\\sent" for attr in item.get("attributes", ())
             ):
-                preferred.append(folder_ref)
-        return list(dict.fromkeys(preferred))
+                flagged.add(folder_ref)
+            if name.casefold() in SENT_NAMES or name.casefold() == "sent mail":
+                named.add(folder_ref)
+        candidates = explicit if configured else flagged or named
+        return next(iter(candidates)) if len(candidates) == 1 else None
 
     @staticmethod
     def _has_search_result(rows: object) -> bool:
         if not isinstance(rows, (list, tuple)):
             return False
-        return any(isinstance(row, bytes) and row.strip() for row in rows)
+        return any(
+            isinstance(row, bytes) and any(uid.isdigit() for uid in row.split())
+            for row in rows
+        )
 
     @staticmethod
     def _refresh_status(record: dict[str, Any]) -> None:
@@ -1117,10 +1232,10 @@ class MailOutbox:
             record["status"] = "sending"
         elif all(state == "sent" for state in states):
             record["status"] = "sent"
-        elif "sent" in states:
-            record["status"] = "partial"
-        elif "unknown" in states:
+        elif "unknown" in states and not {"pending", "failed"}.intersection(states):
             record["status"] = "unknown"
+        elif "sent" in states or "unknown" in states:
+            record["status"] = "partial"
         else:
             record["status"] = "failed"
         errors = [

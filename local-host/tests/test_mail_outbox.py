@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import base64
 import smtplib
+import time
+from dataclasses import replace
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import httpx
 
 from local_host.config import HostSettings
 from local_host.mail_chat import WorkspaceMailChat
 from local_host.mail_outbox import MailOutbox, MailOutboxError
 from local_host.resume_screening import ScreeningService
 from local_host.screening_mail import _raw_cache_key
+from local_host.screening_store import cache_identity, mailbox_scope
 from local_host.stores import LocalStores
 
 SENDER = "screening@example.test"
@@ -90,7 +95,9 @@ class FakeIMAP:
     def append(
         self, folder: str, flags: str, date_time: object, wire: bytes
     ) -> tuple[str, list[bytes]]:
-        del folder, flags, date_time
+        del flags, date_time
+        self.hub.append_folders.append(folder)
+        self.hub.append_wires.append(wire)
         self.hub.append_calls += 1
         if self.hub.fail_append:
             return "NO", [b"append rejected"]
@@ -106,6 +113,8 @@ class FakeIMAPHub:
     def __init__(self) -> None:
         self.message_ids: set[str] = set()
         self.append_calls = 0
+        self.append_folders: list[str] = []
+        self.append_wires: list[bytes] = []
         self.fail_append = False
 
     def connect(self, _credential: dict[str, str]) -> FakeIMAP:
@@ -214,12 +223,15 @@ def workspace(
 
 
 def _save_job(service: ScreeningService, result_ids: list[str]) -> None:
+    account = service.store.config("account")
+    assert account is not None
     service.store.save_job(
         {
             "id": "job-1",
             "status": "completed",
             "created_at": "2026-11-15T12:00:00+00:00",
             "account_email": SENDER,
+            "account_scope": mailbox_scope(account),
             "coverage": [{"folder": "INBOX", "uid_validity": "77"}],
             "results": [
                 {
@@ -232,7 +244,7 @@ def _save_job(service: ScreeningService, result_ids: list[str]) -> None:
     )
     for index, result_id in enumerate(result_ids):
         service.store.cache(
-            _raw_cache_key(SENDER, "INBOX", "77", 100 + index),
+            _raw_cache_key(cache_identity(account), "INBOX", "77", 100 + index),
             {"raw_base64": base64.b64encode(_source_message()).decode("ascii")},
         )
 
@@ -456,6 +468,167 @@ async def test_original_requires_current_account_and_valid_reply_address(
 
 
 @pytest.mark.asyncio
+async def test_draft_upload_route_bounds_streams_and_never_returns_file_payload(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_host.app import create_host_app
+    from local_host.broker import build_broker
+    from local_host.screening_routes import sign_token
+
+    service, outbox, smtp, _ = workspace
+    settings = service.settings
+    app = create_host_app(
+        settings, service.credentials, build_broker(settings, settings.database_path)
+    )
+    draft = await outbox.draft([], "subject", "body")
+    origin = "http://127.0.0.1:8090"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url=origin,
+        headers={"Origin": origin},
+    ) as client:
+        monkeypatch.setattr("local_host.app.MAX_DRAFT_REQUEST_BYTES", 256)
+        for prefix in ("/api/workspace", "/api/resume-screening"):
+            token = sign_token(settings.service_token, "launch", int(time.time()) + 60)
+            response = await client.post(prefix + "/session", json={"token": token})
+            assert response.is_success
+            url = prefix + "/outbox/" + draft["id"]
+
+            async def stream():
+                yield b" " * 200
+                yield b" " * 100
+                pytest.fail("Oversized streams must stop before the next chunk")
+
+            response = await client.patch(
+                url, content=stream(), headers={"Content-Type": "application/json"}
+            )
+            assert response.status_code == 413
+            assert response.json() == {"code": "mail_outbox_attachment_total_too_large"}
+            assert outbox.get(draft["id"]) == draft
+        response = await client.patch(
+            url,
+            json={
+                "revision": 1,
+                "to": [],
+                "subject": "title",
+                "body_text": "body",
+                "attachments": [{"name": "hello.txt", "data_base64": "YWJj"}],
+            },
+        )
+        assert response.is_success, response.text
+        assert (
+            "YWJj" not in response.text
+            and response.json()["attachments"][0]["size"] == 3
+        )
+        assert not smtp.wires
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["compose", "reply"])
+async def test_local_files_are_encrypted_revision_bound_and_sent_only_after_review(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    kind: str,
+) -> None:
+    service, outbox, smtp, imap = workspace
+    to = ["team@example.test"]
+    if kind == "compose":
+        draft = await outbox.draft([], "", "body")
+    else:
+        draft = await outbox.from_original(
+            sender=SENDER,
+            action="reply",
+            raw=_source_message(),
+            to=[],
+            body_text="body",
+        )
+    data = base64.b64encode(b"confidential-test-bytes").decode("ascii")
+    files = [
+        {"name": "合同.pdf", "data_base64": data},
+        {"name": "remove.txt", "data_base64": "YWJj"},
+    ]
+    saved = outbox.update(draft["id"], 1, [], "", "body", attachments=files)
+    assert saved["requires_review"] and len(saved["attachments"]) == 2
+    assert data not in repr(saved) and "data_base64" not in repr(outbox.list())
+    account = service.store.config("account")
+    assert account
+    assert "合同.pdf" not in repr(WorkspaceMailChat._safe_draft_for_model(saved))
+    with service.store.connect() as db:
+        payload = db.execute("SELECT payload FROM screening_mail_outbox").fetchone()[0]
+        assert data.encode("ascii") not in payload
+    restored = MailOutbox(service)
+    restored.initialize()
+    assert restored.get(draft["id"]) == saved
+    kept = saved["attachments"][0]
+    assert kept["name"] == "合同.pdf" and kept["size"] == len(
+        b"confidential-test-bytes"
+    )
+    other = await restored.draft(to, "other", "")
+    with pytest.raises(MailOutboxError, match="attachment_invalid"):
+        restored.update(
+            other["id"], 1, to, "test", "", attachments=[{"id": kept["id"]}]
+        )
+    with pytest.raises(MailOutboxError, match="revision_conflict"):
+        restored.update(draft["id"], 1, to, "test", "", attachments=[])
+    restored.update(
+        draft["id"], 2, to, "title", "body", attachments=[{"id": kept["id"]}]
+    )
+    edited = restored.update(draft["id"], 3, to, "title", "edited")
+    assert edited["attachments"] == [kept]
+    assert not smtp.wires and not imap.append_calls
+    imap.fail_append = True
+    await restored.send(draft["id"], 4)
+    await restored.close()
+    assert len(smtp.wires) == 1 and imap.append_wires == smtp.wires
+    imap.fail_append = False
+    await restored.send(draft["id"], 4)
+    await restored.close()
+    assert len(smtp.wires) == 1 and imap.append_wires == smtp.wires * 2
+    assert restored.get(draft["id"])["items"][0]["sent_copy_status"] == "saved"
+    message = BytesParser(policy=policy.default).parsebytes(smtp.wires[0])
+    (attached,) = list(message.iter_attachments())
+    assert attached.get_filename() == "合同.pdf"
+    assert attached.get_payload(decode=True) == b"confidential-test-bytes"
+    assert "resume.pdf" not in str(message)
+
+
+@pytest.mark.asyncio
+async def test_bad_attachment_patch_never_changes_saved_file_or_draft_revision(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, outbox, smtp, _ = workspace
+    monkeypatch.setattr("local_host.mail_outbox._MAX_FILE_BYTES", 3)
+    monkeypatch.setattr("local_host.mail_outbox._MAX_TOTAL_FILE_BYTES", 5)
+    to = ["team@example.test"]
+    draft = await outbox.draft(to, "subject", "body")
+    valid = {"name": "one.txt", "data_base64": "YWJj"}
+    saved = outbox.update(draft["id"], 1, to, "subject", "body", attachments=[valid])
+    keep = {"id": saved["attachments"][0]["id"]}
+    for additions, code in (
+        ([dict(valid, name="../secret")], "invalid"),
+        ([dict(valid, name="file\r\nBcc: other@example.test")], "invalid"),
+        ([dict(valid, data_base64="!")], "invalid"),
+        ([dict(valid, data_base64="YWJjZA==")], "too_large"),
+        ([keep, valid], "total_too_large"),
+        ([valid] * 11, "count_invalid"),
+        ([keep, keep], "invalid"),
+    ):
+        with pytest.raises(MailOutboxError, match="mail_outbox_attachment_" + code):
+            outbox.update(draft["id"], 2, to, "unsafe", "unsafe", attachments=additions)
+        assert outbox.get(draft["id"]) == saved
+    cleared = outbox.update(draft["id"], 2, to, "subject", "body", attachments=[])
+    assert cleared["attachments"] == [] and not cleared["requires_review"]
+    original = await outbox.from_original(
+        sender=SENDER, action="forward", raw=_source_message(), to=to, body_text="body"
+    )
+    with pytest.raises(MailOutboxError, match="mail_outbox_attachment_invalid"):
+        outbox.update(original["id"], 1, to, "subject", "body", attachments=[valid])
+    assert outbox.source_raw(original["id"]) == _source_message()
+    assert not smtp.wires
+
+
+@pytest.mark.asyncio
 async def test_compose_draft_wire_send_and_sent_copy_are_persisted(
     workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
 ) -> None:
@@ -473,6 +646,7 @@ async def test_compose_draft_wire_send_and_sent_copy_are_persisted(
         "to",
         "cc",
         "bcc",
+        "attachments",
         "has_source",
         "requires_review",
         "subject",
@@ -694,6 +868,155 @@ async def test_validation_revision_and_account_isolation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", [{"imap_host": "other.example.test"}, {"imap_port": 1993}]
+)
+async def test_same_sender_other_endpoint_cannot_read_edit_deduplicate_or_send(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    change: dict[str, Any],
+) -> None:
+    service, outbox, smtp, imap = workspace
+    store = service.store
+    original = store.config("account")
+    assert original is not None
+    _save_job(service, ["result"])
+    to = ["team@example.test"]
+    compose = await outbox.draft(to, "private", "first")
+    reply = await outbox.from_original(
+        sender=SENDER, action="reply", raw=_source_message(), to=[], body_text="reply"
+    )
+    forward = await outbox.forward(to, "job-1", ["result"])
+    other = {**original, **change}
+    other["cache_scope"] = mailbox_scope(other)
+    store.set_config("account", other)
+    assert not outbox.list()
+    for record in (compose, reply, forward):
+        record_id = record["id"]
+        with pytest.raises(MailOutboxError, match="mail_outbox_account_changed"):
+            outbox.get(record_id)
+        with pytest.raises(MailOutboxError, match="mail_outbox_account_changed"):
+            outbox.update(record_id, 1, to, "changed", "changed")
+        with pytest.raises(MailOutboxError, match="mail_outbox_account_changed"):
+            outbox.raw(record_id, record["items"][0]["id"])
+        with pytest.raises(MailOutboxError, match="mail_outbox_account_changed"):
+            outbox.source_raw(record_id)
+        with pytest.raises(MailOutboxError, match="mail_outbox_account_changed"):
+            await outbox.send(record_id, 1)
+    with pytest.raises(MailOutboxError, match="screening_job_not_found"):
+        await outbox.forward(to, "job-1", ["result"])
+    _save_job(service, ["result"])
+    second = await outbox.forward(to, "job-1", ["result"])
+    assert second["id"] != forward["id"]
+    assert outbox.list() == [second]
+    assert not smtp.wires and not imap.append_calls
+    store.set_config(
+        "account",
+        {**original, "credential_ref": "rotated", "imap_host": "IMAP.example.test"},
+    )
+    assert outbox.get(compose["id"]) == compose
+    assert outbox.source_raw(reply["id"]) == _source_message()
+    assert outbox.get(forward["id"]) == forward
+
+
+@pytest.mark.asyncio
+async def test_forward_aborts_if_source_lookup_changes_the_endpoint(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, outbox, smtp, _ = workspace
+    account = service.store.config("account")
+    assert account
+
+    async def switched_source(*_args: Any) -> bytes:
+        service.store.set_config("account", {**account, "imap_port": 1993})
+        return _source_message()
+
+    monkeypatch.setattr("local_host.mail_outbox.raw_mail", switched_source)
+    with pytest.raises(MailOutboxError, match="mail_outbox_account_changed"):
+        await outbox.forward(["team@example.test"], "job-1", ["result"])
+    assert not service.store.outbox_all() and not smtp.wires
+
+
+@pytest.mark.asyncio
+async def test_unscoped_records_stay_encrypted_until_proven_or_explicitly_restored(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    service, outbox, smtp, imap = workspace
+    store = service.store
+    original = store.config("account")
+    assert original is not None
+    _save_job(service, ["result"])
+    to = ["team@example.test"]
+    draft = await outbox.draft(to, "legacy", "private")
+    forward = await outbox.forward(to, "job-1", ["result"])
+    for record in store.outbox_all():
+        del record["account_scope"]
+        store.outbox_save(record)
+    store.set_config("account", {**original, "imap_port": 1993})
+    outbox.initialize()
+    assert outbox.list() == []
+    endpoint = dict(email_address=SENDER, imap_host="imap.example.test", imap_port=993)
+    with pytest.raises(ValueError, match="screening_account_changed"):
+        store.restore_legacy("outbox", draft["id"], **endpoint)
+    store.set_config("account", original)
+    assert outbox.list() == [forward]
+    assert list(store.legacy_inventory()) == [
+        ("outbox", draft["id"], draft["created_at"])
+    ]
+    with pytest.raises(MailOutboxError, match="mail_outbox_account_changed"):
+        await outbox.send(draft["id"], 1)
+    store.restore_legacy("outbox", draft["id"], **endpoint)
+    assert outbox.get(draft["id"]) == draft
+    with pytest.raises(ValueError, match="legacy_record_unavailable"):
+        store.restore_legacy("outbox", draft["id"], **endpoint)
+    assert not smtp.wires and not imap.append_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["queued", "rcpt", "data", "imap"])
+async def test_same_address_endpoint_switch_during_delivery(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    service, outbox, smtp, imap = workspace
+    store = service.store
+    original = store.config("account")
+    assert original is not None
+
+    def switch() -> None:
+        store.set_config("account", {**original, "imap_host": "new.example.test"})
+
+    if phase != "queued":
+        cls, method = (FakeIMAP, "uid") if phase == "imap" else (FakeSMTP, phase)
+        real = getattr(cls, method)
+
+        def switch_after(*args: Any) -> Any:
+            response = real(*args)
+            switch()
+            return response
+
+        monkeypatch.setattr(cls, method, switch_after)
+    _save_job(service, ["first", "second"])
+    draft = await outbox.forward(["team@example.test"], "job-1", ["first", "second"])
+    await outbox.send(draft["id"], 1)
+    if phase == "queued":
+        switch()
+    await outbox.close()
+    assert not outbox.list()
+    assert imap.append_calls == 0
+    store.set_config("account", original)
+    first, second = outbox.get(draft["id"])["items"]
+    assert second["error_code"] == "mail_outbox_account_changed"
+    if phase in {"data", "imap"}:
+        assert len(smtp.wires) == 1
+        assert first["status"] == "sent" and first["sent_copy_status"] == "failed"
+    else:
+        assert not smtp.wires
+        assert first["error_code"] == "mail_outbox_account_changed"
+
+
+@pytest.mark.asyncio
 async def test_smtp_data_unknown_is_frozen_and_explicit_rejection_is_failed(
     workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
 ) -> None:
@@ -766,6 +1089,152 @@ async def test_partial_retry_skips_sent_items_and_sent_copy_failure_is_separate(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("states", "recovered", "after_retry", "smtp_count", "copy_count"),
+    [
+        (["pending"], "failed", "sent", 1, 1),
+        (["sent"], "sent", "sent", 0, 1),
+        (["sent", "pending"], "partial", "sent", 1, 2),
+        (["sending", "pending"], "partial", "unknown", 1, 1),
+        (["unknown"], "unknown", "unknown", 0, 0),
+    ],
+)
+async def test_restart_rebuilds_sending_parent_and_waits_for_manual_retry(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    states: list[str],
+    recovered: str,
+    after_retry: str,
+    smtp_count: int,
+    copy_count: int,
+) -> None:
+    service, outbox, smtp, imap = workspace
+    ids = [str(index) for index in range(len(states))]
+    _save_job(service, ids)
+    draft = await outbox.forward(["team@example.test"], "job-1", ids)
+    record = service.store.outbox_get(draft["id"])
+    assert record
+    record["status"] = "sending"
+    for item, status in zip(record["items"], states, strict=True):
+        item["status"] = status
+    service.store.outbox_save(record)
+    restored = MailOutbox(service)
+    restored.initialize()
+    await restored.close()
+    assert restored.get(record["id"])["status"] == recovered
+    assert not smtp.wires and not imap.append_calls
+    await restored.send(record["id"], 1)
+    await restored.close()
+    assert restored.get(record["id"])["status"] == after_retry
+    assert len(smtp.wires) == smtp_count and imap.append_calls == copy_count
+
+
+@pytest.mark.asyncio
+async def test_unreadable_sent_folder_cannot_be_treated_as_an_empty_search(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, outbox, smtp, imap = workspace
+    draft = await outbox.draft(["team@example.test"], "test", "body")
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeIMAP, "uid", lambda *_: ("NO", [b"unavailable"]))
+        await outbox.send(draft["id"], 1)
+        await outbox.close()
+    sent = outbox.get(draft["id"])
+    assert sent["status"] == "sent" and sent["items"][0]["sent_copy_status"] == "failed"
+    assert not imap.append_calls
+    imap.message_ids.add(sent["items"][0]["message_id"])
+    await outbox.send(draft["id"], 1)
+    await outbox.close()
+    assert outbox.get(draft["id"])["items"][0]["sent_copy_status"] == "saved"
+    assert len(smtp.wires) == 1 and not imap.append_calls
+
+
+@pytest.mark.asyncio
+async def test_interrupted_append_can_only_be_verified_never_repeated(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+) -> None:
+    service, outbox, smtp, imap = workspace
+    draft = await outbox.draft(["team@example.test"], "test", "body")
+    record = service.store.outbox_get(draft["id"])
+    assert record
+    record["status"] = "sending"
+    record["items"][0].update(
+        status="sent", _sent_copy_state="appending", _sent_folder="Sent"
+    )
+    service.store.outbox_save(record)
+    outbox.initialize()
+    assert outbox.get(record["id"])["status"] == "sent"
+    for expected in ("unknown", "saved"):
+        await outbox.send(record["id"], 1)
+        await outbox.close()
+        assert outbox.get(record["id"])["items"][0]["sent_copy_status"] == expected
+        assert not smtp.wires and not imap.append_calls
+        imap.message_ids.add(record["items"][0]["message_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [(), ("Company Mail",)])
+async def test_connection_keeps_sent_attribute_but_explicit_folder_takes_priority(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    monkeypatch: pytest.MonkeyPatch,
+    configured: tuple[str, ...],
+) -> None:
+    service, outbox, smtp, imap = workspace
+    service.settings = replace(
+        service.settings, outbound_folders=configured, imap_host="imap.example.test"
+    )
+    folders = [
+        SimpleNamespace(name="Sent", folder_ref="Sent", selectable=True),
+        SimpleNamespace(
+            name="Company Mail", folder_ref='"Company Mail"', selectable=True
+        ),
+        SimpleNamespace(
+            name="Envoyés",
+            folder_ref="special",
+            selectable=True,
+            attributes=("\\Sent",),
+        ),
+    ]
+    monkeypatch.setattr(imap, "list_folders", lambda _: folders, raising=False)
+    await service.connect(SENDER, "mock-password")
+    draft = await outbox.draft(["team@example.test"], "test", "body")
+    await outbox.send(draft["id"], 1)
+    await outbox.close()
+    assert len(smtp.wires) == 1
+    assert imap.append_folders == ['"Company Mail"' if configured else "special"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "names", [["Presentations", "Unsent", "发送中"], ["Sent", "已发送"]]
+)
+async def test_missing_or_ambiguous_sent_folder_waits_for_explicit_resolution(
+    workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
+    names: list[str],
+) -> None:
+    service, outbox, smtp, imap = workspace
+    account = service.store.config("account")
+    assert account
+    account["folders"] = [
+        {"name": name, "folder_ref": name} for name in [*names, "INBOX", "Filed"]
+    ]
+    service.store.set_config("account", account)
+    draft = await outbox.draft(["team@example.test"], "test", "body")
+    await outbox.send(draft["id"], 1)
+    await outbox.close()
+    sent = outbox.get(draft["id"])
+    assert (
+        sent["status"] == "sent" and sent["items"][0]["sent_copy_status"] == "unknown"
+    )
+    assert not imap.append_calls
+    service.settings = replace(service.settings, outbound_folders=("Filed",))
+    await outbox.send(draft["id"], 1)
+    await outbox.close()
+    assert imap.append_folders == ["Filed"] and len(smtp.wires) == 1
+    assert outbox.get(draft["id"])["items"][0]["sent_copy_status"] == "saved"
+
+
+@pytest.mark.asyncio
 async def test_recovery_marks_sending_unknown_and_imports_accepted_legacy_once(
     workspace: tuple[ScreeningService, MailOutbox, FakeSMTPHub, FakeIMAPHub],
 ) -> None:
@@ -811,13 +1280,18 @@ async def test_recovery_marks_sending_unknown_and_imports_accepted_legacy_once(
     recovered = restored.get(draft["id"])
     assert recovered["status"] == "unknown"
     imported = [
-        item for item in restored.list() if item["source_job_id"] == "job-legacy"
+        item
+        for item in service.store.outbox_all()
+        if item["source_job_id"] == "job-legacy"
     ]
     assert len(imported) == 1
     assert imported[0]["status"] == "sent"
     assert imported[0]["source_result_ids"] == ["result-legacy"]
     assert imported[0]["items"][0]["sent_copy_status"] == "saved"
-    assert len(restored.list()) == 2
+    assert restored.list() == [recovered]
     restored.initialize()
-    assert len(restored.list()) == 2
+    assert len(service.store.outbox_all()) == 2
+    assert restored.list() == [recovered]
+    with pytest.raises(MailOutboxError, match="mail_outbox_account_changed"):
+        restored.get(imported[0]["id"])
     await restored.close()

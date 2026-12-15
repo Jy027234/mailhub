@@ -20,7 +20,7 @@ from local_host.config import HostSettings
 from local_host.project_inbox import ProjectInbox
 from local_host.project_tracking import discovery_key
 from local_host.project_store import ProjectError
-from local_host.resume_screening import ScreeningService
+from local_host.resume_screening import ScreeningService, cache_key
 from local_host.screening_mail import _cache_raw, _raw_cache_key
 from local_host.screening_routes import sign_token
 from local_host.stores import LocalStores
@@ -213,6 +213,18 @@ async def test_live_discovery_tracks_existing_new_and_calendar(
     async def model(settings, *, payload, **kwargs):
         body = payload["parts"][1]
         calls.append(body)
+        if body == "归属有待确认":
+            return {"decision": "review"}
+        if body == "交接已经完成":
+            target = next(p for p in payload["projects"] if p["name"] == "新交接")
+            assert payload["thread"] == [target["id"]]
+            return dict(
+                decision="existing",
+                project=target["id"],
+                summary=body,
+                status=body,
+                quote=body,
+            )
         if "5日内" in body:
             return dict(
                 decision="new",
@@ -344,7 +356,78 @@ async def test_live_discovery_tracks_existing_new_and_calendar(
         assert not (await report())["discovery"]["events"]
         await post("automation", enabled=False)
         assert not (await report())["tracking"]["enabled"]
+        mails[6] = message(6, "交接事项", "归属有待确认")
+        await post("sync")
+        review = (await report())["discovery"]["review"][0]
+        sid = review["id"]
+        owner = third["discovery"]["groups"][0]["id"]
+        mid = cache_key("<m-6@example.org>")
+        key = discovery_key(account)
+        state = service.store.config(key)
+        assert state["message_keys"][sid] == mid and state["ids"][mid] == ""
+        # Legacy review items retain the encrypted original but no reverse index.
+        del state["message_keys"][sid]
+        service.store.set_config(key, state)
+        path = control + "assignment"
+        assign = {**scope, "id": sid, "action": "existing", "project": owner}
+        assert (
+            await client.post(path, json={**assign, "scope": "a" * 16})
+        ).status_code == 409
+        assert (
+            await client.post(path, json={**assign, "project": "a" * 12})
+        ).status_code == 409
+        assert (
+            await client.post(path, json={**assign, "action": "ignore"})
+        ).status_code == 422
+        tracker.live_key, tracker.live = key, state
+        assert (await client.post(path, json=assign)).status_code == 409
+        tracker.live_key, tracker.live = "", {}
+        assert (await client.post(path, json=assign)).is_success
+        assert (await client.post(path, json=assign)).status_code == 409
+        current = (await report())["discovery"]
+        assert not current["review"] and current["business"] == 4
+        assert current["groups"][0]["tasks"] == third["discovery"]["groups"][0]["tasks"]
+        assert current["groups"][0]["sources"][0]["id"] == sid
+        assert service.store.config(key)["ids"][mid] == owner
+        assert mid not in str(current)
+        token = current["assignments"][0]["token"]
+        await post("assignment", id=sid, action="undo", token=token)
+        assert (await report())["discovery"]["review"] == [review]
+        await post("assignment", id=sid, action="ignore")
+        ignored = (await report())["discovery"]
+        assert not ignored["review"] and ignored["business"] == 3
+        assert service.store.config(key)["ids"][mid] == ""
+        assert (await client.get(control + "sources/" + sid + "/raw")).content == mails[
+            6
+        ]
+        undo = {**scope, "id": sid, "action": "undo", "token": token}
+        assert (await client.post(path, json=undo)).status_code == 409
+        await post(
+            "assignment",
+            id=sid,
+            action="undo",
+            token=ignored["assignments"][0]["token"],
+        )
+        await post("assignment", id=sid, action="new", name="新交接")
+        created = (await report())["discovery"]
+        assert created["groups"][-1]["name"] == "新交接"
+        mails[7] = message(7, "回复交接", "交接已经完成", 6)
+        await post("sync")
+        after = (await report())["discovery"]
+        assert len(after["groups"][-1]["sources"]) == 2
+        await post(
+            "assignment",
+            id=sid,
+            action="undo",
+            token=created["assignments"][0]["token"],
+        )
+        corrected = (await report())["discovery"]
+        assert corrected["review"] == [review]
+        assert len(corrected["groups"][-1]["sources"]) == 1
+        assert corrected["groups"][-1]["status"] == "交接已经完成"
+        assert service.store.config(key)["ids"][mid] == ""
         service.store.set_config("account", {**account, "credential_ref": "different"})
+        assert (await client.post(path, json=assign)).status_code == 409
         assert (
             await client.post(control + "automation", json={**scope, "enabled": True})
         ).status_code == 409
@@ -569,12 +652,50 @@ async def test_readonly_project_flow_and_scoped_reports(
         ).json()["data"]
         assert audit["has_more"] and audit["items"][0]["status"] == "pending"
         assert "quote" not in audit["items"][0]
+        # Reader cursors must resume exactly once per approved change, even
+        # though the underlying log contains hidden reviewer events too.
+        cursor = 0
+        resumed = []
+        for _ in range(4):
+            page = (
+                await client.get(
+                    activity, headers=headers, params={"limit": 1, "after": cursor}
+                )
+            ).json()["data"]
+            resumed.extend(page["items"])
+            cursor = page["next_cursor"]
+            if not page["has_more"]:
+                break
+        assert len(resumed) == 3 and resumed == feed["items"]
         original = url + f"/P-17/sources/{source}"
         assert (await client.get(original, headers=headers)).status_code == 404
         assert (await client.get(original, headers=review_headers)).status_code == 200
         assert (
             await client.get(url + f"/P-18/sources/{source}", headers=review_headers)
         ).status_code == 404
+        # Also deny a reviewer of another project requesting this source
+        # through an otherwise authorized project path.
+        other_reviewer = {**headers, "X-MailHub-Subject": "review-P-18"}
+        assert (
+            await client.get(url + f"/P-18/sources/{source}", headers=other_reviewer)
+        ).status_code == 404
+        assert (await client.get(activity, headers=other_reviewer)).status_code == 404
+        assert (
+            await client.post(ROOT + "/P-18/claim", json={"source": int(source)})
+        ).status_code == 404
+        spec = inbox.specs(inbox.account())["P-17"]
+
+        async def revoked_during_parse(*args, **kwargs):
+            inbox.configure(spec.model_copy(update={"reviewers": []}))
+            return {"subject": "must not escape"}
+
+        with monkeypatch.context() as temporary:
+            temporary.setattr(
+                "local_host.project_routes.present_message", revoked_during_parse
+            )
+            denied = await client.get(original, headers=review_headers)
+            assert denied.status_code == 404 and "must not escape" not in denied.text
+        inbox.configure(spec)
         with pytest.raises(ProjectError):
             inbox.review("P-17", events[0]["id"], False, None, "reader-P-17")
         assert (
@@ -589,6 +710,9 @@ async def test_readonly_project_flow_and_scoped_reports(
         ).is_success
         await inbox.task
         assert calls[-1] == "追加事项"
+        assert (
+            await client.post(ROOT + "/P-18/claim", json={"source": int(claim["id"])})
+        ).status_code == 404
         pending = inbox.report("P-17", "week")["pending"][0]
         decision = {
             "id": pending["id"],
@@ -660,6 +784,59 @@ async def test_resume_after_failure_without_starvation_or_backdating(
     with pytest.raises(ProjectError, match="project_revision_conflict"):
         restored.review("P-17", stale["id"], True, pending["id"])
     assert attempts[-2:] == ["第1封确认", "第2封确认"]
+    before = restored.store.activity(restored.account()["scope"], "P-17", 0, 200, True)
+    restored.start(reset=True)
+    await restored.task
+    assert (
+        restored.store.activity(restored.account()["scope"], "P-17", 0, 200, True)
+        == before
+    )
+    assert len(attempts) == 27
+    assert restored.dashboard(None, "week")["coverage"]["cursor"] == 25
+
+
+@pytest.mark.asyncio
+async def test_reset_preserves_claimed_retry_and_emits_one_event(
+    settings: HostSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = LocalStores(settings.database_path, settings.encryption_secret)
+    stores.initialize()
+    workspace = ScreeningService(settings, stores)
+    workspace.initialize()
+    inbox = ProjectInbox(workspace)
+    inbox.store.initialize()
+    reader = Reader([message(1, "物流进度", "确认已经交接")])
+    monkeypatch.setattr(workspace, "reader", lambda _: reader)
+    attempts = []
+
+    async def model(*args, **kwargs):
+        attempts.append(kwargs["payload"]["project"])
+        if len(attempts) == 1:
+            raise GatewayError("model_gateway_unavailable")
+        return model_result("确认已经交接")
+
+    monkeypatch.setattr("local_host.project_inbox.call_structured_model", model)
+    await inbox.connect("projects@example.org", "test", "imap.example.org", False)
+    inbox.configure(ProjectSpec(code="P-17", name="交接"))
+    inbox.start()
+    await inbox.task
+    sid = int(inbox.dashboard(None, "week")["unassigned"][0]["id"])
+    inbox.start(claim=(sid, "P-17"))
+    await inbox.task
+    assert inbox.dashboard(None, "week")["coverage"]["counts"] == {"retry": 1}
+    inbox.start(reset=True)
+    await inbox.task
+    dashboard = inbox.dashboard(None, "week")
+    assert dashboard["coverage"]["counts"] == {"processed": 1}
+    assert dashboard["coverage"]["error"] is None
+    assert attempts == ["交接", "交接"]
+    assert dashboard["report"]["pending"][0]["source"] == str(sid)
+    assert (
+        len(
+            inbox.store.activity(inbox.account()["scope"], "P-17", 0, 20, True)["items"]
+        )
+        == 1
+    )
 
 
 @pytest.mark.asyncio

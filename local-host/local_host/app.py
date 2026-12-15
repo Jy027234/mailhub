@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from pathlib import Path
 
 from local_host.config import HostSettings
@@ -26,10 +27,48 @@ from local_host.resume_screening import ScreeningService
 from local_host.organizer import Organizer
 from local_host.personal import Personal
 from local_host.screening_routes import build_screening_routes
-from local_host.mail_outbox import MailOutbox
+from local_host.mail_outbox import MAX_DRAFT_REQUEST_BYTES, MailOutbox
 from local_host.project_inbox import ProjectInbox
 from local_host.project_store import ProjectError
 from local_host.project_routes import platform_projects
+
+
+def _is_draft_update(scope: Scope) -> bool:
+    return scope.get("method") == "PATCH" and scope["path"].startswith(
+        ("/api/workspace/outbox/", "/api/resume-screening/outbox/")
+    )
+
+
+class _DraftBodyLimit:
+    """Bound draft uploads before JSON parsing, including streamed requests."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if not _is_draft_update(scope):
+            return await self.app(scope, receive, send)
+
+        size = 0
+
+        async def bounded_receive() -> Message:
+            nonlocal size
+            message = await receive()
+            size += len(message.get("body", b""))
+            if size > MAX_DRAFT_REQUEST_BYTES:
+                raise HTTPException(
+                    413, detail={"code": "mail_outbox_attachment_total_too_large"}
+                )
+            return message
+
+        try:
+            await self.app(scope, bounded_receive, send)
+        except HTTPException as exc:
+            if exc.status_code != 413:
+                raise
+            await JSONResponse(
+                exc.detail, status_code=413, headers={"Cache-Control": "no-store"}
+            )(scope, receive, send)
 
 
 def create_host_app(
@@ -113,7 +152,7 @@ def create_host_app(
     @host_app.middleware("http")
     async def parse_json_body(request: Request, call_next: Any) -> Any:
         body = await request.body()
-        if body:
+        if body and not _is_draft_update(request.scope):
             try:
                 request.state.body = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -128,4 +167,5 @@ def create_host_app(
             response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
+    host_app.add_middleware(_DraftBodyLimit)
     return host_app

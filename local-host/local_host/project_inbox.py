@@ -342,6 +342,8 @@ class ProjectInbox:
         specs = self.specs(account)
         if not specs or (claim and claim[1] not in specs):
             raise ProjectError("project_required")
+        if claim and not self.store.can_claim(account["scope"], claim[0]):
+            raise ProjectError("project_not_found", 404)
         self.task = asyncio.create_task(self._run(account, specs, reset, claim))
 
     async def stop(self) -> None:
@@ -388,6 +390,11 @@ class ProjectInbox:
                     registered_uids=registered,
                     limit=10,
                 )
+                if not status.get("validity"):
+                    # A reset rediscovers the UID epoch. Reuse its durable rows,
+                    # including retries, which are processed separately below.
+                    registered = self.store.registered(scope, page.uid_validity)
+                    status["cursor"] = max(registered, default=0)
                 status.update(
                     validity=page.uid_validity,
                     total=page.known_total_count,
@@ -395,6 +402,8 @@ class ProjectInbox:
                 )
                 self.data.set_config(key, status)
                 for msg in page.messages:
+                    if msg.uid in registered:
+                        continue
                     await self._process(
                         account, specs, page.uid_validity, msg.uid, msg.raw_message
                     )

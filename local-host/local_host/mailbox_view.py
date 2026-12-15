@@ -256,7 +256,7 @@ class MailboxIndex:
                         )
                     evidence = (
                         self.service.store.config(
-                            "coverage:" + cache_key(account["email_address"], ref)
+                            "coverage:" + cache_key(cache_identity(account), ref)
                         )
                         or {}
                     )
@@ -297,7 +297,11 @@ class MailboxIndex:
                 load_documents,
                 self.service,
                 account,
-                {k: v for k, v in self.sources.items() if k not in self.documents},
+                {
+                    k: v
+                    for k, v in self.sources.items()
+                    if k not in self.documents or self.documents[k].outdated
+                },
             )
             self._check(account)
             self.documents.update(added)

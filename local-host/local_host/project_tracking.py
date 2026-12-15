@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 from datetime import datetime
+from email.parser import BytesHeaderParser
+from email.policy import default
 from email.utils import parsedate_to_datetime
 from typing import Any
 from uuid import uuid4
@@ -16,7 +18,9 @@ from mailhub.projects import BUSINESS_TZ
 
 from local_host.screening_store import cache_identity
 from local_host.ai import GatewayError, call_structured_model
+from local_host.dlp import evaluate_text
 from local_host.project_discovery import (
+    PRIVATE,
     PROMPT,
     apply_update,
     clean_parts,
@@ -28,7 +32,12 @@ from local_host.project_discovery import (
 )
 from local_host.project_store import ProjectError
 from local_host.resume_screening import ScreeningService, cache_key
-from local_host.screening_mail import _cache_raw, _parsed_cache_key, _raw_cache_key
+from local_host.screening_mail import (
+    _cache_raw,
+    _cached_raw,
+    _parsed_cache_key,
+    _raw_cache_key,
+)
 
 log = logging.getLogger(__name__)
 INTERVAL = 300
@@ -68,6 +77,22 @@ def folders(account: dict[str, Any]) -> dict[str, str]:
 
 def now() -> str:
     return datetime.now(BUSINESS_TZ).isoformat(timespec="seconds")
+
+
+def manual_group(key: str, name: str, stamp: str) -> dict[str, Any]:
+    return dict(
+        id=cache_key("manual", key, name)[:12],
+        name=name,
+        category="项目",
+        latest=stamp[:10],
+        last_at=stamp,
+        status="手动归档",
+        summary="",
+        detail="",
+        action="",
+        sources=[],
+        tasks=[],
+    )
 
 
 class ProjectTracker:
@@ -127,6 +152,17 @@ class ProjectTracker:
         result: dict[str, Any] = {"tracking": view}
         if state:
             result["discovery"] = render_report(state)
+            if state.get("assignments"):
+                result["discovery"]["assignments"] = [
+                    dict(
+                        id=sid,
+                        token=entry["token"],
+                        subject=entry["source"]["subject"],
+                        date=entry["source"]["date"],
+                        project=entry["name"],
+                    )
+                    for sid, entry in reversed(state["assignments"].items())
+                ]
         return result
 
     def upgrade(self, account: dict[str, Any], state: dict[str, Any]) -> None:
@@ -165,7 +201,9 @@ class ProjectTracker:
                     or {}
                 )
                 if cached.get("message_id"):
-                    state["ids"][cache_key(cached["message_id"])] = gid
+                    mid = cache_key(cached["message_id"])
+                    state["ids"][mid] = gid
+                    state.setdefault("message_keys", {})[src["id"]] = mid
                 try:
                     stamp = parsedate_to_datetime(cached["date"]).astimezone(
                         BUSINESS_TZ
@@ -197,6 +235,113 @@ class ProjectTracker:
         if not account or discovery_key(account).split(":")[1][:16] != scope:
             raise ProjectError("project_account_changed")
         return account, state
+
+    def message_key(
+        self,
+        account: dict[str, Any],
+        state: dict[str, Any],
+        sid: str,
+        ref: dict[str, Any],
+    ) -> str | None:
+        """Recover the thread key for a manual import or a pre-index review item."""
+        known = state.get("message_keys", {}).get(sid)
+        if known:
+            return known
+        identity = cache_identity(account)
+        parsed = self.data.cached(_parsed_cache_key(identity, **ref))
+        if parsed and parsed.get("message_id"):
+            return cache_key(parsed["message_id"])
+        raw = _cached_raw(self.workspace, _raw_cache_key(identity, **ref))
+        if not raw:
+            raise ProjectError("project_source_unavailable", 409)
+        mid = BytesHeaderParser(policy=default).parsebytes(raw).get("message-id")
+        if mid:
+            return cache_key(str(mid))
+        if parsed:
+            parts, _ = clean_parts(parsed)
+            return cache_key([parsed["date"], parts])
+        # A legacy original without a Message-ID cannot be a reply-chain anchor.
+        return None
+
+    def assign(
+        self, scope: str, sid: str, action: str, project: str, name: str, token: str
+    ) -> None:
+        account, state = self._require(scope)
+        if self.live_key:
+            raise ProjectError("project_sync_active")
+        if (bool(project), bool(name), bool(token)) != (
+            action == "existing",
+            action == "new",
+            action == "undo",
+        ):
+            raise ProjectError("project_assignment_invalid", 422)
+        ref = state.get("sources", {}).get(sid)
+        if not ref or ref["folder"] not in {
+            f["folder_ref"] for f in account["folders"]
+        }:
+            raise ProjectError("project_source_unavailable", 404)
+        groups = state["report"]["groups"]
+        queue = state.get("review", [])
+        prior = state.setdefault("assignments", {})
+        mid = self.message_key(account, state, sid, ref)
+        current = state.get("ids", {}).get(mid, "")
+        if action == "undo":
+            entry = prior.get(sid)
+            if (
+                not entry
+                or entry["token"] != token
+                or (mid and current != entry["project"])
+            ):
+                raise ProjectError("project_revision_conflict")
+            if entry["project"]:
+                group = next((g for g in groups if g["id"] == entry["project"]), None)
+                if not group or not any(s["id"] == sid for s in group["sources"]):
+                    raise ProjectError("project_revision_conflict")
+                group["sources"] = [s for s in group["sources"] if s["id"] != sid]
+                if group["sources"]:
+                    group["latest"] = group["sources"][0]["at"][:10]
+                else:
+                    groups.remove(group)
+            queue.append(entry["source"])
+            del prior[sid]
+            project = ""
+        else:
+            source = next((s for s in queue if s["id"] == sid), None)
+            if (
+                not source
+                or sid in prior
+                or current
+                or any(s["id"] == sid for g in groups for s in g["sources"])
+            ):
+                raise ProjectError("project_revision_conflict")
+            group = None
+            if action == "new":
+                if not name or PRIVATE.search(name) or evaluate_text(name).categories:
+                    raise ProjectError("project_name_invalid", 422)
+                if any(g["name"].casefold() == name.casefold() for g in groups):
+                    raise ProjectError("project_name_taken")
+                group = manual_group(discovery_key(account), name, source["at"])
+                groups.append(group)
+                project = group["id"]
+            elif action == "existing":
+                group = next((g for g in groups if g["id"] == project), None)
+                if not group:
+                    raise ProjectError("project_revision_conflict")
+                name = group["name"]
+            elif action != "ignore":
+                raise ProjectError("project_assignment_invalid", 422)
+            if group:
+                group["sources"].append({**source, "label": "手动归档"})
+                group["sources"].sort(key=lambda s: s["at"], reverse=True)
+                group["latest"] = group["sources"][0]["at"][:10]
+            prior[sid] = dict(
+                source=source, project=project, name=name, token=uuid4().hex
+            )
+            queue.remove(source)
+        if mid:
+            state.setdefault("message_keys", {})[sid] = mid
+            state["ids"][mid] = project
+        self.data.set_config(discovery_key(account), state)
 
     async def configure(self, scope: str, enabled: bool) -> None:
         account, state = self._require(scope)
@@ -287,7 +432,9 @@ class ProjectTracker:
                     sid = str(int(cache_key(key, ref)[:13], 16))
                     if skip_header(h.subject, h.from_address or ""):
                         stats["excluded"] += 1
-                    elif h.message_id and cache_key(h.message_id) in state["ids"]:
+                    elif sid in state["sources"] or (
+                        h.message_id and cache_key(h.message_id) in state["ids"]
+                    ):
                         stats["duplicates"] += 1
                     elif h.size_bytes and h.size_bytes > MAX_MESSAGE_BYTES:
                         stats["oversize"] = stats.get("oversize", 0) + 1
@@ -442,6 +589,7 @@ class ProjectTracker:
             source["label"] = source["label"] or "项目归属待核对"
             state["review"].append(source)
         state["sources"][sid] = ref
+        state.setdefault("message_keys", {})[sid] = mid
         state["ids"][mid] = assigned or ""
 
     def edit_task(self, scope: str, task_id: str, done: bool, due: str | None) -> None:
@@ -468,6 +616,7 @@ class ProjectTracker:
         title: str,
         clock: str,
         remove: bool,
+        remind: bool | None = None,
     ) -> None:
         account, state = self._require(scope)
         if "tracking" not in state:
@@ -478,8 +627,18 @@ class ProjectTracker:
             raise ProjectError("project_event_not_found", 404)
         if remove:
             events.remove(event)
-        elif event:
-            event.update(day=day, title=title, clock=clock)
+            state.get("event_sources", {}).pop(event_id, None)
         else:
-            events.append(dict(id=uuid4().hex, day=day, title=title, clock=clock))
+            if remind is None:
+                remind = bool(event and event.get("remind"))
+            if remind and not clock:
+                raise ProjectError("project_reminder_time_required", 422)
+            if not event:
+                event = dict(id=uuid4().hex)
+                events.append(event)
+            event.update(day=day, title=title, clock=clock)
+            if remind:
+                event["remind"] = True
+            else:
+                event.pop("remind", None)
         self.data.set_config(discovery_key(account), state)

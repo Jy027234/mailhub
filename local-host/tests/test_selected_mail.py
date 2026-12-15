@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from local_host import selected_mail
 from local_host.mail_chat import WorkspaceMailChat
 from local_host.mail_outbox import MailOutbox
+from local_host.personal import Change, Personal
 from local_host.resume_screening import ScreeningError
 from local_host.screening_chat import ScreeningChat
 from local_host.screening_routes import ChatBody
@@ -17,6 +18,60 @@ from local_host.selected_mail import MailSelection
 from test_screening_mail import screening, settings  # noqa: F401
 
 FIRST, SECOND = "a" * 64, "b" * 64
+
+
+@pytest.mark.parametrize("with_assistant", [False, True])
+async def test_same_mail_respects_memory_boundaries(
+    screening,  # noqa: F811
+    monkeypatch,
+    with_assistant,
+):
+    if with_assistant:
+        pytest.importorskip("agentctl")
+    screening.settings = replace(
+        screening.settings, ai_gateway_url="https://test.example/v1"
+    )
+    desk = Personal(
+        screening, SimpleNamespace(dashboard=lambda: {"discovery": {"groups": []}})
+    )
+    if not with_assistant:
+        # Reproduce the standalone host reading a desktop user's saved boundaries.
+        # Keep actual memory changes but omit the SDK-dependent dashboard view.
+        monkeypatch.setattr(
+            desk, "dashboard", lambda: {**desk.state(), "scope": desk.key()[9:25]}
+        )
+    chat = ScreeningChat(screening, personal=desk if with_assistant else None)
+    selection = MailSelection(origin="mailbox", ids=[FIRST], action="summary")
+    calls = []
+
+    async def read(_):
+        return b"Subject: quote\r\n\r\nPlease verify."
+
+    async def model(_settings, *, payload, **kwargs):
+        calls.append(payload)
+        return {"answer": "已核对。", "action": "summary"}
+
+    async def change(action, **kwargs):
+        state = desk.dashboard()
+        return await desk.change(
+            Change(
+                action=action, scope=state["scope"], version=state["version"], **kwargs
+            )
+        )
+
+    monkeypatch.setattr(chat.mailbox, "original", read)
+    monkeypatch.setattr(selected_mail, "call_structured_model", model)
+    saved = await change("save", text="marker-0")
+    await chat.send("marker-0", selection_request=selection)
+    for index, action in enumerate(("forget", "temporary", "normal", "clear"), 1):
+        await change(
+            action, **({"id": saved["items"][0]["id"]} if action == "forget" else {})
+        )
+        await chat.send(f"marker-{index}", selection_request=selection)
+        assert not calls[-1]["history"] and "marker-0" not in str(calls[-1])
+        await chat.send("继续", selection_request=selection)
+        assert f"marker-{index}" in str(calls[-1]["history"])
+    assert chat.history()[0]["content"] == "marker-0"
 
 
 async def test_review_scope_history_evidence_drafts(screening, monkeypatch):  # noqa: F811

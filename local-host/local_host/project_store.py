@@ -303,3 +303,14 @@ class ProjectStore:
         if not row or not row[0]:
             raise ProjectError("project_not_found", 404)
         return self.data.cipher.decrypt(row[0]), row[1], row[2]
+
+    def can_claim(self, scope: str, source: int) -> bool:
+        with self.data.connect() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM project_mail WHERE scope=? AND seq=? AND project='' "
+                    "AND state='unassigned' AND original IS NOT NULL",
+                    (scope, source),
+                ).fetchone()
+                is not None
+            )

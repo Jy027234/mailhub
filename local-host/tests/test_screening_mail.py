@@ -19,6 +19,7 @@ from local_host.screening_mail import (
     read_mail,
 )
 from local_host.stores import LocalStores
+from local_host.screening_store import mailbox_scope
 from mailhub.connectors.imap_inventory import ImapInventoryError
 
 
@@ -121,12 +122,15 @@ def _html_message() -> bytes:
 
 
 def _save_job(service: ScreeningService, *, job_id: str = "job-1") -> None:
+    account = service.store.config("account")
+    assert account is not None
     service.store.save_job(
         {
             "id": job_id,
             "status": "completed",
             "created_at": "2026-11-15T12:00:00+00:00",
             "account_email": "screening@example.test",
+            "account_scope": mailbox_scope(account),
             "coverage": [{"folder": "INBOX", "uid_validity": "77"}],
             "results": [
                 {
@@ -498,6 +502,64 @@ async def test_changed_account_and_missing_credential_fail_before_reader_access(
     with pytest.raises(ScreeningError, match="mailbox_credential_unavailable"):
         await read_mail(service, "job-1", "result-1")
     assert reader.calls == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_job_requires_verified_scope_even_with_cached_original(
+    screening: ScreeningService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = screening.store
+    original = store.config("account")
+    assert original
+    _save_job(screening)
+    job = store.job("job-1")
+    assert job
+    del job["account_scope"]
+    store.save_job(job)
+    reader = _fake_reader(monkeypatch, screening, _raw_message())
+    key = _raw_cache_key(original["email_address"], "INBOX", "77", 101)
+    store.cache(key, {"raw_base64": base64.b64encode(_raw_message()).decode()})
+    assert store.job("job-1") is None and not store.jobs()
+    assert list(store.legacy_inventory()) == [("job", "job-1", job["created_at"])]
+    with pytest.raises(ScreeningError, match="screening_job_not_found"):
+        await raw_mail(screening, "job-1", "result-1")
+    store.restore_legacy(
+        "job",
+        "job-1",
+        email_address=original["email_address"],
+        imap_host=original["imap_host"],
+        imap_port=original["imap_port"],
+    )
+    assert await raw_mail(screening, "job-1", "result-1") == _raw_message()
+    store.set_config("account", {**original, "imap_port": 1993})
+    assert store.job("job-1") is None and not store.jobs()
+    with pytest.raises(ScreeningError, match="screening_job_not_found"):
+        await read_mail(screening, "job-1", "result-1")
+    assert not reader.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["job", "cache"])
+async def test_switch_after_job_or_cache_lookup_never_returns_old_raw(
+    screening: ScreeningService, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    store = screening.store
+    original = store.config("account")
+    assert original
+    _save_job(screening)
+    key = _raw_cache_key(original["email_address"], "INBOX", "77", 101)
+    store.cache(key, {"raw_base64": base64.b64encode(_raw_message()).decode()})
+    method = "job" if phase == "job" else "cached"
+    lookup = getattr(store, method)
+
+    def switch(key: str) -> Any:
+        result = lookup(key)
+        store.set_config("account", {**original, "imap_host": "new.example.test"})
+        return result
+
+    monkeypatch.setattr(store, method, switch)
+    with pytest.raises(ScreeningError, match="screening_account_changed"):
+        await raw_mail(screening, "job-1", "result-1")
 
 
 @pytest.mark.asyncio

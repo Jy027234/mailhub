@@ -23,7 +23,7 @@ from local_host.mail_chat import WorkspaceMailChat, contains_blind_address
 from local_host.mailbox_view import MailboxIndex
 from local_host.selected_mail import MailSelection, review as review_selection
 from local_host.organizer import Organizer, wants_organization
-from local_host.personal import Change, Personal, now
+from local_host.personal import Change, Personal, now, personal_key
 from local_host.resume_screening import ScreeningService
 from local_host.project_inbox import ACCOUNT, ProjectInbox
 from mailhub.projects import BUSINESS_TZ, Period
@@ -137,6 +137,32 @@ class ScreeningChat:
         state = self._load_state()
         return [m.copy() for m in state["messages"][hidden_count(state) :]]
 
+    def recall_after(self) -> str:
+        # The privacy boundary also applies when the host runs without Agentctl.
+        account = self.service.store.config("account")
+        if not account or not account.get("credential_ref"):
+            return ""
+        saved = self.service.store.config(personal_key(account)) or {}
+        return str(saved.get("recall_after") or "")
+
+    @staticmethod
+    def model_history(messages: list[ChatMessage], after: str) -> list[ChatMessage]:
+        """Keep UI history intact. Never reuse pre-reset turns in any model route."""
+        result = []
+        for item in messages:
+            if after:
+                try:
+                    if datetime.fromisoformat(
+                        item["created_at"]
+                    ) <= datetime.fromisoformat(after):
+                        continue
+                except (ValueError, TypeError, KeyError):
+                    # Unverifiable legacy timestamps cannot establish consent.
+                    continue
+            if not contains_blind_address(item["content"]):
+                result.append(item)
+        return result
+
     def snapshot(self) -> dict[str, Any]:
         state = self._load_state()
         outbox_id = state.get("last_outbox_id")
@@ -191,7 +217,7 @@ class ScreeningChat:
     async def send(
         self,
         message: str,
-        context: dict[str, str] | None = None,
+        context: dict[str, Any] | None = None,
         *,
         conversation_id: str | None = None,
         selection_request: MailSelection | None = None,
@@ -291,9 +317,9 @@ class ScreeningChat:
                 session = self.personal.state()
                 history = [
                     {"role": m["role"], "text": m["content"][:900]}
-                    for m in state["messages"][-12:]
-                    if m["created_at"] > session.get("recall_after", "")
-                    and not contains_blind_address(m["content"])
+                    for m in self.model_history(
+                        state["messages"][-12:], session.get("recall_after", "")
+                    )
                 ]
                 groups = self.personal.groups()
                 brief = dict(
@@ -560,9 +586,8 @@ class ScreeningChat:
             # Never feed project report history into recruiting or outgoing mail prompts.
             other_messages = [
                 m
-                for m in state["messages"]
+                for m in self.model_history(state["messages"], self.recall_after())
                 if not m.get("project_query")
-                and not contains_blind_address(m["content"])
             ]
             if self.mail and route in (None, "mail"):
                 response = await self.mail.handle(

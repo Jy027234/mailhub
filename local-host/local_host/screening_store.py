@@ -32,12 +32,27 @@ def cache_identity(account: dict[str, Any]) -> str:
     return str(account["email_address"])
 
 
-def _owns_job(account: dict[str, Any], job: dict[str, Any]) -> bool:
-    email = account.get("email_address", "").strip().casefold()
-    if not email or email != str(job.get("account_email", "")).strip().casefold():
-        return False
-    # Older jobs recorded only the verified address.
-    return "account_scope" not in job or job["account_scope"] == mailbox_scope(account)
+def valid_mailbox(account: dict[str, Any]) -> bool:
+    email = account.get("email_address")
+    host = account.get("imap_host")
+    port = account.get("imap_port")
+    return (
+        isinstance(email, str)
+        and bool(email.strip())
+        and isinstance(host, str)
+        and bool(host.strip())
+        and type(port) is int
+        and 1 <= port <= 65535
+    )
+
+
+def owns_job(account: dict[str, Any], job: dict[str, Any]) -> bool:
+    return (
+        valid_mailbox(account)
+        and account["email_address"].strip().casefold()
+        == str(job.get("account_email", "")).strip().casefold()
+        and job.get("account_scope") == mailbox_scope(account)
+    )
 
 
 class ScreeningStore:
@@ -131,13 +146,17 @@ class ScreeningStore:
             ).fetchall()
         return [self.decode(row[0]) for row in rows]
 
-    def outbox_all(self) -> list[dict[str, Any]]:
-        """Read all encrypted records for deduplication and startup recovery."""
+    def outbox_iter(self) -> Iterator[dict[str, Any]]:
+        """Filter encrypted records before limiting a mailbox, one payload at a time."""
         with self.connect() as db:
             rows = db.execute(
                 "SELECT payload FROM screening_mail_outbox ORDER BY updated_at DESC, id DESC"
-            ).fetchall()
-        return [self.decode(row[0]) for row in rows]
+            )
+            for row in rows:
+                yield self.decode(row[0])
+
+    def outbox_all(self) -> list[dict[str, Any]]:
+        return list(self.outbox_iter())
 
     def outbox_insert(self, record: dict[str, Any]) -> bool:
         """Insert an outbox row once, preserving deterministic legacy imports."""
@@ -166,12 +185,98 @@ class ScreeningStore:
 
     def job(self, job_id: str) -> dict[str, Any] | None:
         account = self.config("account") or {}
+        value = self._stored_job(job_id)
+        return value if value and owns_job(account, value) else None
+
+    def _stored_job(self, job_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
             row = db.execute(
                 "SELECT payload FROM screening_jobs WHERE id=?", (job_id,)
             ).fetchone()
-        value = self.decode(row[0]) if row else None
-        return value if value and _owns_job(account, value) else None
+        return self.decode(row[0]) if row else None
+
+    def legacy_forward_scope(self, record: dict[str, Any]) -> str | None:
+        """Use only the original scoped job as evidence, never the active login."""
+        job_id = record.get("source_job_id")
+        if record.get("kind") != "forward" or not isinstance(job_id, str) or not job_id:
+            return None
+        job = self._stored_job(job_id)
+        if not job or not job.get("account_scope"):
+            return None
+        if str(job.get("account_email", "")).casefold() != record["sender"].casefold():
+            return None
+        results = {
+            row["id"]
+            for row in job.get("results", [])
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        }
+        sources = record.get("source_result_ids")
+        if (
+            not isinstance(sources, list)
+            or not sources
+            or not all(isinstance(item, str) and item in results for item in sources)
+        ):
+            return None
+        return str(job["account_scope"])
+
+    def legacy_inventory(self) -> Iterator[tuple[str, str, str]]:
+        """Offline recovery metadata only. No subject, body or recipient data."""
+        account = self.config("account") or {}
+        email = str(account.get("email_address", "")).casefold()
+        for record in self.outbox_iter():
+            if "account_scope" not in record and record["sender"].casefold() == email:
+                yield "outbox", record["id"], record["created_at"]
+        with self.connect() as db:
+            for row in db.execute("SELECT payload FROM screening_jobs"):
+                job = self.decode(row[0])
+                if (
+                    "account_scope" not in job
+                    and job["account_email"].casefold() == email
+                ):
+                    yield "job", job["id"], job["created_at"]
+
+    def restore_legacy(
+        self,
+        kind: str,
+        record_id: str,
+        *,
+        email_address: str,
+        imap_host: str,
+        imap_port: int,
+    ) -> None:
+        """Offline only. The operator must independently verify this exact record."""
+        expected = dict(
+            email_address=email_address, imap_host=imap_host, imap_port=imap_port
+        )
+        current = self.config("account") or {}
+        if (
+            not valid_mailbox(current)
+            or not current.get("credential_ref")
+            or not valid_mailbox(expected)
+            or mailbox_scope(current) != mailbox_scope(expected)
+        ):
+            raise ValueError("screening_account_changed")
+        if kind == "outbox":
+            record = self.outbox_get(record_id)
+            owner = "sender"
+        elif kind == "job":
+            record = self._stored_job(record_id)
+            owner = "account_email"
+        else:
+            raise ValueError("legacy_kind_invalid")
+        if (
+            not record
+            or "account_scope" in record
+            or record[owner].casefold() != email_address.strip().casefold()
+        ):
+            raise ValueError("legacy_record_unavailable")
+        record["account_scope"] = mailbox_scope(expected)
+        if kind == "outbox":
+            if self.legacy_forward_scope(record) not in {None, record["account_scope"]}:
+                raise ValueError("screening_account_changed")
+            self.outbox_save(record)
+        else:
+            self.save_job(record)
 
     def jobs(self) -> list[dict[str, Any]]:
         account = self.config("account") or {}
@@ -182,7 +287,7 @@ class ScreeningStore:
             )
             for row in rows:
                 job = self.decode(row[0])
-                if _owns_job(account, job):
+                if owns_job(account, job):
                     items.append(job)
                     if len(items) == 100:
                         break

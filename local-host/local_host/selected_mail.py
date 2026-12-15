@@ -17,11 +17,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mailhub.connectors.imap_inventory import ImapInventoryError
 from local_host.attachment_parser import parse_mail
-from local_host.mail_actions import INSTRUCTIONS, proposals
-from local_host.mail_chat import contains_blind_address
+from local_host.mail_actions import INSTRUCTIONS, mail_events, proposals
 from local_host.personal import now
 from local_host.screening_store import cache_identity
-from local_host.ai import _STRUCTURED_INPUT_CHARS, call_structured_model
+from local_host.ai import GatewayError, _STRUCTURED_INPUT_CHARS, call_structured_model
 from local_host.dlp import evaluate_text
 from local_host.mailbox_view import MailboxIndex
 from local_host.personal import envelope
@@ -223,6 +222,8 @@ async def review(chat, choice: MailSelection, question: str, state: dict[str, An
         else cache_identity(account)
     )
     route = "mail_review"
+    objectives: list[str] = []
+    boundary = chat.recall_after()
     if not choice.action and re.search(r"密送|密件抄送|\bbcc\b", question, re.I):
         return (
             "密送地址请在右侧草稿的密送栏填写，避免写入正文。本次没有发信。",
@@ -245,7 +246,10 @@ async def review(chat, choice: MailSelection, question: str, state: dict[str, An
                 "profile": chat.personal.context(),
                 "instruction": "本轮有选中原件，需分析的请委托 mail_review，要求更新项目或安排提醒等用 mail_plan，单独起草用 mail。",
             },
+            objectives=objectives,
         )
+        if chat.recall_after() != boundary:
+            raise ScreeningError("personal_changed")
         if route == "blocked":
             return reply, None, []
         if route == "memory":
@@ -265,9 +269,8 @@ async def review(chat, choice: MailSelection, question: str, state: dict[str, An
             raise ScreeningError("model_gateway_unconfigured")
         history = [
             {"role": m["role"], "text": m["content"][:470]}
-            for m in state["messages"][-6:]
+            for m in chat.model_history(state["messages"][-6:], boundary)
             if m.get("mail_scope") == choice.scope
-            and not contains_blind_address(m["content"])
         ][-3:]
         rows = []
 
@@ -301,13 +304,16 @@ async def review(chat, choice: MailSelection, question: str, state: dict[str, An
             )
 
         def check():
+            if chat.recall_after() != boundary:
+                raise ScreeningError("personal_changed")
             if account != service.store.config(
                 "account"
             ) or settings != service.model_settings(purpose):
                 raise ScreeningError("mail_selection_changed")
 
-        async def ask(prompt, evidence, **extra):
+        async def ask(prompt, evidence, *, writing=False, **extra):
             check()
+            target = service.model_settings("writing") if writing else settings
             payload = dict(question=question, mail=evidence, **extra)
             checkpoint = cache_key(
                 "mail-reduction",
@@ -323,12 +329,14 @@ async def review(chat, choice: MailSelection, question: str, state: dict[str, An
                 if cached:
                     return cached
             output = await call_structured_model(
-                settings,
+                target,
                 system_prompt=prompt,
                 payload=payload,
                 max_tokens=3800,
                 timeout=100,
             )
+            if writing and target != service.model_settings("writing"):
+                raise ScreeningError("mail_selection_changed")
             if (
                 not isinstance(output.get("answer"), str)
                 or not output["answer"].strip()
@@ -371,7 +379,17 @@ async def review(chat, choice: MailSelection, question: str, state: dict[str, An
             and not choice.action
             and choice.origin in {"mailbox", "project:discovery"}
         )
+        events = []
         if allow_plan:
+            if route == "mail_plan":
+                options["requested_outputs"] = objectives
+                events = mail_events(chat.projects.tracker)
+                options["existing_events"] = [
+                    dict(
+                        number=i, title=e["title"][:80], day=e["day"], clock=e["clock"]
+                    )
+                    for i, e in enumerate(events, 1)
+                ]
             options.update(
                 today=str(now().date()),
                 projects=[g["name"][:70] for g in chat.personal.groups()[:12]]
@@ -381,6 +399,12 @@ async def review(chat, choice: MailSelection, question: str, state: dict[str, An
         budget = _STRUCTURED_INPUT_CHARS - _size(
             dict(question=question, mail=[], **options)
         )
+        if budget < 15010 and events:
+            events = []
+            options.pop("existing_events")
+            budget = _STRUCTURED_INPUT_CHARS - _size(
+                dict(question=question, mail=[], **options)
+            )
         if budget < 15010:
             raise ScreeningError("model_gateway_payload_too_large")
         evidence = rows
@@ -415,8 +439,89 @@ async def review(chat, choice: MailSelection, question: str, state: dict[str, An
             _REVIEW + (INSTRUCTIONS if allow_plan else ""), evidence, **options
         )
         check()
-        if allow_plan and result.get("steps"):
-            chat.progress["steps"] = proposals(chat, choice, rows, result)
+        rejected = False
+        missing = set()
+        if allow_plan:
+            steps = proposals(chat, choice, rows, result, events)
+            raw_steps = result.get("steps")
+            rejected = isinstance(raw_steps, list) and len(steps) != len(raw_steps)
+
+            def objective(step):
+                if step.get("remind") and "reminder" in objectives:
+                    return "reminder"
+                return step["kind"]
+
+            # A calendar entry alone does not fulfil a reminder request.
+            if "reminder" in objectives and "event" not in objectives:
+                steps = [s for s in steps if objective(s) != "event"]
+            missing = set(objectives).intersection(
+                {"task", "progress", "event", "reminder"}
+            ) - {objective(s) for s in steps}
+            if missing and len(steps) < 8:
+                chat.progress.update(stage="复核遗漏的计划步骤")
+                # Keep successful proposals and the draft intact. Only request missing
+                # evidence, and run the same checks against the originals again.
+                retry_prompt = (
+                    _REVIEW
+                    + INSTRUCTIONS
+                    + "\n仅补充以下遗漏的步骤："
+                    + "、".join(sorted(missing))
+                    + "。每项 text 不超过 70 字。quote 只引用邮件原文中连续的短语。不要再起草。"
+                )
+                try:
+                    retry = await ask(
+                        retry_prompt,
+                        evidence,
+                        **{
+                            **options,
+                            "can_draft": False,
+                            "requested_outputs": sorted(missing),
+                        },
+                    )
+                    for candidate in proposals(chat, choice, rows, retry, events):
+                        if objective(candidate) in missing and len(steps) < 8:
+                            steps.append(candidate)
+                            missing.remove(objective(candidate))
+                except (GatewayError, ScreeningError) as exc:
+                    if (
+                        isinstance(exc, ScreeningError)
+                        and exc.code != "model_gateway_invalid_json"
+                    ):
+                        raise
+                check()
+            chat.progress["steps"] = steps
+        intended = [k for k in objectives if k in ("reply", "forward")]
+
+        def has_draft(data):
+            return (
+                data.get("action") in ("reply", "forward")
+                and isinstance(data.get("body"), str)
+                and bool(data["body"].strip())
+            )
+
+        if can_draft and len(intended) == 1 and not has_draft(result):
+            chat.progress.update(stage="核对写作条件并起草")
+            try:
+                # Planning is advisory. The writing model independently verifies that
+                # the actual user requested this draft and that its conditions hold.
+                written = await ask(
+                    _REVIEW
+                    + "\n本轮只核实用户原话中的写信要求。只有明确要求且前提满足才写相应草稿。无需计划，未要求或条件不明时 action=answer，说明原因。",
+                    evidence,
+                    writing=True,
+                    history=history,
+                    profile=profile,
+                    can_draft=True,
+                )
+                if has_draft(written) and written["action"] == intended[0]:
+                    result.update(action=written["action"], body=written["body"])
+            except (GatewayError, ScreeningError) as exc:
+                if (
+                    isinstance(exc, ScreeningError)
+                    and exc.code != "model_gateway_invalid_json"
+                ):
+                    raise
+            check()
         files = sum(r["file_count"] for r in rows)
         inline = sum(r["inline_count"] for r in rows)
         images_read = sum(
@@ -439,11 +544,21 @@ async def review(chat, choice: MailSelection, question: str, state: dict[str, An
         if len(rows) < len(choice.ids):
             info += " · 已跳过不可读或受保护的邮件"
         answer = info + "\n" + result["answer"].strip()
-        if (
-            allow_plan
-            and result.get("steps")
-            and len(chat.progress["steps"]) != len(result["steps"])
-        ):
+        if intended and (not can_draft or not has_draft(result)):
+            answer += "\n未生成草稿。请核对原件和写作条件，可单独重试起草。"
+        if missing:
+            names = {
+                "task": "待办",
+                "progress": "项目进展",
+                "event": "日程",
+                "reminder": "到时提醒",
+            }
+            answer += (
+                "\n未生成可核对的"
+                + "、".join(names[k] for k in sorted(missing))
+                + "。可单独补充要求后重试。"
+            )
+        elif rejected:
             answer += "\n部分建议缺少可核对的原文或日期，未列入操作。"
         refs = result.get("sources")
         if not isinstance(refs, list) or not any(
@@ -463,12 +578,7 @@ async def review(chat, choice: MailSelection, question: str, state: dict[str, An
                     )
                     if len(links) == 5:
                         break
-        if (
-            can_draft
-            and result.get("action") in ("reply", "forward")
-            and isinstance(result.get("body"), str)
-            and result["body"].strip()
-        ):
+        if can_draft and has_draft(result):
             action = result["action"]
             body = result["body"].strip()
     if not action:

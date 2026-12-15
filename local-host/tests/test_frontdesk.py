@@ -51,6 +51,44 @@ def action(d, verb, **fields):
     )
 
 
+async def test_agentctl_selected_mail_objectives(screening, monkeypatch):
+    async def gateway(**kwargs):
+        return _ModelReply(
+            json.dumps(
+                dict(
+                    mode="delegate",
+                    message="核对原件",
+                    requirement_brief={"user_goal": "整理并跟进"},
+                    proposed_invocations=[
+                        {
+                            "capability_id": "mailhub.mail_plan",
+                            "arguments": {
+                                "objectives": [
+                                    "progress",
+                                    "event",
+                                    "reply",
+                                    "event",
+                                    "send",
+                                ]
+                            },
+                        }
+                    ],
+                )
+            ),
+            "stop",
+        )
+
+    monkeypatch.setattr(frontdesk, "_request_chat_model", gateway)
+    goals = []
+    route, _ = await frontdesk.decide(
+        screening[0].settings,
+        "整理并跟进",
+        {"selected_mail": {"count": 1}},
+        objectives=goals,
+    )
+    assert route == "mail_plan" and goals == ["progress", "event", "reply"]
+
+
 async def test_explicit_reminder_preferences_and_escalation_signals(
     screening, monkeypatch
 ):
@@ -200,6 +238,28 @@ async def test_profile_evidence_account_scope_and_draft_preferences(
         )[0]
         == "抄送"
     )
+
+
+async def test_manual_excerpt_survives_automatic_refresh(screening, monkeypatch):
+    d = desk_for(screening)
+
+    async def gather(settings, groups, project, text):
+        return [
+            dict(
+                project=project,
+                source="补充资料" if text else "知识库",
+                title="报价",
+                quote=text or "检查交期",
+            )
+        ]
+
+    monkeypatch.setattr(project_research, "gather", gather)
+    for text in ("记得核对报价", "", ""):
+        result = await d.change(action(d, "gather", project="alpha", text=text))
+    note, auto = result["references"]
+    assert note["manual"] and note["quote"] == "记得核对报价"
+    result = await d.change(action(d, "remove_reference", id=note["id"]))
+    assert result["references"] == [auto]
 
 
 async def test_reference_requires_exact_excerpt(screening, monkeypatch, tmp_path):

@@ -21,7 +21,30 @@ from mailhub.projects import BUSINESS_TZ
 from local_host import attachment_parser
 from local_host.ai import _STRUCTURED_INPUT_CHARS, call_structured_model
 from local_host.organizer import protected
-from local_host.resume_screening import ScreeningError
+from local_host.resume_screening import ScreeningError, cache_key
+
+
+def reference_id(row):
+    return cache_key(
+        row["project"],
+        row["source"],
+        row.get("url") or row["title"],
+        row["quote"].strip(),
+    )
+
+
+def merge_references(existing, incoming):
+    """Keep manual excerpts until the user removes them. Bound the rolling feed."""
+    manual, feed = [], []
+    seen = set()
+    for row in [*incoming, *existing]:
+        key = reference_id(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        target = manual if row.get("manual") or row["source"] == "补充资料" else feed
+        target.append({**row, "id": key, "manual": target is manual})
+    return manual + feed[:42]
 
 
 def _unsafe(text):

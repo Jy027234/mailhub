@@ -22,6 +22,7 @@ def sample():
     msg = EmailMessage()
     msg["From"] = "Sender <sender@example.test>"
     msg["Subject"] = "Factory RFQ"
+    msg["Message-ID"] = "<rfq@example.test>"
     msg.set_content("Verify the shipment next Friday.")
     msg.add_attachment(
         b"test-image", maintype="image", subtype="png", filename="note.png"
@@ -123,7 +124,88 @@ def test_encrypted_attachment_cache_and_fallback(screening, monkeypatch):  # noq
     assert partial["attachments"][0]["status"] == "needs_ocr"
 
 
-async def test_plan_is_explicit_evidence_bound_and_idempotent(screening, monkeypatch):  # noqa: F811
+async def test_plan_recovers_only_missing_outputs(screening, monkeypatch):  # noqa: F811
+    from dataclasses import replace
+
+    pytest.importorskip("agentctl")
+    from local_host import frontdesk, selected_mail
+    from local_host.personal import Personal
+    from local_host.mail_chat import WorkspaceMailChat
+
+    screening.settings = replace(
+        screening.settings, ai_gateway_url="https://test.example/v1"
+    )
+    projects = ProjectInbox(screening)
+    mail = WorkspaceMailChat(screening, MailOutbox(screening))
+    chat = ScreeningChat(
+        screening,
+        mail,
+        projects=projects,
+        personal=Personal(screening, projects.tracker),
+    )
+    chat.mailbox.account = screening.store.config("account")
+    chat.mailbox.sources = {KEY: ("INBOX", "23", 1)}
+
+    async def original(key):
+        return sample()
+
+    async def decide(*args, objectives):
+        objectives.extend(["progress", "task", "reply", "reminder"])
+        return "mail_plan", ""
+
+    requests = []
+
+    async def model(*args, payload, **kwargs):
+        requests.append(payload.get("requested_outputs"))
+        item = dict(
+            text="核对交货",
+            number=1,
+            quote="Verify the shipment",
+            day="2027-03-01",
+            clock="17:00",
+            project="RFQ",
+        )
+        if len(requests) == 1:
+            return dict(
+                answer="待核对",
+                steps=[dict(item, kind="task"), dict(item, kind="event")],
+            )
+        if len(requests) == 2:
+            return dict(
+                answer="补充",
+                steps=[
+                    dict(item, kind="progress"),
+                    dict(item, kind="reminder"),
+                    dict(item, kind="task", text="重复任务"),
+                ],
+            )
+        return dict(answer="核对完成", action="reply", body="Thank you.")
+
+    monkeypatch.setattr(chat.mailbox, "original", original)
+    monkeypatch.setattr(frontdesk, "decide", decide)
+    monkeypatch.setattr(selected_mail, "call_structured_model", model)
+    reply = await chat.send(
+        "更新进展，加待办，17点提醒，起草回复",
+        selection_request=MailSelection(origin="mailbox", ids=[KEY]),
+    )
+    assert requests[1] == ["progress", "reminder"] and len(requests) == 3
+    assert reply["outbox"]["status"] == "draft"
+    entry = reply["messages"][-1]
+    assert [s["kind"] for s in entry["steps"]] == ["task", "progress", "event"]
+    assert entry["steps"][-1]["remind"]
+    assert not projects.tracker.current()[1]
+    apply_steps(chat, entry["id"], True, 0)
+    saved = apply_steps(chat, entry["id"], False)
+    assert saved["messages"][-1]["resolution"] == "已应用 2 项、已忽略 1 项"
+    assert not projects.tracker.current()[1]["report"]["groups"][0]["tasks"]
+
+
+@pytest.mark.parametrize("review", [False, True])
+async def test_plan_is_explicit_evidence_bound_and_idempotent(
+    screening,  # noqa: F811
+    monkeypatch,
+    review,
+):
     from dataclasses import replace
     from local_host import selected_mail
 
@@ -154,7 +236,8 @@ async def test_plan_is_explicit_evidence_bound_and_idempotent(screening, monkeyp
             steps=[
                 dict(item, kind="task"),
                 dict(item, kind="progress"),
-                dict(item, kind="event", clock="17:00"),
+                dict(item, kind="event", clock="17:00", remind=True),
+                dict(item, kind="event", remind=True),
                 dict(item, kind="task", quote="Invented evidence"),
             ],
         )
@@ -166,12 +249,36 @@ async def test_plan_is_explicit_evidence_bound_and_idempotent(screening, monkeyp
     entry = reply["messages"][-1]
     assert len(entry["steps"]) == 3
     assert not projects.tracker.current()[1]
+    from local_host.project_tracking import discovery_key
+    from local_host.resume_screening import cache_key
+
+    if review:
+        account, state = projects.tracker.current()
+        projects.tracker.upgrade(account, state)
+        state["review"].append({"id": "17"})
+        state["sources"]["17"] = dict(folder="INBOX", validity="23", uid=1)
+        screening.store.set_config(discovery_key(account), state)
+        for _ in range(2):
+            part = apply_steps(chat, entry["id"], False, 2)["messages"][-1]
+            assert part["steps"][2]["outcome"] == "已应用" and not part.get(
+                "resolution"
+            )
+            assert len(projects.tracker.current()[1]["report"]["events"]) == 1
+            assert not projects.tracker.current()[1]["report"]["groups"]
     for _ in range(2):
         applied = apply_steps(chat, entry["id"], False)
         assert applied["messages"][-1]["resolution"] == "已应用 3 项"
     report = projects.tracker.dashboard()["discovery"]
     assert len(report["events"]) == 1 and len(report["groups"][0]["tasks"]) == 1
+    assert report["events"][0]["remind"] is True
     assert report["groups"][0]["status"] == "Verify the shipment"
+    _, state = projects.tracker.current()
+    assert report["review"] == []
+    assert state["ids"][cache_key("<rfq@example.test>")] == report["groups"][0]["id"]
+    assert state["tracking"]["folders"]["INBOX"]["seen"] == [1]
+    assert len(report["groups"][0]["sources"]) == 1
+    if review:
+        assert report["groups"][0]["sources"][0]["id"] == "17"
     previous = screening.store.config("account")
     screening.store.set_config("account", {**previous, "credential_ref": "unrelated"})
     with pytest.raises(ScreeningError):

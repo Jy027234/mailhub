@@ -53,6 +53,152 @@ def _launch_token(settings: HostSettings) -> str:
 
 
 @pytest.mark.asyncio
+async def test_custom_mailbox_checks_do_not_send_or_replace_existing_login(
+    screening_app: FastAPI, settings: HostSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import smtplib
+    from types import SimpleNamespace
+
+    service = screening_app.state.mail_outbox.service
+    service.credentials.initialize()
+    previous = dict(
+        email_address="user@example.test",
+        imap_host="old.example.test",
+        imap_port=993,
+        credential_ref="old-credential",
+        folders=[],
+    )
+    service.store.set_config("account", previous)
+    body = dict(
+        email_address=previous["email_address"],
+        authorization_code="temporary-code",
+        imap_host="imap.other.test",
+        imap_port=1993,
+        smtp_host="smtp.other.test",
+        smtp_port=1465,
+    )
+    log = []
+
+    class Inbox:
+        def __init__(self, account):
+            assert (
+                account["imap_host"] == body["imap_host"]
+                and account["imap_port"] == 1993
+            )
+
+        def _connect(self, auth):
+            assert auth == {
+                "username": body["email_address"],
+                "password": body["authorization_code"],
+            }
+            return self
+
+        def list_folders(self, auth):
+            self._connect(auth)
+            return [SimpleNamespace(name="INBOX", folder_ref="INBOX", selectable=True)]
+
+        def status(self, folder, fields):
+            return "OK", [b"INBOX (MESSAGES 12)"]
+
+        def select(self, folder, readonly):
+            assert readonly is True and folder == "INBOX"
+            return "OK", [b"8"]
+
+        def response(self, key):
+            return "OK", [b"1"]
+
+        def uid(self, *args):
+            assert args == ("SEARCH", "", "ALL")
+            return "OK", [b"1 3 5"]
+
+        def logout(self):
+            log.append("logout")
+
+    class Submit:
+        def __init__(self, host, port, *, timeout, context=None):
+            assert host == body["smtp_host"] and port in (1465, 587)
+            self.secure = bool(context and context.check_hostname)
+            assert self.secure == (port == 1465)
+
+        def ehlo(self):
+            log.append("ehlo")
+
+        def has_extn(self, key):
+            return key == "starttls"
+
+        def starttls(self, *, context):
+            assert context.check_hostname
+            self.secure = True
+            log.append("starttls")
+
+        def login(self, user, password):
+            assert self.secure and user == body["email_address"]
+            assert password == body["authorization_code"]
+            log.append("login")
+            if password == "denied":
+                raise smtplib.SMTPAuthenticationError(535, b"secret reply")
+
+        def quit(self):
+            log.append("quit")
+
+    monkeypatch.setattr(service, "reader", Inbox)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", Submit)
+    monkeypatch.setattr(smtplib, "SMTP", Submit)
+    root = "/api/resume-screening/connect"
+    check = root + "/check"
+    origin = "http://127.0.0.1:8090"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=screening_app),
+        base_url=origin,
+        headers={"Origin": origin},
+    ) as client:
+        assert (await client.post(check, json=body)).status_code == 401
+        await client.post(
+            "/api/resume-screening/session", json={"token": _launch_token(settings)}
+        )
+        assert (
+            await client.post(
+                check, json=body, headers={"Origin": "https://other.test"}
+            )
+        ).status_code == 403
+        for invalid in (
+            {"imap_host": "https://imap.example.org"},
+            {"smtp_port": True},
+            {"imap_port": 65536},
+            {"smtp_host": "bad..host"},
+            {"email_address": "user@gmail.com"},
+        ):
+            assert (
+                await client.post(check, json={**body, **invalid})
+            ).status_code == 422
+        assert not log
+        result = await client.post(check, json=body)
+        assert result.json() == {
+            "imap": {"ok": True, "visible": 3, "reported": 12},
+            "smtp": {"ok": True},
+        }
+        assert sorted(log) == ["ehlo", "login", "logout", "quit"]
+        assert service.store.config("account") == previous
+        body.update(authorization_code="denied", smtp_port=587)
+        result = await client.post(check, json=body)
+        assert result.json()["smtp"] == {
+            "ok": False,
+            "code": "smtp_authentication_failed",
+        }
+        assert "starttls" in log and "secret reply" not in result.text
+        assert (await client.post(root, json=body)).status_code == 503
+        assert service.store.config("account") == previous
+        body.update(authorization_code="fresh", smtp_port=1465)
+        saved = await client.post(root, json=body)
+        assert saved.is_success and saved.json()["smtp_port"] == 1465
+        assert "credential_ref" not in saved.text and "fresh" not in saved.text
+        account = service.store.config("account")
+        assert account["custom_servers"] and account["smtp_host"] == body["smtp_host"]
+        assert service.credential(account)["password"] == "fresh"
+        assert not screening_app.state.mail_outbox.list()
+
+
+@pytest.mark.asyncio
 async def test_thread_management_preserves_chat_context_and_isolates_accounts(
     screening_app: FastAPI,
     settings: HostSettings,

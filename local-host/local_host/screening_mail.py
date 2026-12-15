@@ -13,7 +13,7 @@ from mailhub.connectors.imap_inventory import ImapInventoryError
 from mailhub.mime import MAX_MESSAGE_BYTES, extract_message
 from local_host.attachment_parser import needs_parse, parse_mail
 
-from local_host.screening_store import cache_identity
+from local_host.screening_store import cache_identity, owns_job
 from local_host.resume_screening import ScreeningError, ScreeningService, cache_key
 
 MAX_HTML_BODY_BYTES = 512 * 1024
@@ -56,15 +56,8 @@ def _authorized_source(
         raise _mail_not_found()
 
     account = service.store.config("account")
-    job_email = job.get("account_email")
-    account_email = account.get("email_address") if isinstance(account, dict) else None
-    if (
-        not isinstance(job_email, str)
-        or not isinstance(account_email, str)
-        or job_email.strip().casefold() != account_email.strip().casefold()
-    ):
+    if not isinstance(account, dict) or not owns_job(account, job):
         raise ScreeningError("screening_account_changed")
-    assert isinstance(account, dict)
 
     source = result.get("source")
     folder = source.get("folder") if isinstance(source, dict) else None
@@ -512,4 +505,7 @@ async def raw_mail(
     """Return the complete bounded RFC 5322 source for a saved result."""
 
     account, folder, uid, validity = _authorized_source(service, job_id, result_id)
-    return await _load_raw(service, account, folder, validity, uid)
+    raw = await _load_raw(service, account, folder, validity, uid)
+    if account != service.store.config("account"):
+        raise ScreeningError("screening_account_changed")
+    return raw

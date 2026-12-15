@@ -6,9 +6,11 @@ import json
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from local_host import mail_chat as mail_chat_module
 from local_host.mail_chat import WorkspaceMailChat
+from local_host.screening_routes import ChatContext
 
 
 class FakeStore:
@@ -285,7 +287,9 @@ async def test_editing_a_selected_draft_requires_confirmation_of_updated_revisio
     assert outbox.send_calls == []
     assert result["outbox"]["status"] == "draft"
     result = await chat.handle(
-        "请确认发送。", _history("请确认发送。"), last_outbox_id="draft-1"
+        "请确认发送。",
+        _history("请确认发送。"),
+        context={"outbox_id": "draft-1", "outbox_revision": 5},
     )
     assert result is not None
     assert outbox.send_calls == [("draft-1", 5)]
@@ -467,7 +471,9 @@ async def test_forward_uses_a_referenced_saved_group_or_subject_only() -> None:
     assert result["outbox"]["status"] == "draft"
     assert "尚未发送" in result["reply"]
     followup = await chat.handle(
-        "发送草稿", _history("发送草稿"), last_outbox_id=result["outbox_id"]
+        "发送草稿",
+        _history("发送草稿"),
+        context={"outbox_id": result["outbox_id"], "outbox_revision": 1},
     )
     assert followup is not None
     assert "右侧核对" in followup["reply"]
@@ -525,7 +531,11 @@ async def test_only_standalone_commands_can_send_selected_draft(message: str) ->
     draft = await outbox.draft(
         to=["first@example.test"], subject="主题", body_text="正文"
     )
-    result = await chat.handle(message, _history(message), last_outbox_id=draft["id"])
+    result = await chat.handle(
+        message,
+        _history(message),
+        context={"outbox_id": draft["id"], "outbox_revision": draft["revision"]},
+    )
     assert result is not None
     assert outbox.get(draft["id"]) == draft
     assert outbox.send_calls == []
@@ -546,7 +556,14 @@ async def test_copy_addresses_require_panel_review_and_are_not_model_input(
     )
     assert result and "核对" in result["reply"]
     assert len(payloads) == 1 and "hidden@example.test" not in str(payloads)
-    result = await chat.handle("发送草稿", [], last_outbox_id=draft["id"])
+    result = await chat.handle(
+        "发送草稿",
+        [],
+        context={
+            "outbox_id": draft["id"],
+            "outbox_revision": result["outbox"]["revision"],
+        },
+    )
     assert result and "右侧核对" in result["reply"]
     assert not outbox.send_calls
 
@@ -617,11 +634,73 @@ async def test_send_draft_phrase_is_not_treated_as_a_negative_instruction() -> N
     )
 
     result = await chat.handle(
-        "发送草稿", _history("发送草稿"), last_outbox_id="draft-2"
+        "发送草稿",
+        _history("发送草稿"),
+        context={"outbox_id": "draft-2", "outbox_revision": 1, "view": "outbox"},
+        last_outbox_id="unrelated",
     )
 
     assert result is not None
     assert outbox.send_calls == [("draft-2", 1)]
+
+
+@pytest.mark.parametrize("revision", [True, "1", 1.0, 0, -1])
+def test_chat_version_must_be_a_positive_integer(revision: Any) -> None:
+    with pytest.raises(ValidationError):
+        ChatContext(outbox_id="draft", outbox_revision=revision)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "context",
+    [
+        {},
+        {"outbox_revision": 1},
+        {"outbox_id": "outbox-1"},
+        {"outbox_id": "outbox-1", "outbox_revision": True},
+        {"outbox_id": "outbox-1", "outbox_revision": 1, "view": "mailbox"},
+        {"outbox_id": "outbox-1", "outbox_revision": 1, "job_id": "unrelated"},
+    ],
+)
+async def test_chat_never_authorizes_delivery_from_history_or_ambiguous_selection(
+    context: dict[str, Any],
+) -> None:
+    chat, _, outbox = _chat()
+    draft = await outbox.draft(
+        to=["one@example.test"], subject="主题", body_text="正文"
+    )
+    result = await chat.handle(
+        "确认发送", [], context=context, last_outbox_id=draft["id"]
+    )
+    assert result and "没有发送" in result["reply"] and "右侧核对" in result["reply"]
+    assert not outbox.send_calls
+
+
+@pytest.mark.asyncio
+async def test_chat_cannot_send_or_edit_an_unseen_revision_or_retry_failure() -> None:
+    chat, _, outbox = _chat()
+    draft = await outbox.draft(
+        to=["one@example.test"], subject="主题", body_text="正文"
+    )
+    context = ChatContext(
+        outbox_id=draft["id"], outbox_revision=draft["revision"], view="outbox"
+    ).model_dump(exclude_none=True)
+    newer = outbox.update(draft["id"], 1, ["two@example.test"], "主题", "更新")
+    for message in ("确认发送", "把收件人改为 third@example.test"):
+        result = await chat.handle(message, [], context=context)
+        assert result and "刷新" in result["reply"]
+        assert outbox.get(draft["id"]) == newer
+    status = await chat.handle("查看当前邮件的发送情况", [], context=context)
+    assert status and status["outbox"] == newer
+    context["outbox_revision"] = newer["revision"]
+    outbox.records[0]["requires_review"] = True
+    result = await chat.handle("发送草稿", [], context=context)
+    assert result and "右侧核对新的收件人" in result["reply"]
+    outbox.records[0]["requires_review"] = False
+    outbox.records[0]["status"] = "failed"
+    result = await chat.handle("发送草稿", [], context=context)
+    assert result and "重试" in result["reply"]
+    assert not outbox.send_calls
 
 
 @pytest.mark.asyncio

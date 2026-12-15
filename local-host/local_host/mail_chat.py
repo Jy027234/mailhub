@@ -95,7 +95,7 @@ class WorkspaceMailChat:
         message: str,
         history: list[dict[str, Any]],
         *,
-        context: dict[str, str] | None = None,
+        context: dict[str, Any] | None = None,
         last_outbox_id: str | None = None,
         current_job: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
@@ -177,12 +177,23 @@ class WorkspaceMailChat:
         # A mention can route the request here. Only the entire instruction
         # can authorize delivery, and only for an unchanged draft.
         if send_followup and not edit_request and not new_draft_request:
-            record, error = self._selected_record(context, last_outbox_id)
+            # Conversation history is useful for editing, never for authorization.
+            if (
+                not isinstance(outbox_context_id, str)
+                or not outbox_context_id.strip()
+                or context.get("view", "outbox") != "outbox"
+                or context.keys() - {"view", "outbox_id", "outbox_revision"}
+            ):
+                return self._response(
+                    "本次没有发送。请先在右侧核对要发送的草稿，保存修改后再确认发送。",
+                    None,
+                )
+            record, error = self._get_record(outbox_context_id)
             if error:
                 return self._error_code(error)
             if not _SEND_EXISTING.fullmatch(text):
                 return self._response("本次没有发送。请在右侧核对邮件记录。", record)
-            return await self._send_selected(record)
+            return await self._send_selected(record, context.get("outbox_revision"))
 
         if edit_request:
             record, error = self._selected_record(context, last_outbox_id)
@@ -190,6 +201,10 @@ class WorkspaceMailChat:
                 return self._error_code(error)
             if record is None:
                 return self._response("没有找到当前草稿。请先写一封邮件。", None)
+            if "outbox_revision" in context and context[
+                "outbox_revision"
+            ] != self._revision(record):
+                return self._error_code("mail_outbox_revision_conflict", record=record)
             return await self._edit_selected(text, history, record)
 
         if explicit_send or draft_request:
@@ -292,6 +307,8 @@ class WorkspaceMailChat:
     def _draft_response(self, title: str, record: dict[str, Any]) -> dict[str, Any]:
         if not record.get("to"):
             next_step = "请补充收件邮箱后再发送。"
+        elif record.get("attachments"):
+            next_step = "请在右侧核对收件人、正文和外发附件后点击发送。"
         elif record.get("cc") or record.get("bcc"):
             next_step = "请在右侧核对收件人、抄送、密送和正文，点击发送邮件。"
         elif record.get("kind") == "compose" and not record.get("requires_review"):
@@ -302,14 +319,33 @@ class WorkspaceMailChat:
             next_step = "请在右侧核对原件、收件人和正文，点击发送邮件。"
         return self._response(f"{title}，尚未发送。{next_step}", record)
 
-    async def _send_selected(self, record: dict[str, Any] | None) -> dict[str, Any]:
+    async def _send_selected(
+        self, record: dict[str, Any] | None, revision: object
+    ) -> dict[str, Any]:
         if record is None:
             return self._response("没有找到当前邮件草稿。请先写一封邮件。", None)
         status = record.get("status")
         if status == "sent":
             return self._response("这封邮件已有发送记录，没有再次发送。", record)
-        if status not in {"draft", "failed"}:
+        if status == "failed":
+            return self._response(
+                "本次没有重发。请在右侧核对失败记录后点击重试发送。", record
+            )
+        if status != "draft":
             return self._status_response(record)
+        if (
+            type(revision) is not int
+            or revision < 1
+            or revision != self._revision(record)
+        ):
+            return self._response(
+                "本次没有发送。草稿版本已变化或无法确认，请刷新后在右侧核对最新草稿，再确认发送。",
+                record,
+            )
+        if record.get("attachments"):
+            return self._response(
+                "本次没有发送。请在右侧核对收件人、正文和外发附件后点击发送。", record
+            )
         if record.get("cc") or record.get("bcc"):
             return self._response(
                 "本次没有发送。请在右侧核对收件人、抄送、密送和正文，点击发送邮件。",
@@ -326,12 +362,8 @@ class WorkspaceMailChat:
         recipients = self._record_recipients(record)
         if not recipients:
             return self._response("草稿还没有收件邮箱；请先补充地址。", record)
-        revision = self._revision(record)
-        record_id = record.get("id")
-        if revision is None or not isinstance(record_id, str) or not record_id:
-            return self._response("邮件记录无法确认；请刷新右侧后重试。", record)
         try:
-            sent = await self.outbox.send(record_id, revision)
+            sent = await self.outbox.send(record["id"], revision)
         except Exception as exc:
             return self._error(exc, record=record)
         return self._status_response(sent)

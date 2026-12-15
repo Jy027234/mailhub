@@ -38,6 +38,12 @@ def endpoint(channel):
     return "https://oapi.dingtalk.com/robot/send?" + urlencode(params)
 
 
+async def notify_calendar(person, now):
+    from local_host.calendar_reminders import deliver
+
+    await deliver(person, now)
+
+
 async def notify(person, now):
     account = person.key()
     state = person.state()

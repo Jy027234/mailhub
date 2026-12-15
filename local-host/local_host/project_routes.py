@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Header, Response, Request, Query
 from mailhub.projects import Period, ProjectSpec
@@ -32,6 +32,14 @@ class TrackingSetting(TrackingScope):
     enabled: bool
 
 
+class Assignment(TrackingScope):
+    id: str = Field(pattern=r"^[0-9]{1,19}$")
+    action: Literal["existing", "new", "ignore", "undo"]
+    project: str = Field(default="", pattern=r"^[a-f0-9]{12}$")
+    name: str = Field(default="", max_length=90, pattern=r"^[^\r\n\x00]+$")
+    token: str = Field(default="", pattern=r"^[a-f0-9]{32}$")
+
+
 class CalendarImport(TrackingScope):
     text: str = Field(min_length=1, max_length=524288)
     revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -51,6 +59,7 @@ class TaskEdit(TrackingScope):
 
 
 class EventEdit(TrackingScope):
+    remind: bool | None = None
     id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     day: str
     title: str = Field(min_length=1, max_length=100, pattern=r"\S")
@@ -97,6 +106,32 @@ async def project_original(inbox: ProjectInbox, code: str, source: int) -> bytes
     return inbox.store.source(account["scope"], source, code)[0]
 
 
+async def dedicated_message(
+    inbox: ProjectInbox, code: str, source: int, subject: str | None = None
+) -> dict[str, Any]:
+    scope = inbox.account()["scope"]
+
+    def require_access() -> None:
+        account = inbox.account()
+        project = inbox.specs(account).get(code)
+        if (
+            account["scope"] != scope
+            or not project
+            or (subject is not None and not project.allows(subject, review=True))
+            or not 0 < source < 2**63
+        ):
+            raise ProjectError("project_not_found", 404)
+
+    require_access()
+    raw = inbox.store.source(scope, source, code)[0]
+    result = await present_message(
+        raw, service=inbox.workspace, scope="project:" + scope
+    )
+    # Attachment parsing can outlive a reviewer grant or a mailbox connection.
+    require_access()
+    return result
+
+
 def project_routes(inbox: ProjectInbox) -> APIRouter:
     router = APIRouter(prefix="/projects")
 
@@ -113,9 +148,11 @@ def project_routes(inbox: ProjectInbox) -> APIRouter:
             and "tracking" in data
             and data["discovery"].get("events") is not None
         ):
+            from local_host.calendar_reminders import annotate
             from local_host.workday import enrich
 
             enrich(personal, data["discovery"])
+            annotate(personal, data["discovery"])
         return data
 
     @router.post("/discovery/automation")
@@ -133,10 +170,28 @@ def project_routes(inbox: ProjectInbox) -> APIRouter:
         inbox.tracker.edit_task(body.scope, body.id, body.done, body.due)
         return {"saved": True}
 
+    @router.post("/discovery/assignment")
+    async def assignment(body: Assignment) -> dict[str, bool]:
+        inbox.tracker.assign(
+            body.scope,
+            body.id,
+            body.action,
+            body.project,
+            body.name.strip(),
+            body.token,
+        )
+        return {"saved": True}
+
     @router.post("/discovery/event")
     async def event(body: EventEdit) -> dict[str, bool]:
         inbox.tracker.event(
-            body.scope, body.id, body.day, body.title.strip(), body.clock, body.remove
+            body.scope,
+            body.id,
+            body.day,
+            body.title.strip(),
+            body.clock,
+            body.remove,
+            body.remind,
         )
         return {"saved": True}
 
@@ -190,10 +245,11 @@ def project_routes(inbox: ProjectInbox) -> APIRouter:
 
     @router.get("/{code}/sources/{source}")
     async def message(code: str, source: int) -> dict[str, Any]:
+        if code != "discovery":
+            return await dedicated_message(inbox, code, source)
         return await present_message(
             await project_original(inbox, code, source),
             service=inbox.workspace,
-            scope="" if code == "discovery" else "project:" + inbox.account()["scope"],
         )
 
     @router.get("/{code}/sources/{source}/raw")
@@ -299,19 +355,6 @@ def platform_projects(inbox: ProjectInbox) -> APIRouter:
         x_mailhub_subject: str = Header(),
     ) -> dict[str, Any]:
         subject = identify(x_mailhub_tenant, x_mailhub_subject)
-        account = inbox.account()
-        project = inbox.specs(account).get(code)
-        if (
-            not project
-            or not project.allows(subject, review=True)
-            or not 0 < source < 2**63
-        ):
-            raise ProjectError("project_not_found", 404)
-        raw = inbox.store.source(account["scope"], source, code)[0]
-        return {
-            "data": await present_message(
-                raw, service=inbox.workspace, scope="project:" + account["scope"]
-            )
-        }
+        return {"data": await dedicated_message(inbox, code, source, subject)}
 
     return router

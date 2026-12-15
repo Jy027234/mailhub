@@ -62,6 +62,7 @@ class Change(BaseModel):
         "analyze",
         "style",
         "gather",
+        "remove_reference",
         "clear_references",
         "auto",
         "manual",
@@ -122,6 +123,16 @@ def envelope(raw, address):
     return "关系待核实", ""
 
 
+def personal_key(account):
+    if not account.get("credential_ref"):
+        raise ScreeningError("mailbox_credential_unavailable")
+    return "personal:" + cache_key(
+        account.get("workspace_ref") or account["credential_ref"],
+        account["email_address"].casefold(),
+        account["imap_host"],
+    )
+
+
 class Personal:
     def __init__(self, service, tracker):
         self.service = service
@@ -129,15 +140,18 @@ class Personal:
         self.store = service.store
         self.lock = asyncio.Lock()
         self.task = None
+        self.reminder_task = None
 
     def start(self):
         self.task = asyncio.create_task(self._watch())
+        self.reminder_task = asyncio.create_task(self._reminders())
 
     async def close(self):
-        if self.task:
-            self.task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.task
+        for task in (self.task, self.reminder_task):
+            if task:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
 
     def activity(self):
         cutoff = str(now().date() - timedelta(days=29))
@@ -185,14 +199,32 @@ class Personal:
                 )
             )
 
+    async def _reminders(self):
+        from local_host.workday_automation import notify, notify_calendar
+
+        while True:
+            for deliver in (notify_calendar, notify):
+                try:
+                    if not self.store.config("account"):
+                        break
+                    if deliver is notify and not self.tracker.dashboard().get(
+                        "tracking", {}
+                    ).get("enabled"):
+                        continue
+                    await deliver(self, now())
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "Reminder check failed (%s)", type(exc).__name__
+                    )
+            await asyncio.sleep(30)
+
     async def _watch(self):
-        from local_host.workday_automation import learn_updates, notify
+        from local_host.workday_automation import learn_updates
 
         while True:
             await asyncio.sleep(60)
             try:
                 if self.tracker.dashboard().get("tracking", {}).get("enabled"):
-                    await notify(self, now())
                     if self.service.model_settings("analysis").ai_gateway_enabled:
                         await learn_updates(self, now())
                 await self.refresh()
@@ -222,14 +254,7 @@ class Personal:
                 await asyncio.sleep(540)
 
     def key(self):
-        account = self.store.config("account") or {}
-        if not account.get("credential_ref"):
-            raise ScreeningError("mailbox_credential_unavailable")
-        return "personal:" + cache_key(
-            account.get("workspace_ref") or account["credential_ref"],
-            account["email_address"].casefold(),
-            account["imap_host"],
-        )
+        return personal_key(self.store.config("account") or {})
 
     def state(self):
         saved = self.store.config(self.key())
@@ -356,6 +381,7 @@ class Personal:
 
     def dashboard(self):
         import agentctl
+        from local_host.project_research import merge_references
         from local_host.workday_automation import channels
 
         state = self.state()
@@ -471,6 +497,7 @@ class Personal:
                 )
             },
             "items": items,
+            "references": merge_references(state["references"], []),
             "tracking_scope": self.tracker.dashboard().get("tracking", {}).get("scope"),
             "notification": notification,
             "channels": channels(),
@@ -963,6 +990,13 @@ class Personal:
                     marks[c.id] = action
             else:
                 raise ScreeningError("personal_changed")
+        elif action == "remove_reference":
+            from local_host.project_research import reference_id
+
+            remaining = [r for r in state["references"] if reference_id(r) != c.id]
+            if len(remaining) == len(state["references"]):
+                raise ScreeningError("personal_changed")
+            state["references"] = remaining
         elif action == "clear_references":
             state["references"] = []
             state["subscriptions"] = []
@@ -987,7 +1021,7 @@ class Personal:
                 raise ScreeningError("chat_busy")
             async with self.lock:
                 if action == "gather":
-                    from local_host.project_research import gather
+                    from local_host.project_research import gather, merge_references
 
                     records = await gather(
                         self.service.model_settings("analysis"),
@@ -998,12 +1032,7 @@ class Personal:
                     state.setdefault("research_status", {})[c.project] = dict(
                         day=str(now().date()), result="已更新"
                     )
-                    state["references"] = (
-                        records
-                        + [r for r in state["references"] if r["project"] != c.project][
-                            :36
-                        ]
-                    )
+                    state["references"] = merge_references(state["references"], records)
                 else:
                     await self.learn(state, action == "style")
         elif action in ("pause", "resume"):
@@ -1029,7 +1058,15 @@ class Personal:
                 state["dismissed"].append(c.id)
         if (
             action
-            in ("disable", "forget", "clear", "temporary", "normal", "clear_references")
+            in (
+                "disable",
+                "forget",
+                "clear",
+                "temporary",
+                "normal",
+                "clear_references",
+                "remove_reference",
+            )
             or action in ("accept", "save")
             and c.id
         ):
