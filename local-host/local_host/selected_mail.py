@@ -286,6 +286,14 @@ async def review(
     history = _conversation(chat, state["messages"], choice.scope, boundary)
     if not choice.action and chat.personal:
         from local_host.frontdesk import decide
+        from local_host.personal import ProjectPriority
+
+        groups = [] if allowed_goals else chat.personal.groups()
+        priority = (
+            ProjectPriority(chat.personal, chat.personal.state(), groups)
+            if groups
+            else None
+        )
 
         route, reply = await decide(
             service.model_settings("chat"),
@@ -297,6 +305,7 @@ async def review(
                 },
                 "view": "mailbox",
                 "conversation": history,
+                **({"priority_projects": priority.catalog} if priority else {}),
                 **(
                     {
                         "requested_outputs": allowed_goals,
@@ -309,6 +318,7 @@ async def review(
                 "instruction": "本轮有选中原件，需分析的请委托 mail_review，要求更新项目或安排提醒等用 mail_plan，单独起草用 mail 并指定 reply 或 forward。追问已执行结果时按 conversation 中的步骤状态和草稿状态回答，信息不足请澄清。",
             },
             objectives=objectives,
+            **({"priority": priority.arguments} if priority else {}),
         )
         if chat.recall_after() != boundary:
             raise ScreeningError("personal_changed")
@@ -318,6 +328,12 @@ async def review(
             return reply, None, []
         if allowed_goals and route not in ("mail", "mail_plan", "mail_review"):
             return "检索已结束。请确认要针对哪些原件继续操作。", None, []
+        if route == "project_priority" and priority:
+            if state["_key"] != chat.conversations.key():
+                raise ScreeningError("chat_thread_changed")
+            receipt = priority.apply(chat.personal, question)
+            chat.progress["project_priority"] = True
+            return receipt, None, []
         if route == "memory":
             return await chat.personal.remember(question, []), None, []
         if route not in ("mail_review", "mail", "mail_plan"):

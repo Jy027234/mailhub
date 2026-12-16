@@ -7,6 +7,86 @@ from local_host.project_discovery import apply_update, validate
 from local_host.project_tracking import ProjectTracker
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["match", "conflict", "unsupported", "manual", "stale", "new"]
+)
+async def test_reconsider_only_after_new_evidence_once(monkeypatch, case):
+    from local_host import project_tracking as tracking
+
+    account = dict(
+        email_address="u@example.org",
+        imap_host="example.org",
+        imap_port=993,
+        credential_ref="test",
+        folders=[dict(folder_ref="INBOX")],
+    )
+    workspace = Mock()
+    workspace.store.config.return_value = account
+    workspace.store.cached.return_value = {"message_id": "original"}
+    tracker = ProjectTracker(workspace)
+    groups: list[dict[str, Any]] = []
+    group = ingest(groups, 10, "提交申请")
+    source = dict(id="mail", at="2026-12-09", direction="收件", label="待核对")
+    snapshot = tracking.project_snapshot(groups)
+    state = dict(
+        report=dict(groups=groups),
+        review=[source],
+        reconsider=dict(mail=dict(snapshot=snapshot, refs=["other"])),
+        assignments={"mail": {}} if case == "manual" else {},
+        tracking=dict(
+            folders=dict(INBOX=dict(validity="new" if case == "stale" else "1"))
+        ),
+        sources=dict(mail=dict(folder="INBOX", validity="1", uid=3)),
+        ids=dict(mid="", other="other" if case == "conflict" else ""),
+        message_keys=dict(mail="mid"),
+    )
+    calls = []
+
+    async def analyze(*args, payload, **kwargs):
+        calls.append(payload)
+        return (
+            dict(
+                decision="new",
+                name="另一个项目",
+                status="初审",
+                summary="初审",
+                quote="手册初审",
+            )
+            if case == "new"
+            else dict(
+                decision="existing",
+                project=group["id"],
+                status="初审",
+                summary="初审",
+                quote="查无此句" if case == "unsupported" else "手册初审",
+                todos=[dict(text="核对手册", quote="手册初审")],
+            )
+        )
+
+    monkeypatch.setattr(tracking, "call_structured_model", analyze)
+    monkeypatch.setattr(
+        tracking, "clean_parts", lambda _: (["材料", "手册初审"], False)
+    )
+    await tracker._reconsider(account, state)
+    assert not calls
+    ingest(groups, 11, "等待排期")
+    await tracker._reconsider(account, state)
+    ingest(groups, 12, "申请已收")
+    await tracker._reconsider(account, state)
+    assert len(calls) == (0 if case in ("manual", "stale") else 1)
+    assert len(groups) == 1 and group["status"] == "申请已收"
+    if case == "match":
+        assert not state["review"] and state["ids"]["mid"] == group["id"]
+        assert group["tasks"][0]["source"] == "mail"
+    else:
+        assert (
+            state["review"] == [source]
+            and state["ids"]["mid"] == ""
+            and not group["tasks"]
+        )
+
+
 def ingest(
     groups: list[dict[str, Any]], day: int, quote: str, **todo: Any
 ) -> dict[str, Any]:

@@ -89,6 +89,104 @@ async def test_agentctl_selected_mail_objectives(screening, monkeypatch):
     assert route == "mail_plan" and goals == ["progress", "event", "reply"]
 
 
+@pytest.mark.parametrize("selected", [False, True])
+async def test_priority_delegation_updates_workday_and_reminders(
+    screening, monkeypatch, selected
+):
+    from local_host import workday
+    from local_host.selected_mail import MailSelection
+
+    person = desk_for(screening)
+    first = person.groups()[0]
+    first.update(name="试点申请", latest=str(workday.today()))
+    first["sources"][0].update(at=str(workday.today()), label="报价")
+    second = dict(
+        first, id="beta", name="日常询价", tasks=[dict(first["tasks"][0], id="t2")]
+    )
+    groups = [first, second]
+    person.tracker.dashboard = lambda: dict(discovery=dict(groups=groups))
+    state = person.state()
+    state["brief"] = dict(
+        tag=workday.version(person, groups),
+        today="",
+        week="",
+        risk="",
+        order=[dict(id="t2", level="high"), dict(id="t1", level="normal")],
+    )
+    person.save(person.key(), state)
+    message = "把申请项目置顶，询价不做高优先级"
+
+    async def gateway(**kwargs):
+        assert "priority_projects" in kwargs["user_prompt"]
+        return _ModelReply(
+            json.dumps(
+                dict(
+                    mode="delegate",
+                    message="我会调整项目。",
+                    proposed_invocations=[
+                        dict(
+                            capability_id="mailhub.project_priority",
+                            arguments=dict(
+                                quote=message,
+                                changes=[
+                                    dict(ref="P1", action="pin"),
+                                    dict(ref="P2", action="lower"),
+                                ],
+                            ),
+                        )
+                    ],
+                )
+            ),
+            "stop",
+        )
+
+    monkeypatch.setattr(frontdesk, "_request_chat_model", gateway)
+    chat = ScreeningChat(person.service, personal=person)
+    choice = MailSelection(origin="mailbox", ids=["a" * 64]) if selected else None
+    reply = await chat.send(message, selection_request=choice)
+    assert reply["frontdesk"] == "project_priority" and reply["view"] == "projects"
+    assert "已置顶：试点申请" in reply["messages"][-1]["content"]
+    assert not person.state()["items"]
+    report = dict(groups=groups, markdown="")
+    workday.enrich(person, report)
+    assert [p["id"] for p in report["priorities"]] == ["t1"]
+    assert [(r["task"], r["high"]) for r in person.dashboard()["reminders"]] == [
+        ("t1", True),
+        ("t2", False),
+    ]
+    first["tasks"].append(dict(first["tasks"][0], id="t3", due=None))
+    workday.enrich(person, report)
+    assert report["agenda"]["meta"]["t3"]["high"]
+    await person.change(action(person, "lower", id="t3"))
+    workday.enrich(person, report)
+    assert not report["agenda"]["meta"]["t3"]["high"]
+    await person.change(action(person, "reset_project_rank", project="alpha"))
+    assert person.state()["project_marks"] == {"beta": "lower"}
+
+
+async def test_priority_rejects_stale_unknown_or_conflicting_targets(screening):
+    d = desk_for(screening)
+    request = personal.ProjectPriority(d, d.state(), d.groups())
+    first = dict(ref="P1", action="pin")
+    for bad in [
+        dict(ref="P2", action="pin"),
+        dict(ref="P1", action="lower"),
+        dict(ref="P1", action="send"),
+    ]:
+        request.arguments = dict(quote="置顶", changes=[first, bad])
+        assert "未修改" in request.apply(d, "置顶")
+    request.arguments = dict(quote="置顶", changes=[first])
+    assert "未修改" in request.apply(d, "目前有哪些项目？")
+    assert not d.state().get("project_marks")
+    await d.change(action(d, "temporary"))
+    with pytest.raises(ScreeningError, match="personal_changed"):
+        request.apply(d, "置顶")
+    temporary = personal.ProjectPriority(d, d.state(), d.groups())
+    temporary.arguments = request.arguments
+    assert "临时对话" in temporary.apply(d, "置顶")
+    assert not d.state().get("project_marks")
+
+
 async def test_explicit_reminder_preferences_and_escalation_signals(
     screening, monkeypatch
 ):

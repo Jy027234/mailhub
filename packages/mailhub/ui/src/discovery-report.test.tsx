@@ -47,13 +47,15 @@ it("groups priority actions without losing their source, task context or weekly 
   const ask = vi.fn(), open = vi.fn();
   const first = {title:"认证申请",id:"1",source:"a",text:"发送授权函"};
   const second = {...first,id:"2",source:"b",text:"索取回执",reason:"收件未确认"};
+  const third = {...first,id:"3",source:"c",text:"核对交付日期"};
   const report:Discovery = {
     title:"报告", as_of:"2026-12-15", scope:"", period:"", summary:"", model:"", business:2, visible:2, limits:"", markdown:"",
-    priorities:[first, second, {...first}],
+    priorities:[first, second, {...first}, third],
     agenda:{news:[], stalled:[], paused:false, meta:{}, week:"认证申请：收到模板；下一步：确认签署。\n报价：12:30 收到更新。"},
     groups:[{name:first.title, category:"认证", status:"待确认", latest:"2026-12-15", summary:"", detail:"", action:"",
-      sources:[first,second].map(p=>({id:p.source,subject:p.text,label:"",direction:"收件",date:"12-15 11:10"})),
-      tasks:[first,second].map(p=>({...p,done:false,due:null,estimated:false}))}],
+      sources:[first,second,third].map(p=>({id:p.source,subject:p.text,label:"",direction:"收件",date:"12-15 11:10"})),
+      tasks:[first,second,third].map(p=>({...p,done:false,due:null,estimated:false}))},
+      {name:"询价",category:"采购",priority_mark:"lower",status:"",latest:"2026-12-15",summary:"",detail:"",action:"",sources:[],tasks:[]}],
   };
   render(<Desk.Provider value={{ask,refresh:vi.fn(),personal:{data:undefined,busy:"",error:"",change:vi.fn(),reload:vi.fn()}}}>
     <DiscoveryReport report={report} tab="summary" open={open} save={vi.fn()} busy={false} model="" onGateway={vi.fn()}/>
@@ -61,6 +63,17 @@ it("groups priority actions without losing their source, task context or weekly 
   const cards = within(screen.getByRole("region",{name:"优先跟进"}));
   expect(cards.getAllByRole("article")).toHaveLength(1);
   expect(cards.getAllByRole("listitem")).toHaveLength(2);
+  expect(screen.getByText("询价").closest(".work-category")?.hasAttribute("open")).toBe(true);
+  expect(screen.getByText("询价").closest("details")?.hasAttribute("open")).toBe(false);
+  expect(screen.getByText("询价").closest("summary")?.textContent).toContain("普通跟踪");
+  fireEvent.click(cards.getByRole("button",{name:"展开剩余 1 项"}));
+  fireEvent.click(cards.getByRole("button",{name:/任务 3/}));
+  fireEvent.click(cards.getByRole("button",{name:/查看原件 3/}));
+  expect(open).toHaveBeenLastCalledWith("c");
+  fireEvent.click(cards.getByRole("button",{name:"收起"}));
+  expect(cards.getAllByRole("listitem")).toHaveLength(2);
+  fireEvent.click(cards.getByRole("button",{name:/交给 Frontdesk .*第 1 项/}));
+  expect(ask).toHaveBeenLastCalledWith(expect.objectContaining({source:"a",task:"1"}));
   fireEvent.click(cards.getByRole("button",{name:/查看原件 1/}));
   expect(open).toHaveBeenCalledWith("a");
   fireEvent.click(cards.getByRole("button",{name:/任务 2/}));

@@ -200,7 +200,7 @@ async def test_plan_recovers_only_missing_outputs(screening, monkeypatch):  # no
     assert not projects.tracker.current()[1]["report"]["groups"][0]["tasks"]
     captured = []
 
-    async def clarify(_settings, question, context, *, objectives):
+    async def clarify(_settings, question, context, *, objectives, priority=None):
         captured.append(context["conversation"])
         return "clarify", "要继续哪一项？"
 

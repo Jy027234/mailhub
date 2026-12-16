@@ -256,6 +256,48 @@ describe("ResumeScreeningWorkspace", () => {
     expect(client.sendOutbox).not.toHaveBeenCalled();
   });
 
+  it("refreshes project priority and reminders in place and resets only the project override", async () => {
+    let pinned=false;
+    const assistant=vi.fn(async (body?:Record<string,unknown>)=>{
+      if(body?.action==="reset_project_rank") pinned=false;
+      return {version:pinned?2:1,scope:"user",tracking_scope:"tracking",engine:"",account:"a",paused:false,
+        temporary:false,muted:false,auto:false,items:[],references:[],projects:[],
+        reminders:pinned?[{id:"r",task:"b",group:"g",project:"验收",text:"签收",role:"",due:null,
+          estimated:false,source:"s",dismissed:false}]:[]};
+    });
+    const client=makeClient({
+      assistant,
+      getChat:async()=>({messages:[],view:"projects",project_tab:"summary"}),
+      sendChat:async()=>{
+        pinned=true;
+        return {messages:chatMessages,job:null,view:"projects",frontdesk:"project_priority"};
+      },
+      projects:async <T,>()=>({account:null,projects:[],coverage:{},unassigned:[],discovery:{
+        title:"跟踪",as_of:"2026-12-14",priorities:pinned?[{title:"验收",source:"s",text:"签收",id:"b"}]:[],
+        agenda:{news:[],stalled:[],paused:false,meta:{
+          a:{rank:2,high:pinned,reason:"复核"},b:{rank:pinned?1:3,high:pinned,reason:pinned?"项目置顶":"自动"},
+        }},
+        groups:[{id:"g",name:"验收",category:"交付",priority_mark:pinned?"pin":null,latest:"2026-12-14",
+          sources:[{id:"s",date:"12-14",label:"原件"}],tasks:[{id:"a",text:"核对",source:"s"},{id:"b",text:"签收",source:"s"}]}],
+      }} as T),
+    });
+    render(<ResumeScreeningWorkspace client={client}/>);
+    await screen.findByText("验收");
+    fireEvent.change(screen.getByRole("textbox",{name:"消息"}),{target:{value:"验收项目置顶"}});
+    fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
+    await screen.findByRole("button",{name:/高优先级.*验收/});
+    await screen.findByRole("button",{name:"我的助理 1 条提醒"});
+    fireEvent.click(screen.getByRole("button",{name:"待办"}));
+    fireEvent.click(screen.getByRole("button",{name:"只看高优先级"}));
+    expect(screen.getAllByRole("button",{name:/管理待办/}).map(el=>el.getAttribute("aria-label")))
+      .toEqual(["管理待办 · 签收","管理待办 · 核对"]);
+    fireEvent.click(screen.getByRole("button",{name:"项目汇总"}));
+    fireEvent.click(screen.getByText("验收"));
+    fireEvent.click(screen.getByRole("button",{name:"恢复项目自动排序"}));
+    expect(assistant).toHaveBeenCalledWith({action:"reset_project_rank",project:"g",scope:"user",version:2});
+    await waitFor(()=>expect(screen.queryByText("项目已置顶")).toBeNull());
+  });
+
   it("marks only the selected project and open action across summary, tasks and calendar", async () => {
     window.history.replaceState(null, "", "/workspace/?report=projects");
     const day = new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Shanghai"}).format(new Date());

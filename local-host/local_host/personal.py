@@ -39,6 +39,7 @@ class Change(BaseModel):
         "pin",
         "lower",
         "reset_rank",
+        "reset_project_rank",
         "auto_style",
         "manual_style",
         "subscribe",
@@ -131,6 +132,92 @@ def personal_key(account):
         account["email_address"].casefold(),
         account["imap_host"],
     )
+
+
+def priority_mark(state, group_id, task_id):
+    if state["temporary"]:
+        return None
+    return state.get("marks", {}).get(task_id) or state.get("project_marks", {}).get(
+        group_id
+    )
+
+
+class ProjectPriority:
+    """Bind a model proposal to this account and this turn's project references."""
+
+    def __init__(self, person, state, groups):
+        self.key = person.key()
+        self.version = state["version"]
+        self.arguments: dict = {}
+        self.targets = {f"P{i}": (g["id"], g["name"]) for i, g in enumerate(groups, 1)}
+        self.catalog = [
+            dict(
+                ref=ref,
+                name=g["name"],
+                status=g["status"][:180],
+                mark=None
+                if state["temporary"]
+                else state.get("project_marks", {}).get(g["id"]),
+            )
+            for ref, g in zip(self.targets, groups)
+        ]
+
+    def apply(self, person, message):
+        state = person.state()
+        if self.key != person.key() or self.version != state["version"]:
+            raise ScreeningError("personal_changed")
+        if state["temporary"]:
+            return "临时对话不会保存优先级。请先退出临时对话再设置。"
+        quote = self.arguments.get("quote")
+        changes = self.arguments.get("changes")
+        invalid = "未能确认要调整的项目和优先级，本次未修改。请指明项目及要置顶、降低还是恢复自动排序。"
+        if (
+            not isinstance(quote, str)
+            or not quote.strip()
+            or quote not in message
+            or not isinstance(changes, list)
+            or not changes
+            or set(self.arguments) != {"changes", "quote"}
+        ):
+            return invalid
+        current = {g["id"]: g["name"] for g in person.groups()}
+        labels = {"pin": "已置顶", "lower": "已降低优先级", "reset": "已恢复自动排序"}
+        applied: dict[str, str] = {}
+        for row in changes:
+            if not isinstance(row, dict) or set(row) != {"ref", "action"}:
+                return invalid
+            ref, action = row["ref"], row["action"]
+            if (
+                not isinstance(ref, str)
+                or ref not in self.targets
+                or not isinstance(action, str)
+                or action not in labels
+            ):
+                return invalid
+            gid, name = self.targets[ref]
+            if gid in applied or current.get(gid) != name:
+                return invalid
+            applied[gid] = action
+        marks = dict(state.get("project_marks", {}))
+        for gid, action in applied.items():
+            if action == "reset":
+                marks.pop(gid, None)
+            else:
+                marks[gid] = action
+        if marks != state.get("project_marks", {}):
+            state["project_marks"] = marks
+            person.save(self.key, state)
+        lines = []
+        for action, label in labels.items():
+            names = [current[gid] for gid, value in applied.items() if value == action]
+            if names:
+                lines.append(label + "：" + "、".join(names) + "。")
+        return "\n\n".join(
+            lines
+            + [
+                "设置适用于这些项目的现有和新增待办。单独调整过的待办保留原设置，到期提醒仍会显示。"
+            ]
+        )
 
 
 class Personal:
@@ -439,11 +526,7 @@ class Personal:
                 due = t["due"]
                 if t["done"] or (due and due > (today + timedelta(days=3)).isoformat()):
                     continue
-                mark = (
-                    state.get("marks", {}).get(t["id"])
-                    if not state["temporary"]
-                    else None
-                )
+                mark = priority_mark(state, g["id"], t["id"])
                 high = mark == "pin" or (
                     mark != "lower" and levels.get(t["id"]) == "high"
                 )
@@ -483,7 +566,15 @@ class Personal:
                     )
                 )
         reminders.sort(
-            key=lambda r: (r["dismissed"], not r["role"], not r["due"], r["due"])
+            key=lambda r: (
+                r["dismissed"],
+                {"pin": 0, "lower": 2}.get(
+                    priority_mark(state, r["group"], r["task"]), 1
+                ),
+                not r["role"],
+                not r["due"],
+                r["due"],
+            )
         )
         notification = self.store.config(self.key() + "/notification")
         if notification:
@@ -497,6 +588,7 @@ class Personal:
                     "ignored",
                     "dismissed",
                     "marks",
+                    "project_marks",
                     "brief",
                     "seen_sources",
                     "snoozed",
@@ -972,6 +1064,12 @@ class Personal:
             else:
                 subs.discard(c.project)
             state["subscriptions"] = sorted(subs)
+        elif action == "reset_project_rank":
+            if state["temporary"]:
+                raise ScreeningError("personal_paused")
+            if c.project not in {g["id"] for g in self.groups()}:
+                raise ScreeningError("personal_changed")
+            state.get("project_marks", {}).pop(c.project, None)
         elif action in ("brief", "pin", "lower", "reset_rank", "read_news"):
             from local_host.workday import entries, generate
 

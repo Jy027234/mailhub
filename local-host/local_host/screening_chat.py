@@ -23,7 +23,7 @@ from local_host.mail_chat import WorkspaceMailChat, contains_blind_address
 from local_host.mailbox_view import MailboxIndex
 from local_host.selected_mail import MailSelection, review as review_selection
 from local_host.organizer import Organizer, wants_organization
-from local_host.personal import Change, Personal, now, personal_key
+from local_host.personal import Change, Personal, ProjectPriority, now, personal_key
 from local_host.resume_screening import ScreeningService
 from local_host.project_inbox import ACCOUNT, ProjectInbox
 from mailhub.projects import AUTH_SECRET, BUSINESS_TZ, Period
@@ -236,6 +236,7 @@ class ScreeningChat:
         try:
             answer, draft_record, links = await self.review_task
             steps = self.progress.get("steps", [])
+            project_priority = self.progress.get("project_priority", False)
         except asyncio.CancelledError:
             if not self.progress.get("cancelled"):
                 raise
@@ -248,7 +249,11 @@ class ScreeningChat:
             self.review_task = None
             self.progress = {}
         state["last_view"] = (
-            "outbox" if draft_record else (context or {}).get("view") or "mailbox"
+            "projects"
+            if project_priority
+            else "outbox"
+            if draft_record
+            else (context or {}).get("view") or "mailbox"
         )
         if draft_record:
             state["last_outbox_id"] = draft_record["id"]
@@ -264,7 +269,8 @@ class ScreeningChat:
         if steps:
             focused_reply["steps"] = steps
         for entry in (user, focused_reply):
-            entry["mail_scope"] = selection_request.scope
+            if not project_priority:
+                entry["mail_scope"] = selection_request.scope
             entry["project_query"] = True
             state["messages"].append(entry)
         self._save_state(state)
@@ -272,7 +278,7 @@ class ScreeningChat:
             "messages": self.history(),
             "view": state["last_view"],
             "job": None,
-            "frontdesk": "selected_mail",
+            "frontdesk": "project_priority" if project_priority else "selected_mail",
             "outbox": draft_record,
         }
 
@@ -350,7 +356,9 @@ class ScreeningChat:
                 )
 
                 groups = self.personal.groups()
+                priority = ProjectPriority(self.personal, session, groups)
                 brief = dict(
+                    priority_projects=priority.catalog,
                     today=now().date().isoformat(),
                     view=state.get("last_view"),
                     conversation=history,
@@ -430,6 +438,7 @@ class ScreeningChat:
                     message,
                     brief,
                     workspace=workspace,
+                    priority=priority.arguments,
                 )
                 if (
                     state["_key"] != self.conversations.key()
@@ -506,6 +515,8 @@ class ScreeningChat:
                         outbox=record, evidence=evidence, frontdesk="followup"
                     )
                     return result
+                if route == "project_priority":
+                    return respond(priority.apply(self.personal, message), "projects")
                 if route == "followup":
                     return respond("请先选择要核对的项目、待办或原件。")
                 if route == "memory":

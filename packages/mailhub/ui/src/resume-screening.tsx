@@ -1075,7 +1075,9 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
         setWorkspaceView("organize");
         setOrganizationId(response.organize_id);
       } else if (response.view === "projects" && client.projects) {
-        requestTab(response.project_tab ?? (response.project_code ? "dedicated" : undefined));
+        const priorityTab = workspaceView==="projects" && requestedTab==="tasks" ? "tasks" : "summary";
+        requestTab(response.frontdesk==="project_priority" ? priorityTab :
+          response.project_tab ?? (response.project_code ? "dedicated" : undefined));
         setProjectCode(response.project_code ?? "");
         setPeriod(response.period ?? "week");
         setWorkspaceView("projects");

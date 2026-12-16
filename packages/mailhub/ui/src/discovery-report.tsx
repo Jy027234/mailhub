@@ -6,7 +6,7 @@ import { ArrowUpRightIcon } from "@phosphor-icons/react/dist/csr/ArrowUpRight";
 import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/csr/DownloadSimple";
 import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
 import { CaretRightIcon } from "@phosphor-icons/react/dist/csr/CaretRight";
-import {Plan,Desk,WorkBrief,type Agenda} from "./workday.js";
+import {Plan,Desk,WorkBrief,type Agenda,type ProjectMark} from "./workday.js";
 import { useContext,useEffect,useRef,useState } from "react";
 import { PriorityBadge, ProjectCalendar, TaskLine } from "./project-calendar.js";
 import "./discovery-report.css";
@@ -29,7 +29,7 @@ export interface Discovery {
   agenda?:Agenda;
   priorities: { id?:string;high?:boolean;reason?:string;title: string; text: string; source: string; due?: string; estimated?: boolean }[];
   groups: {
-    id?: string; category: string; name: string; status: string; latest: string;
+    id?: string; priority_mark?:ProjectMark; category: string; name: string; status: string; latest: string;
     summary: string; detail: string; action: string; sources: Source[]; tasks?: Task[];
   }[];
   review?: Source[];
@@ -159,14 +159,16 @@ function FocusActions({group,items,open}:{group:Group;items:Priority[];open:Prop
   const {scope,agenda}=useContext(Plan);
   const desk=useContext(Desk);
   const [choice,select]=useState<Priority>();
-  const active=items.find(p=>choice && (p.id ? p.id===choice.id : p.source===choice.source && p.text===choice.text));
+  const [expanded,setExpanded]=useState(false);
+  const visible=expanded?items:items.slice(0,2);
+  const active=visible.find(p=>choice && (p.id ? p.id===choice.id : p.source===choice.source && p.text===choice.text));
   const current=active??items[0];
   return <div className="work-actions">
     <div className="work-selection">
       {group.status&&<p className="work-subject">{group.status}</p>}
       {items.length>1 && <small role="status">跟进第 {items.indexOf(current)+1} 项</small>}
     </div>
-    <ol>{items.map((item,i)=><li key={item.id||item.source+i}>
+    <ol>{visible.map((item,i)=><li key={item.id||item.source+i}>
       <button type="button" aria-expanded={item===active} aria-current={item===current} aria-label={"任务 "+(i+1)+" · "+item.text}
         onClick={()=>select(item===active?undefined:item)} title="查看完整任务与跟进依据">
         <b>{i+1}</b>
@@ -176,6 +178,10 @@ function FocusActions({group,items,open}:{group:Group;items:Priority[];open:Prop
         </span>
       </button>
     </li>)}</ol>
+    {items.length>2&&<button type="button" className="work-more" aria-expanded={expanded} onClick={()=>{
+      if(expanded&&active&&items.indexOf(active)>=2)select(undefined);
+      setExpanded(!expanded);
+    }}>{expanded?"收起":"展开剩余 "+(items.length-2)+" 项"}</button>}
     <div className="work-links">
       <button type="button" aria-label={(current.high===false?"建议跟进":"高优先级")+" · "+group.name+" · 查看原件 "+(items.indexOf(current)+1)}
         onClick={()=>open(current.source)}>查看原件<ArrowUpRightIcon size={17}/></button>
@@ -205,13 +211,16 @@ export function DiscoveryReport(props: Props) {
   },[jump,tab,weekly,report]);
   const [showDone, setShowDone] = useState(false);
   const [byDate, sortByDate] = useState(false);
-  // Use the report's selection, including any changes after a task is completed or rescheduled.
-  const priorityFor = (group: Discovery["groups"][number], task?: Task) =>
-    report?.priorities.some(item => item.high!==false && item.title === group.name && (task
+  // The summary can select fewer actions than the full ranked agenda.
+  const priorityFor = (group: Group, task?: Task) => {
+    if(task && agenda?.meta[task.id]) return !task.done && agenda.meta[task.id].high;
+    return report?.priorities.some(item => item.high!==false && item.title === group.name && (task
       ? !task.done && task.source === item.source && task.text === item.text
       : group.sources.some(source => source.id === item.source))) ?? false;
+  };
+  const rank=(task:Task)=>agenda?.meta[task.id]?.rank??9999;
   const tasks = (report?.groups ?? []).flatMap(g => (g.tasks ?? []).map(t => ({group:g,name:g.name,t,priority:priorityFor(g,t)})))
-    .sort((a,b) => (agenda?.meta[a.t.id]?.rank??9999)-(agenda?.meta[b.t.id]?.rank??9999)||Number(b.priority)-Number(a.priority)||(a.t.due ?? "9999").localeCompare(b.t.due ?? "9999"));
+    .sort((a,b) => rank(a.t)-rank(b.t)||Number(b.priority)-Number(a.priority)||(a.t.due ?? "9999").localeCompare(b.t.due ?? "9999"));
   const openTasks = tasks.filter(({t}) => !t.done);
   const shown=(showDone?tasks:openTasks).filter(({t,priority})=>{
     const info=agenda?.meta[t.id];
@@ -249,7 +258,7 @@ export function DiscoveryReport(props: Props) {
               <strong>{group.name}</strong></>:<>
             <span className="discovery__row">
               <strong>{priorityFor(group) && <PriorityBadge/>}{group.name}</strong>
-              <span>{group.latest.slice(5).replace("-", "/")} · {group.sources.length} 封{group.tasks && " · "+group.tasks.filter(t=>!t.done).length+" 项待办"}</span>
+              <span>{group.priority_mark==="lower"&&"普通跟踪 · "}{group.latest.slice(5).replace("-", "/")} · {group.sources.length} 封{group.tasks && " · "+group.tasks.filter(t=>!t.done).length+" 项待办"}</span>
             </span>
             <span className="discovery__status">{group.status}</span>
 
@@ -258,8 +267,14 @@ export function DiscoveryReport(props: Props) {
           <div className="discovery__body">
             {group.summary&&<p>{group.summary}</p>}
             {desk&&agenda&&<button type="button" onClick={()=>desk.ask({scope,group:group.id,label:group.name})}>就这个项目提问 <ArrowRightIcon size={16}/></button>}
+            {desk&&agenda&&!agenda.paused&&group.id&&group.priority_mark&&<div className="work-tools">
+              <small>{group.priority_mark==="pin"?"项目已置顶":"项目优先级已降低"}</small>
+              <button type="button" disabled={!!desk.personal.busy} onClick={async()=>{
+                if(await desk.personal.change("reset_project_rank",{project:group.id}))desk.refresh();
+              }}>恢复项目自动排序</button>
+            </div>}
             {group.detail && group.detail!==group.summary && <p>{group.detail}</p>}
-            {group.tasks ? group.tasks.filter(t=>!t.done).map(t=><TaskLine key={t.id} task={t} priority={priorityFor(group,t)} save={save} busy={busy} open={open}/>)
+            {group.tasks ? group.tasks.filter(t=>!t.done).sort((a,b)=>rank(a)-rank(b)).map(t=><TaskLine key={t.id} task={t} priority={priorityFor(group,t)} save={save} busy={busy} open={open}/>)
               : <p><strong>建议跟进　</strong>{group.action}</p>}
             <div className="discovery__evidence">
               {group.sources.filter(s => s.label).slice(0,5).map(s =>
@@ -332,7 +347,7 @@ export function DiscoveryReport(props: Props) {
     </div>
     {!weekly&&categories.map(category=>{
       const groups=others.filter(g=>g.category===category);
-      return <details className="work-category" key={category} open={!priorities.size||undefined}>
+      return <details className="work-category" key={category} open>
         <summary><CaretRightIcon size={18}/>{category}<span>{groups.length}</span></summary>
         {groups.map(group=>renderGroup(group))}
       </details>

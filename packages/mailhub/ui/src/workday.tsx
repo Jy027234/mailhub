@@ -10,11 +10,12 @@ import type {Task} from "./discovery-report.js";
 import "./workday.css";
 
 export interface Focus {scope:string; group?:string; task?:string; source?:string; label:string}
+export type ProjectMark = "pin"|"lower"|null;
 export interface Agenda {
   previous_at?:string;
   summary?:string; week?:string; risk?:string; at?:string; paused:boolean; coverage?:string; partial?:boolean;
   news:{project:string;source:string;at:string;text:string}[]; stalled:string[];
-  meta:Record<string,{rank:number;high:boolean;reason:string;mark?:string;mine:boolean;waiting:boolean}>;
+  meta:Record<string,{rank:number;high:boolean;reason:string;mark?:string;project_mark?:ProjectMark;mine:boolean;waiting:boolean}>;
 }
 export const Desk=createContext<{
   observe?:(scope:string,project:string)=>Promise<unknown>;

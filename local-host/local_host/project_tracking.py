@@ -79,6 +79,27 @@ def now() -> str:
     return datetime.now(BUSINESS_TZ).isoformat(timespec="seconds")
 
 
+def project_snapshot(groups: list[dict[str, Any]]) -> str:
+    return cache_key(sorted((g["id"], g["name"], len(g["sources"])) for g in groups))
+
+
+def analysis_payload(source, groups, parts, linked):
+    projects = context(groups, parts, linked)
+    payload = dict(
+        sent=source["at"],
+        direction=source["direction"],
+        projects=projects,
+        thread=sorted(linked),
+        parts=parts,
+    )
+    while (
+        projects
+        and len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) > 23500
+    ):
+        projects.pop()
+    return payload
+
+
 def manual_group(key: str, name: str, stamp: str) -> dict[str, Any]:
     return dict(
         id=cache_key("manual", key, name)[:12],
@@ -341,6 +362,7 @@ class ProjectTracker:
         if mid:
             state.setdefault("message_keys", {})[sid] = mid
             state["ids"][mid] = project
+        state.get("reconsider", {}).pop(sid, None)
         self.data.set_config(discovery_key(account), state)
 
     async def configure(self, scope: str, enabled: bool) -> None:
@@ -480,6 +502,8 @@ class ProjectTracker:
                     stats["remaining"] -= 1
                 self.data.set_config(key, state)
                 await asyncio.sleep(0)
+            if not stats["remaining"] and not stats.get("error"):
+                await self._reconsider(account, state)
             stats["last_sync"] = now()
         except (ProjectError, ImapInventoryError) as exc:
             stats["error"] = exc.code
@@ -489,6 +513,88 @@ class ProjectTracker:
         finally:
             self.live_key, self.live = "", {}
             self.data.set_config(key, state)
+
+    async def _reconsider(self, account, state):
+        """Give an unresolved mail one second look once newer project evidence exists."""
+        pending = state.get("reconsider", {})
+        if not pending:
+            return
+        key = discovery_key(account)
+        groups = state["report"]["groups"]
+        snapshot = project_snapshot(groups)
+        budget = 3
+        for source in list(state["review"]):
+            sid = source["id"]
+            if sid not in pending or pending[sid]["snapshot"] == snapshot:
+                continue
+            self._check(key)
+            mid = state["message_keys"].get(sid)
+            ref = state["sources"].get(sid)
+            plan = pending.pop(sid)
+            if (
+                not mid
+                or not ref
+                or state["ids"].get(mid) != ""
+                or sid in state.get("assignments", {})
+                or ref["folder"] not in folders(account)
+                or state["tracking"]["folders"].get(ref["folder"], {}).get("validity")
+                != ref["validity"]
+            ):
+                continue
+            linked = {state["ids"][r] for r in plan["refs"] if state["ids"].get(r)}
+            if len(linked) > 1:
+                continue
+            parsed = self.data.cached(_parsed_cache_key(cache_identity(account), **ref))
+            if not parsed:
+                raw = await asyncio.to_thread(
+                    _cached_raw,
+                    self.workspace,
+                    _raw_cache_key(cache_identity(account), **ref),
+                )
+                if not raw:
+                    continue
+                parsed, _, _, auto = await asyncio.to_thread(
+                    parse_project_mail, raw, self.workspace, cache_identity(account)
+                )
+                self._check(key)
+                if auto:
+                    continue
+            parts, _ = clean_parts(parsed)
+            if not any(parts[1:]):
+                continue
+            payload = analysis_payload(source, groups, parts, linked)
+            if not payload["projects"]:
+                continue
+            budget -= 1
+            model = self.workspace.model_settings("projects")
+            try:
+                answer = await call_structured_model(
+                    model,
+                    system_prompt=PROMPT
+                    + "\n这是有新增证据后的复核。仅允许 existing 或 review。核对原件后才归入已有项目，不新建、不关闭待办。",
+                    payload=payload,
+                    max_tokens=3500,
+                )
+                self._check(key)
+                result = validate(answer, parts)
+                if (
+                    result.decision == "existing"
+                    and result.project in {p["id"] for p in payload["projects"]}
+                    and not any(t.done for t in result.todos)
+                ):
+                    target = apply_update(groups, result, source, linked)
+                    if target:
+                        state["ids"][mid] = target
+                        source["model"] = model.ai_gateway_model
+                        state["review"].remove(source)
+            except GatewayError as exc:
+                state["tracking"]["error"] = exc.code
+                return
+            except ValueError:
+                # Invalid evidence stays in manual review; never bill a third pass.
+                pass
+            if not budget:
+                break
 
     async def _process(
         self,
@@ -546,20 +652,8 @@ class ProjectTracker:
         assigned = None
         if len(linked) <= 1 and any(parts[1:]):
             self._check(discovery_key(account))
-            projects = context(groups, parts, linked)
-            payload = {
-                "sent": source["at"],
-                "direction": direction,
-                "projects": projects,
-                "thread": sorted(linked),
-                "parts": parts,
-            }
-            while (
-                projects
-                and len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-                > 23500
-            ):
-                projects.pop()
+            payload = analysis_payload(source, groups, parts, linked)
+            projects = payload["projects"]
             model = self.workspace.model_settings("projects")
             answer = await call_structured_model(
                 model,
@@ -598,6 +692,10 @@ class ProjectTracker:
             )
             source["label"] = source["label"] or "项目归属待核对"
             state["review"].append(source)
+            if source["label"] == "项目归属待核对" and source.get("model"):
+                state.setdefault("reconsider", {})[sid] = dict(
+                    snapshot=project_snapshot(groups), refs=refs
+                )
         state["sources"][sid] = ref
         state.setdefault("message_keys", {})[sid] = mid
         state["ids"][mid] = assigned or ""
