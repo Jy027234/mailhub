@@ -220,6 +220,62 @@ class ScreeningChat:
         state.update(last_view="outbox", last_outbox_id=record["id"])
         self._save_state(state)
 
+    async def _review_selected(
+        self, state, selection_request, message, context, goals=None
+    ):
+        self.progress = dict(id=selection_request.request_id, key=state["_key"])
+        self.review_task = asyncio.create_task(
+            review_selection(
+                self,
+                selection_request,
+                message,
+                state,
+                **({"allowed_goals": goals} if goals else {}),
+            )
+        )
+        try:
+            answer, draft_record, links = await self.review_task
+            steps = self.progress.get("steps", [])
+        except asyncio.CancelledError:
+            if not self.progress.get("cancelled"):
+                raise
+            return {
+                "messages": self.history(),
+                "frontdesk": "cancelled",
+                "job": None,
+            }
+        finally:
+            self.review_task = None
+            self.progress = {}
+        state["last_view"] = (
+            "outbox" if draft_record else (context or {}).get("view") or "mailbox"
+        )
+        if draft_record:
+            state["last_outbox_id"] = draft_record["id"]
+        user = self._new_message("user", message)
+        focused_reply = self._new_message(
+            "assistant",
+            answer,
+            outbox_id=draft_record["id"] if draft_record else None,
+        )
+        focused_reply["content"] = answer[:12000]
+        if links:
+            focused_reply["mail_sources"] = links
+        if steps:
+            focused_reply["steps"] = steps
+        for entry in (user, focused_reply):
+            entry["mail_scope"] = selection_request.scope
+            entry["project_query"] = True
+            state["messages"].append(entry)
+        self._save_state(state)
+        return {
+            "messages": self.history(),
+            "view": state["last_view"],
+            "job": None,
+            "frontdesk": "selected_mail",
+            "outbox": draft_record,
+        }
+
     async def send(
         self,
         message: str,
@@ -263,55 +319,9 @@ class ScreeningChat:
                     "view": state.get("last_view") or "outbox",
                 }
             if selection_request:
-                # Explicit source focus takes precedence over old jobs, drafts and project references.
-                self.progress = dict(id=selection_request.request_id, key=state["_key"])
-                self.review_task = asyncio.create_task(
-                    review_selection(self, selection_request, message, state)
+                return await self._review_selected(
+                    state, selection_request, message, context
                 )
-                try:
-                    answer, draft_record, links = await self.review_task
-                    steps = self.progress.get("steps", [])
-                except asyncio.CancelledError:
-                    if not self.progress.get("cancelled"):
-                        raise
-                    return {
-                        "messages": self.history(),
-                        "frontdesk": "cancelled",
-                        "job": None,
-                    }
-                finally:
-                    self.review_task = None
-                    self.progress = {}
-                state["last_view"] = (
-                    "outbox"
-                    if draft_record
-                    else (context or {}).get("view") or "mailbox"
-                )
-                if draft_record:
-                    state["last_outbox_id"] = draft_record["id"]
-                user = self._new_message("user", message)
-                focused_reply = self._new_message(
-                    "assistant",
-                    answer,
-                    outbox_id=draft_record["id"] if draft_record else None,
-                )
-                focused_reply["content"] = answer[:12000]
-                if links:
-                    focused_reply["mail_sources"] = links
-                if steps:
-                    focused_reply["steps"] = steps
-                for entry in (user, focused_reply):
-                    entry["mail_scope"] = selection_request.scope
-                    entry["project_query"] = True
-                    state["messages"].append(entry)
-                self._save_state(state)
-                return {
-                    "messages": self.history(),
-                    "view": state["last_view"],
-                    "job": None,
-                    "frontdesk": "selected_mail",
-                    "outbox": draft_record,
-                }
             route = None
             if (context or {}).get("scope") and (
                 not self.personal
@@ -326,12 +336,19 @@ class ScreeningChat:
                 from local_host.frontdesk import decide, explain
 
                 session = self.personal.state()
+                visible = self.model_history(
+                    state["messages"][-12:],
+                    session.get("recall_after", ""),
+                )
                 history = [
-                    {"role": m["role"], "text": m["content"][:900]}
-                    for m in self.model_history(
-                        state["messages"][-12:], session.get("recall_after", "")
-                    )
+                    {"role": m["role"], "text": m["content"][:900]} for m in visible
                 ]
+                previous_sources = (
+                    visible[-1].get("mail_sources", [])
+                    if visible and visible[-1]["role"] == "assistant"
+                    else []
+                )
+
                 groups = self.personal.groups()
                 brief = dict(
                     today=now().date().isoformat(),
@@ -386,14 +403,44 @@ class ScreeningChat:
                         summary=org["summary"],
                         items=[(m["group"], m["summary"]) for m in org["items"][:18]],
                     )
+                workspace = None
+                if not selected and visible and visible[-1].get("mail_scope"):
+                    from local_host.selected_mail import _conversation
+
+                    brief["last_selection"] = _conversation(
+                        self,
+                        visible,
+                        visible[-1]["mail_scope"],
+                        session.get("recall_after", ""),
+                    )
+                if not selected and not any(
+                    (context or {}).get(k)
+                    for k in ("organize_id", "job_id", "outbox_id", "mode")
+                ):
+                    from local_host.workspace_assist import ReadSession
+
+                    workspace = ReadSession(self, state, session, previous_sources)
+                    if previous_sources:
+                        brief["previous_sources"] = [
+                            dict(number=s.get("number"), subject=s.get("subject"))
+                            for s in previous_sources
+                        ]
                 route, answer = await decide(
-                    self.service.model_settings("chat"), message, brief
+                    self.service.model_settings("chat"),
+                    message,
+                    brief,
+                    workspace=workspace,
                 )
                 if (
                     state["_key"] != self.conversations.key()
                     or session["version"] != self.personal.state()["version"]
                 ):
                     raise ScreeningChatError("chat_thread_changed")
+
+                if workspace and workspace.selection and route == "review_found":
+                    return await self._review_selected(
+                        state, workspace.selection, message, context, workspace.goals
+                    )
 
                 def respond(content, view=None):
                     state["last_view"] = (
@@ -405,6 +452,13 @@ class ScreeningChat:
                     for role, text in (("user", message), ("assistant", content)):
                         entry = self._new_message(role, text)
                         entry["project_query"] = True
+                        if (
+                            role == "assistant"
+                            and workspace
+                            and route in ("answer", "clarify", "memory")
+                            and workspace.port.links
+                        ):
+                            entry["mail_sources"] = workspace.port.links
                         state["messages"].append(entry)
                     self._trim_history(state)
                     self._save_state(state)
@@ -455,9 +509,25 @@ class ScreeningChat:
                 if route == "followup":
                     return respond("请先选择要核对的项目、待办或原件。")
                 if route == "memory":
-                    return respond(
-                        await self.personal.remember(message, history), "assistant"
-                    )
+                    receipt = await self.personal.remember(message, history)
+                    if workspace and workspace.lookup:
+                        if (
+                            state["_key"] != self.conversations.key()
+                            or workspace.account != self.service.store.config("account")
+                        ):
+                            raise ScreeningChatError("chat_thread_changed")
+                        lookup = workspace.lookup
+                        workspace = ReadSession(
+                            self, state, self.personal.state(), [], read_only=True
+                        )
+                        _, report = await decide(
+                            workspace.settings,
+                            message,
+                            {"today": brief["today"], "question_to_verify": lookup},
+                            workspace=workspace,
+                        )
+                        receipt += "\n\n" + report
+                    return respond(receipt, "assistant")
                 if route in ("refresh_roles", "learn_style"):
                     learning: Literal["style", "analyze"] = (
                         "style" if route == "learn_style" else "analyze"
@@ -1018,10 +1088,10 @@ class ScreeningChat:
                     record["outbox_id"] = item["outbox_id"]
                 if isinstance(item.get("organize_id"), str) and item["organize_id"]:
                     record["organize_id"] = item["organize_id"]
+                if item.get("mail_sources"):
+                    record["mail_sources"] = item["mail_sources"]
                 if item.get("mail_scope"):
                     record["mail_scope"] = item["mail_scope"]
-                    if item.get("mail_sources"):
-                        record["mail_sources"] = item["mail_sources"]
                     if item.get("steps"):
                         record["steps"] = item["steps"]
                         if item.get("resolution"):

@@ -1,0 +1,234 @@
+"""Drive the pinned SDK against a synthetic local index, with no provider I/O."""
+
+from dataclasses import replace
+import json
+import re
+from unittest.mock import AsyncMock
+
+import pytest
+
+from local_host.ai import _ModelReply
+from local_host.mail_chat import WorkspaceMailChat
+from local_host.mail_index import mail_key
+from local_host.mail_outbox import MailOutbox
+from local_host.personal import Personal
+from local_host.project_inbox import ProjectInbox
+from local_host.screening_chat import ScreeningChat
+from local_host.screening_mail import _parsed_cache_key
+from local_host.screening_store import cache_identity
+from local_host import selected_mail
+from test_screening_mail import screening, settings  # noqa: F401
+
+pytest.importorskip("agentctl")
+from local_host import frontdesk  # noqa: E402
+
+pytestmark = pytest.mark.asyncio
+
+
+def delegate(tool, **args):
+    return dict(
+        mode="delegate",
+        message="请核对",
+        requirement_brief={"user_goal": "核对验收"},
+        proposed_invocations=[dict(capability_id="mailhub." + tool, arguments=args)],
+    )
+
+
+def answer(text):
+    ids = list(dict.fromkeys(re.findall(r"fdread_[a-f0-9]{64}", text)))
+    assert ids and "17号" in text
+    return dict(
+        mode="answer",
+        message="请于17号确认。[1]",
+        response_basis=dict(kind="observations", observation_ids=ids),
+    )
+
+
+@pytest.fixture
+def desk(screening, monkeypatch):  # noqa: F811
+    screening.settings = replace(
+        screening.settings, ai_gateway_url="https://test.example/v1"
+    )
+    projects = ProjectInbox(screening)
+    outbox = MailOutbox(screening)
+    chat = ScreeningChat(
+        screening,
+        WorkspaceMailChat(screening, outbox),
+        projects=projects,
+        personal=Personal(screening, projects.tracker),
+    )
+    account = screening.store.config("account")
+    ref = ("INBOX", "23", 1)
+    key = mail_key(account, ref)
+    chat.mailbox.account = account
+    chat.mailbox.rows = [
+        dict(id=key, subject="验收", date="2026-12-16", address="example@example.test")
+    ]
+    chat.mailbox.sources = {key: ref}
+    screening.store.cache(
+        _parsed_cache_key(cache_identity(account), *ref),
+        dict(subject="验收", body_text="请于17号确认", issues=[], attachments=[]),
+    )
+    monkeypatch.setattr(
+        chat.mailbox,
+        "original",
+        AsyncMock(
+            return_value=b"From: user@example.test\r\nSubject: Test\r\n\r\nPlease check."
+        ),
+    )
+    commands = []
+
+    async def gateway(**kwargs):
+        command = commands.pop(0)
+        return _ModelReply(
+            json.dumps(
+                command(kwargs["user_prompt"]) if callable(command) else command
+            ),
+            "stop",
+        )
+
+    monkeypatch.setattr(frontdesk, "_request_chat_model", gateway)
+    return chat, commands, key
+
+
+async def test_search_and_status_with_evidence_then_resume(desk, monkeypatch):
+    chat, commands, key = desk
+
+    def status(text):
+        assert "17号" in text and key not in text
+        return delegate("outbox", query="验收")
+
+    commands.extend([delegate("search", query="验收"), status, answer])
+    reply = await chat.send("帮我查验收和发件记录")
+    assert reply["frontdesk"] == "answer"
+    assert chat.history()[-1]["mail_sources"] == [
+        dict(id=key, origin="mailbox", number=1, subject="验收")
+    ]
+    assert not chat.mailbox.original.called
+
+    def resume(text):
+        assert "previous_sources" in text and key not in text
+        return delegate("mail_plan", numbers=[1], objectives=["task"])
+
+    commands.extend([resume, delegate("mail_plan", objectives=["task"])])
+
+    async def model(*args, **kwargs):
+        return dict(
+            answer="建议核对",
+            steps=[
+                dict(
+                    kind="task", number=1, quote="17号", project="验收", text="跟进验收"
+                )
+            ],
+        )
+
+    monkeypatch.setattr(selected_mail, "call_structured_model", model)
+    reply = await chat.send("按第一封建待办")
+    chat.mailbox.original.assert_awaited_once_with(key)
+    assert reply["messages"][-1]["steps"][0]["kind"] == "task"
+    assert not chat.projects.tracker.current()[1] and not commands
+
+
+@pytest.mark.parametrize("follow", ["memory", "mail", "mail_plan"])
+async def test_evidence_does_not_authorize_changes(desk, follow):
+    chat, commands, _ = desk
+    commands.extend(
+        [
+            delegate("search", query="验收"),
+            delegate(follow, numbers=[1], objectives=["reply"]),
+        ]
+    )
+    reply = await chat.send("查一下验收，不要操作")
+    assert reply["frontdesk"] in ("blocked", "clarify")
+    assert not chat.mailbox.original.called and not chat.mail.outbox.list()
+    assert not chat.personal.state()["items"]
+
+
+async def test_repeated_lookup_repairs_once_without_reread(desk, monkeypatch):
+    chat, commands, _ = desk
+    call = delegate("search", query="验收")
+    commands.extend([call, call, answer])
+    original = chat.service.store.cached
+    calls = []
+
+    def cached(k):
+        calls.append(k)
+        return original(k)
+
+    monkeypatch.setattr(chat.service.store, "cached", cached)
+    reply = await chat.send("查验收")
+    assert len(calls) == 1 and reply["frontdesk"] == "answer"
+
+
+async def test_malformed_mode_is_replanned_before_execution(desk):
+    chat, commands, _ = desk
+    commands.extend(
+        [
+            {**delegate("mail"), "mode": "delegation"},
+            delegate("search", query="验收"),
+            answer,
+        ]
+    )
+    reply = await chat.send("查验收")
+    assert reply["frontdesk"] == "answer" and not chat.mail.outbox.list()
+
+
+async def test_original_goals_checked_independently(desk):
+    chat, commands, _ = desk
+    commands.extend(
+        [
+            delegate("search", query="验收", objectives=["task"]),
+            delegate("mail_plan", numbers=[1]),
+            delegate("mail", objectives=["forward"]),
+        ]
+    )
+    reply = await chat.send("查验收并加一项待办")
+    assert "不一致" in reply["messages"][-1]["content"]
+    assert not chat.mailbox.original.called and not chat.mail.outbox.list()
+
+
+async def test_invalid_answer_basis_is_never_published(desk):
+    chat, commands, _ = desk
+    invalid = dict(
+        mode="answer",
+        message="已查到不可靠的内容",
+        response_basis=dict(kind="observations", observation_ids=["unknown"]),
+    )
+    commands.extend([delegate("search", query="验收"), invalid, invalid])
+    reply = await chat.send("查验收")
+    assert reply["frontdesk"] == "blocked" and "不可靠" not in str(chat.history())
+
+
+async def test_memory_and_read_separate_their_inputs_and_receipts(desk, monkeypatch):
+    chat, commands, key = desk
+    remember = AsyncMock(return_value="已记录偏好。")
+    monkeypatch.setattr(chat.personal, "remember", remember)
+
+    def query(text):
+        assert "mailhub.memory" not in text and "mailhub.mail" not in text
+        return delegate("search", query="验收")
+
+    commands.extend([delegate("memory", lookup="查验收邮件"), query, answer])
+    reply = await chat.send("记住我偏好简短回复，再查验收邮件。")
+    remember.assert_awaited_once()
+    response = reply["messages"][-1]
+    assert "已记录偏好" in response["content"] and "17号" in response["content"]
+    assert response["mail_sources"][0]["id"] == key
+
+
+async def test_account_switch_invalidates_the_pending_read(desk):
+    from local_host.resume_screening import ScreeningError
+
+    chat, commands, _ = desk
+
+    def query(text):
+        store = chat.service.store
+        store.set_config(
+            "account", {**store.config("account"), "credential_ref": "changed"}
+        )
+        return delegate("search", query="验收")
+
+    commands.append(query)
+    with pytest.raises(ScreeningError, match="mail_selection_changed"):
+        await chat.send("查验收")
+    assert not chat.mailbox.original.called and not chat.history()
