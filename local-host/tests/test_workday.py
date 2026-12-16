@@ -35,7 +35,15 @@ async def test_delivery_is_opt_in_count_only_once(monkeypatch):
                     dismissed=False,
                     high=True,
                     overdue=False,
-                )
+                ),
+                dict(
+                    task="local",
+                    kind="review",
+                    due=None,
+                    dismissed=False,
+                    high=True,
+                    overdue=False,
+                ),
             ]
         ),
         store=SimpleNamespace(config=storage.get, set_config=storage.__setitem__),
@@ -48,6 +56,10 @@ async def test_delivery_is_opt_in_count_only_once(monkeypatch):
     await auto.notify(p, stamp)
     assert len(requests) == 1 and "secret" not in str(requests)
     assert storage["A/notification"]["result"] == "机器人已接收"
+    assert storage["A/notification"]["seen"] == {"t": 1}
+    settings.update(delivery="both")
+    await auto.notify(p, stamp)
+    assert len(requests) == 1
 
 
 @pytest.mark.asyncio

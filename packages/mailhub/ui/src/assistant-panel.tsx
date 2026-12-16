@@ -45,7 +45,8 @@ interface Reminder {
   overdue?: boolean;
   id: string;
   project: string;
-  due: string;
+  kind?: "deadline" | "review";
+  due: string | null;
   text: string;
   role: string;
   estimated: boolean;
@@ -589,7 +590,8 @@ export function AssistantPanel({
                 工作台显示提醒（关闭后同时暂停第三方推送）
               </label>
               <p>
-                显示已逾期及未来三天的项目待办，优先列出你关注或负责的项目。导入日历后，按北京时间当天 9
+                显示已逾期及未来三天内到期的待办，优先列出你关注或负责的项目。未排期的高优先级待办仅在工作台提示复核，不推送给第三方。
+                有日期的待办可导入日历，按北京时间当天 9
                 点安排，若已过提醒时间则安排在半小时后，提前 15 分钟提醒。
               </p>
             </div>
@@ -633,8 +635,7 @@ export function AssistantPanel({
                   <strong>{r.project}</strong>
                   {r.high && <span className="pending">高优先级</span>}
                   <span className={r.overdue && !r.dismissed ? "pending" : ""}>
-                    {r.estimated ? "预估 " : "到期 "}
-                    {r.due}
+                    {r.due ? (r.estimated ? "预估 " : "到期 ") + r.due : "未排期 · 建议复核"}
                     {r.overdue && " · 已逾期"}
                     {" · " + reminderStatus(r)}
                     {r.dismissed && r.snooze && " · " + r.snooze.slice(5,16).replace("T"," ")}
@@ -654,16 +655,16 @@ export function AssistantPanel({
                   </>}
                   {!r.dismissed && <button onClick={() => run("snooze", { id: r.id }, "已延后两小时")}>两小时后提醒</button>}
                   {r.source && <button onClick={() => open(r.source)}>查看原件 ↗</button>}
-                  <a href={calendar(r)} download={"MailHub-" + r.due + ".ics"}>
+                  {r.due && <a href={calendar(r)} download={"MailHub-" + r.due + ".ics"}>
                     导入日历
-                  </a>
+                  </a>}
                   <button onClick={() => run(r.dismissed ? "restore" : "dismiss", { id: r.id })}>
                     {r.dismissed ? "恢复" : "忽略本次"}
                   </button>
                 </div>
               </article>
             ))}
-            {!d.reminders.length && <p>近期没有到期待办。</p>}
+            {!d.reminders.length && <p>暂无近期到期或需要复核的待办。</p>}
             {!!d.reminders.length && !visibleReminders.length && <p>没有符合条件的提醒。</p>}
           </>
         )}

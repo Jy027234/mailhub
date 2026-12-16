@@ -62,7 +62,7 @@ async def notify(person, now):
     legacy = incremental and "seen" not in previous
     batch = {}
     for item in person.dashboard()["reminders"]:
-        if item["dismissed"]:
+        if item["dismissed"] or item.get("kind") == "review":
             continue
         task = item["task"]
         level = 2 if item["overdue"] else int(item["high"])

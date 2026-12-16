@@ -113,6 +113,37 @@ async def test_explicit_reminder_preferences_and_escalation_signals(
     assert not d.dashboard()["reminders"]
 
 
+async def test_unscheduled_priority_review_is_distinct_from_a_deadline(screening):
+    from local_host.workday import version
+
+    d = desk_for(screening)
+    tasks = d.groups()[0]["tasks"]
+    item = tasks[0]
+    item.update(due=None, estimated=False)
+    assert not d.dashboard()["reminders"]
+    tasks.append(dict(item, id="scheduled", due=personal.now().date().isoformat()))
+    state = d.state()
+    state["brief"] = dict(
+        tag=version(d, d.groups()), order=[dict(id="t1", level="high")]
+    )
+    d.save(d.key(), state)
+    dated, review = d.dashboard()["reminders"]
+    assert dated["kind"] == "deadline"
+    assert review["kind"] == "review" and review["high"] and review["source"] == "s1"
+    assert review["due"] is None and not review["overdue"] and not review["estimated"]
+    assert (await d.change(action(d, "lower", id="t1")))["reminders"] == [dated]
+    await d.change(action(d, "pin", id="t1"))
+    later = await d.change(action(d, "snooze", id=review["id"]))
+    assert later["reminders"][1]["snooze"] and later["reminders"][1]["dismissed"]
+    ignored = await d.change(action(d, "dismiss", id=review["id"]))
+    assert ignored["reminders"][1]["dismissed"] and not item["done"]
+    item["due"] = "2020-01-01"
+    first = d.dashboard()["reminders"][0]
+    assert first["id"] != review["id"] and first["overdue"] and not first["dismissed"]
+    item.update(due=None, done=True)
+    assert d.dashboard()["reminders"] == [dated]
+
+
 async def test_frontdesk_remembers_with_consent_and_applies_correction(
     screening, monkeypatch
 ):

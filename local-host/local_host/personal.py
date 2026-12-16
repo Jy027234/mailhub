@@ -436,24 +436,26 @@ class Personal:
                 )
             )
             for t in g["tasks"]:
-                if (
-                    t["done"]
-                    or not t["due"]
-                    or t["due"] > (today + timedelta(days=3)).isoformat()
-                ):
+                due = t["due"]
+                if t["done"] or (due and due > (today + timedelta(days=3)).isoformat()):
                     continue
-                if (
-                    g["id"] in risk_projects
-                    and levels.get(t["id"]) == "normal"
-                    and state.get("marks", {}).get(t["id"]) != "pin"
-                ):
-                    continue
-                uid = cache_key(g["id"], t["id"], t["due"], t["text"])[:24]
                 mark = (
                     state.get("marks", {}).get(t["id"])
                     if not state["temporary"]
                     else None
                 )
+                high = mark == "pin" or (
+                    mark != "lower" and levels.get(t["id"]) == "high"
+                )
+                if not due and not high:
+                    continue
+                if (
+                    g["id"] in risk_projects
+                    and levels.get(t["id"]) == "normal"
+                    and mark != "pin"
+                ):
+                    continue
+                uid = cache_key(g["id"], t["id"], due, t["text"])[:24]
                 snooze = state.get("snoozed", {}).get(uid, "")
                 if snooze <= current.isoformat():
                     snooze = ""
@@ -462,14 +464,16 @@ class Personal:
                         id=uid,
                         project=g["name"],
                         text=t["text"],
-                        due=t["due"],
-                        estimated=t["estimated"],
+                        kind="deadline" if due else "review",
+                        due=due,
+                        estimated=bool(due) and t["estimated"],
                         source=t["source"],
                         task=t["id"],
                         group=g["id"],
-                        high=mark == "pin"
-                        or (mark != "lower" and levels.get(t["id"]) == "high"),
-                        overdue=not t["estimated"] and t["due"] < today.isoformat(),
+                        high=high,
+                        overdue=bool(due)
+                        and not t["estimated"]
+                        and due < today.isoformat(),
                         snooze=snooze,
                         dismissed=uid in state["dismissed"] or bool(snooze),
                         role=" · ".join(
@@ -478,7 +482,9 @@ class Personal:
                         ),
                     )
                 )
-        reminders.sort(key=lambda r: (r["dismissed"], not r["role"], r["due"]))
+        reminders.sort(
+            key=lambda r: (r["dismissed"], not r["role"], not r["due"], r["due"])
+        )
         notification = self.store.config(self.key() + "/notification")
         if notification:
             notification = {k: v for k, v in notification.items() if k != "seen"}

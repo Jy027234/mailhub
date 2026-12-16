@@ -62,6 +62,26 @@ it("requires opt-in for additional alerts and distinguishes postponed, handled a
   expect(ics).toContain("TRIGGER:-PT15M");
 });
 
+it("shows unscheduled priority reviews without a deadline or calendar export", () => {
+  const { open, change } = panel([], {
+    reminders: [{
+      id: "review1", kind: "review", task: "task", group: "alpha", source: "mail", role: "",
+      project: "项目甲", text: "核对报价", high: true, due: null, estimated: false, dismissed: false,
+    }],
+  });
+  fireEvent.click(screen.getByRole("button", { name: "提醒 1" }));
+  const row = within(screen.getByRole("article"));
+  expect(row.getByText("未排期 · 建议复核 · 待处理")).toBeTruthy();
+  expect(row.queryByText(/到期|逾期|预估/)).toBeNull();
+  expect(row.queryByRole("link", { name: "导入日历" })).toBeNull();
+  fireEvent.click(row.getByText(/查看原件/));
+  expect(open).toHaveBeenCalledWith("mail");
+  fireEvent.click(row.getByText("两小时后提醒"));
+  expect(change).toHaveBeenCalledWith("snooze", { id: "review1" });
+  fireEvent.click(row.getByText("忽略本次"));
+  expect(change).toHaveBeenCalledWith("dismiss", { id: "review1" });
+});
+
 it("shows a usable summary, opens its source and lets the user correct it", () => {
   const { open, change } = panel([
     learned,
