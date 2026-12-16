@@ -20,6 +20,42 @@ from test_screening_mail import screening, settings  # noqa: F401
 FIRST, SECOND = "a" * 64, "b" * 64
 
 
+def test_organizer_preserves_attachment_name_and_matching_excerpt():
+    from local_host.organizer import excerpt
+
+    parsed = dict(
+        subject="Example", body_text="Please review", issues=[], attachments=[]
+    )
+    for name, text in [("PO-8848.pdf", "ok"), ("orders.pdf", "a" * 451 + " PO-8848")]:
+        parsed["attachments"] = [dict(name=name, text=text, status="extracted")]
+        row, partial = excerpt(parsed, "demo", "整理有关 po-8848 的邮件")
+        assert "PO-8848" in row["attachment"] and len(row["attachment"]) <= 450
+        assert partial == (len(text) > 450)
+    parsed["attachments"] = [
+        dict(name="安全码 123456.txt", text="ok", status="extracted")
+    ]
+    assert excerpt(parsed, "demo", "查附件") is None
+
+
+@pytest.mark.parametrize(
+    "label", ["安全码", "security code", "一次性口令", "授权码", "one-time passcode"]
+)
+def test_secret_exclusion_in_selected_mail_and_organization(label):
+    from local_host.organizer import excerpt
+
+    secret = f"{label} 123456"
+    parsed = dict(subject="Example", body_text=secret, issues=[], attachments=[])
+    assert excerpt(parsed, "demo") is None
+    assert not selected_mail._evidence(1, b"", "", False, parsed)
+    parsed.update(
+        body_text="ordinary text",
+        attachments=[dict(name="test.txt", text=secret, status="extracted")],
+    )
+    row = selected_mail._evidence(1, b"", "", False, parsed)
+    assert row["partial"] and "123456" not in str(row)
+    assert excerpt(parsed, "demo") is None
+
+
 @pytest.mark.parametrize("with_assistant", [False, True])
 async def test_same_mail_respects_memory_boundaries(
     screening,  # noqa: F811

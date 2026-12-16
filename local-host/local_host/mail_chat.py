@@ -44,19 +44,28 @@ _EDIT = re.compile(
     r"修改|改成|改为|改得|更正式|更简短|简洁|简要|精简|润色|调整|主题|标题|正文|措辞|收件人|收件地址|加一句|补一句|删掉|去掉|增加|删除",
     re.IGNORECASE,
 )
-_RECIPIENT_CHANGE = re.compile(r"收件(?:人|地址).{0,8}(?:改为|改成|换成|设为|调整为)")
+_RECIPIENT_FIELD = re.compile(r"收件(?:人|地址)")
+_RECIPIENT_CHANGE = re.compile(
+    r"^(?:请)?(?:帮我)?(?P<negative>不要|别|不用|无需|不必|请勿|勿)?"
+    r"(?:把|将)?(?:这封)?(?:邮件|草稿)?的?收件(?:人|地址)\s*"
+    r"(?:修改为|改为|改成|换成|设为|调整为)\s*[:：]?\s*"
+)
+_BLIND_COPY = re.compile(
+    r"密送|暗送|(?:秘密|密件|隐秘|隐藏|密|暗)\s*抄送|(?<![a-z0-9_@.+-])bcc(?![a-z0-9_@.+-])",
+    re.IGNORECASE,
+)
 _COPY_REQUEST = re.compile(
-    r"抄送|密送|(?<![a-z0-9_@.+-])b?cc(?=[:：\s给到]|$)",
+    _BLIND_COPY.pattern + r"|抄送|(?<![a-z0-9_@.+-])cc(?=[:：\s给到]|$)",
     re.IGNORECASE,
 )
 
 
+def requests_blind_copy(text: str) -> bool:
+    return bool(_BLIND_COPY.search(text))
+
+
 def contains_blind_address(text: str) -> bool:
-    return "@" in text and bool(
-        re.search(
-            r"密送|密件抄送|暗送|(?<![a-z0-9_@.+-])bcc(?![a-z0-9_@.+-])", text, re.I
-        )
-    )
+    return "@" in text and requests_blind_copy(text)
 
 
 _SUBJECT_QUERY = re.compile(
@@ -269,17 +278,35 @@ class WorkspaceMailChat:
                 "草稿版本无法确认，请刷新右侧邮件记录后重试。", record
             )
 
-        if _RECIPIENT_CHANGE.search(message):
-            recipients = self._recipient_addresses(message)
-            if not recipients:
+        recipients = self._record_recipients(record)
+        subject = self._record_text(record, "subject")
+        body_text = self._record_text(record, "body_text")
+        content_request = message
+        recipient_edit = _RECIPIENT_FIELD.search(message)
+        if recipient_edit:
+            change = self._parse_recipient_change(message)
+            if change is None:
                 return self._response(
-                    "请在本条消息中明确写出新的收件邮箱地址。", record
+                    "无法确认收件人修改要求，草稿没有更改。请用“把收件人改为 邮箱地址”开头，或单独说明正文修改要求。",
+                    record,
                 )
-            subject = self._record_text(record, "subject")
-            body_text = self._record_text(record, "body_text")
-        else:
+            addresses, content_request = change
+            if addresses:
+                recipients = addresses
+            elif not content_request:
+                return self._response("已保留原收件人，草稿没有更改。", record)
+            # The chat route can include this same instruction in recent history.
+            history = [
+                item
+                for item in history[-_MODEL_HISTORY_MESSAGES:]
+                if isinstance(item, dict) and item.get("content") != message
+            ]
+
+        if content_request:
             output, error = await self._generate(
-                message, history, existing_draft=record
+                content_request,
+                history,
+                existing_draft={**record, "to": recipients},
             )
             if error:
                 return self._model_error(error, record=record)
@@ -287,14 +314,31 @@ class WorkspaceMailChat:
                 return self._response(
                     "请说明希望如何修改这封邮件；草稿尚未更改。", record
                 )
-            recipients = self._record_recipients(record)
             if not self._model_recipients_are_grounded(output, recipients):
                 return self._response(
                     "模型给出的收件地址无法从本条消息或当前草稿确认；草稿没有更改。",
                     record,
                 )
-            subject = output["subject"].strip()
-            body_text = output["body_text"].strip()
+            new_subject = output["subject"].strip()
+            new_body = output["body_text"].strip()
+            if recipient_edit:
+                # Do not save an address change when the requested edit was skipped.
+                edit_subject = bool(re.search(r"主题|标题", content_request))
+                edit_body = not edit_subject or bool(
+                    re.search(r"正文|删掉|删除|去掉|加一句|补一句", content_request)
+                )
+                if (
+                    edit_subject and (not new_subject or new_subject == subject.strip())
+                ) or (edit_body and (not new_body or new_body == body_text.strip())):
+                    return self._response(
+                        "未能确认所要求的内容修改，收件人和草稿均未更改。", record
+                    )
+                if edit_subject:
+                    subject = new_subject
+                if edit_body:
+                    body_text = new_body
+            else:
+                subject, body_text = new_subject, new_body
 
         try:
             updated = self.outbox.update(
@@ -302,7 +346,44 @@ class WorkspaceMailChat:
             )
         except Exception as exc:
             return self._error(exc, record=record)
-        return self._draft_response("草稿已修改", updated)
+        title = "草稿已修改"
+        if recipients != self._record_recipients(record):
+            title = (
+                "草稿的收件人和内容已修改" if content_request else "草稿的收件人已修改"
+            )
+        return self._draft_response(title, updated)
+
+    @classmethod
+    def _parse_recipient_change(cls, message: str) -> tuple[list[str], str] | None:
+        """Only an explicit leading instruction can replace the draft envelope."""
+        change = _RECIPIENT_CHANGE.match(message)
+        if not change or not _EMAIL.match(message, change.end()):
+            return None
+        addresses = cls._recipient_addresses(message)
+        if not addresses:
+            return None
+        tail = message[list(_EMAIL.finditer(message))[-1].end() :]
+        if tail and not re.match(r"[\s,，。;；！!]|并|然后|同时|再", tail):
+            return None
+        content = tail.lstrip(" \t\r\n,，。;；！!")
+        if content:
+            content = re.sub(r"^(?:并且|并|然后|同时|再)\s*", "", content)
+            if _SEND_EXISTING.fullmatch(content):
+                content = ""
+            else:
+                # Unclear continuations (questions, conditions or corrections)
+                # must not turn an address mention into a partial edit.
+                clause = re.sub(r"^请?(?:帮我)?(?:只|再)?", "", content)
+                if (
+                    _RECIPIENT_FIELD.search(content)
+                    or not _EDIT.search(clause)
+                    or not (
+                        _EDIT.match(clause)
+                        or clause.startswith(("把", "将", "在", "从"))
+                    )
+                ):
+                    return None
+        return ([] if change["negative"] else addresses), content
 
     def _draft_response(self, title: str, record: dict[str, Any]) -> dict[str, Any]:
         if not record.get("to"):
@@ -700,7 +781,7 @@ class WorkspaceMailChat:
                 between = message[matches[index - 1].end() : match.start()]
                 if not re.fullmatch(r"(?:[\s,，、;；]|和|及|以及)+", between):
                     return []
-            address = match.group(0).strip(".,;:!?")
+            address = match.group(0)
             local, _, domain = address.partition("@")
             if (
                 not local

@@ -604,6 +604,9 @@ class ProjectTracker:
                         item.update(done=done)
                         item.pop("closed_by", None)
                         item.pop("completion", None)
+                        if not done:
+                            # A backfill predating this manual reopen cannot close it.
+                            item["reopened_at"] = now()
                     self.data.set_config(discovery_key(account), state)
                     return
         raise ProjectError("project_task_not_found", 404)

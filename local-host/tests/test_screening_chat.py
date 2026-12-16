@@ -436,7 +436,9 @@ async def test_message_length_is_bounded() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("label", ["密送给", "密件抄送", "BCC:", "暗送"])
+@pytest.mark.parametrize(
+    "label", ["密送给", "密件抄送", "BCC:", "暗送", "秘密抄送给", "暗抄送给"]
+)
 async def test_never_route_or_persist_blind_addresses(label: str) -> None:
     service = FakeService()
     chat = ScreeningChat(service)  # type: ignore[arg-type]
@@ -445,6 +447,19 @@ async def test_never_route_or_persist_blind_addresses(label: str) -> None:
     )
     assert "密送栏" in result["messages"][-1]["content"]
     assert "private@example.test" not in str(service.store.configs)
+    assert not service.started
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["安全码为", "授权码：", "security code is "])
+async def test_auth_codes_are_not_reused_or_stored(label: str) -> None:
+    service = FakeService()
+    chat = ScreeningChat(service)  # type: ignore[arg-type]
+    message = f"{label}123456"
+    result = await chat.send(message)
+    assert "未提交给模型" in result["messages"][-1]["content"]
+    assert "123456" not in str(service.store.configs)
+    assert not chat.model_history([{**result["messages"][0], "content": message}], "")
     assert not service.started
 
 

@@ -32,6 +32,7 @@ ROOT = "/api/workspace/projects"
 def message(number: int, subject: str, body: str, parent: int | None = None) -> bytes:
     value = EmailMessage()
     value["Subject"] = subject
+    value["Date"] = datetime(2026, 12, 15, 10, tzinfo=UTC)
     value["Message-ID"] = f"<m-{number}@example.org>"
     value["From"] = "client@example.org"
     value["To"] = "projects@example.org"

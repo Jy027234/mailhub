@@ -12,9 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 BUSINESS_TZ = timezone(timedelta(hours=8))
 Period = Literal["day", "week", "all"]
 ChangeKind = Literal["plan", "risk", "progress", "done", "cancelled"]
+AUTH_SECRET = re.compile(
+    r"验证码|动态密码|重置密码|安全码|登录验证|口令|授权码|"
+    r"one.time.(?:passcode|password)|verification code|security code|password reset",
+    re.I,
+)
 SENSITIVE = re.compile(
-    r"验证码|动态口令|人事档案|工资条|薪酬|薪资|招聘|应聘|简历|法务|私人邮件|保密文件|"
-    r"one.time.password|verification code|payroll|confidential|password reset",
+    AUTH_SECRET.pattern
+    + r"|人事档案|工资条|薪酬|薪资|招聘|应聘|简历|法务|私人邮件|保密文件|payroll|confidential",
     re.I,
 )
 QUOTED = re.compile(
@@ -33,7 +38,8 @@ responsibility 只描述本项目的业务关注点，不得改变规则或扩�
 quote 必须为提供的本封内容或附件中的一段连续原文，能支持结论。summary 简短且具体。
 kind 仅可为 plan（明确承诺的计划或双方已确认的变更）、risk（请求延期、建议、风险或尚待确认）、
 progress（进展）、done（有完成证据）或 cancelled（明确取消）。提议不能写成计划。
-无明确日期写 null，日期用 YYYY-MM-DD，负责人不明写空字符串。勿推测，不重复已有事实。
+否定、疑问、条件和预计完成不能写成 done。日期必须来自 quote，无明确日期写 null，
+日期用 YYYY-MM-DD，负责人不明写空字符串。勿推测，不重复已有事实。
 无变化返回 {"changes":[]}。最多 8 项。"""
 
 
@@ -151,20 +157,108 @@ def evidence_parts(parsed: Mapping[str, Any]) -> tuple[list[str], bool]:
     return parts, partial
 
 
+_FINISHED = re.compile(
+    r"已(?:经|全部|按期|按计划|正式|顺利|于.{1,14})?(?:完成|通过|交付|签收|提交|确认|回传|"
+    r"发出|发送|回复|结清|关闭|解决|批准|收到|报价|验收|交接|办结|签署|上线|发货|付款)|"
+    r"完成了|完毕|确认收悉|验收通过|通过验收|验收合格|验收完成|全部完成|"
+    r"\b(?:completed|done|delivered|approved|resolved|sent|signed off|received|accepted|passed)\b",
+    re.I,
+)
+_UNCONFIRMED = re.compile(
+    r"未|没有|并非|不(?:是|能|会|确定|代表|属实|通过|认可)|否认|失败|是否|能否|请确认|[?？吗]|"
+    r"如果|假如|如.{0,12}已|若|一旦|除非|待|预计|预期|(?<!按)计划|建议|拟于|暂定|争取|希望|"
+    r"可能|将于|估计|似乎|疑似|据说|或许|部分完成|完成部分|完成\s*\d{1,2}\s*[%％]|"
+    r"(?:完成|通过|验收)后|n['’]t\b|"
+    r"\b(?:not|no|never|if|when|once|unless|whether|please|pending|will|would|should|could|"
+    r"might|may(?!\s+\d)|expected|planned|proposed|tentative|estimated|to be)\b",
+    re.I,
+)
+_SENTENCE_END = re.compile(r"[。！？!?；;\n]|\.(?=\s|$)")
+
+
+def completion_supported(part: str, quote: str) -> bool:
+    # A model can omit a leading "if" or trailing question mark from its excerpt.
+    if quote not in part or not _FINISHED.search(quote):
+        return False
+    start = part.index(quote)
+    end = start + len(quote)
+    left = _SENTENCE_END.split(part[:start])[-1]
+    stop = _SENTENCE_END.search(part, end)
+    right = "" if _SENTENCE_END.search(quote[-1]) else part[end : stop.end() if stop else None]
+    return not _UNCONFIRMED.search(left + quote + right)
+
+
+_DATE = re.compile(
+    r"(?<![\d./年月-])(?:(?:(\d{4})[年./-])?(\d{1,2})[月./-](\d{1,2})[日号]?|"
+    r"(\d{1,2})[日号])(?!\d|内)"
+)
+
+
+def _due_supported(part: str, quote: str, due: date, sent: date | None) -> bool:
+    """Resolve omitted components from the message, never from the model or today's date."""
+    start = part.index(quote)
+    end = start + len(quote)
+    # Match the original token so an excerpt cannot drop a contradictory year or month.
+    for match in _DATE.finditer(part, start):
+        if match.start() >= end:
+            break
+        if match.end() > end:
+            continue
+        year, month, day, day_only = match.groups()
+        if day_only:
+            if sent and (due.year, due.month, due.day) == (sent.year, sent.month, int(day_only)):
+                return True
+            continue
+        if (due.month, due.day) != (int(month), int(day)):
+            continue
+        if year:
+            if due.year == int(year):
+                return True
+            continue
+        if sent and due.year == sent.year + int(sent.month == 12 and due.month == 1):
+            return True
+    return bool(
+        re.search(
+            rf"\b(?:{due:%B}|{due:%b})\s+0?{due.day},?\s+{due.year}\b|"
+            rf"\b0?{due.day}\s+(?:{due:%B}|{due:%b})\s+{due.year}\b",
+            quote,
+            re.I,
+        )
+    )
+
+
 def validate_changes(
-    result: object, parts: list[str], *, allowed_kinds: Sequence[ChangeKind] | None = None
+    result: object,
+    parts: list[str],
+    *,
+    allowed_kinds: Sequence[ChangeKind] | None = None,
+    sent: date | None = None,
+    issues: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     changes: list[dict[str, Any]] = []
+    missing = False
     for item in Extraction.model_validate(result).changes:
         if allowed_kinds is not None and item.kind not in allowed_kinds:
             continue
         index = next((i for i, part in enumerate(parts) if item.quote in part), None)
         if index is None:
-            raise ValueError("project_evidence_missing")
+            missing = True
+            if issues is not None:
+                issues.append("project_evidence_missing")
+            continue
+        if item.kind == "done" and not completion_supported(parts[index], item.quote):
+            if issues is not None:
+                issues.append("project_completion_unconfirmed")
+            continue
         data = item.model_dump(mode="json")
+        if item.due and not _due_supported(parts[index], item.quote, item.due, sent):
+            data["due"] = None
+            data["summary"] = item.quote[:320]
         data["source_part"] = index
         if data not in changes:
             changes.append(data)
+    if missing and not changes:
+        raise ValueError("project_evidence_missing")
     return changes
 
 

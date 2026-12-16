@@ -569,7 +569,19 @@ async def test_copy_addresses_require_panel_review_and_are_not_model_input(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["抄送给", "密送给", "密件抄送给", "CC:", "BCC 给"])
+@pytest.mark.parametrize(
+    "role",
+    [
+        "抄送给",
+        "密送给",
+        "密件抄送给",
+        "秘密抄送给",
+        "暗抄送给",
+        "暗送给",
+        "CC:",
+        "BCC 给",
+    ],
+)
 async def test_copy_requests_never_become_public_recipients(role: str) -> None:
     chat, _, outbox = _chat()
     draft = await outbox.draft(to=["to@example.test"], subject="主题", body_text="正文")
@@ -580,6 +592,145 @@ async def test_copy_requests_never_become_public_recipients(role: str) -> None:
     assert result and "右侧" in result["reply"]
     assert result["outbox"] == draft
     assert not outbox.send_calls and not outbox.forward_calls
+
+
+@pytest.mark.parametrize(
+    "role", ["密送给", "密件抄送给", "秘密抄送给", "暗抄送给", "暗送给", "BCC 给"]
+)
+def test_blind_copy_aliases_are_hidden_from_history(role: str) -> None:
+    assert mail_chat_module.contains_blind_address(f"{role} hidden@example.test")
+    assert not mail_chat_module.contains_blind_address("发给 bcc@example.test")
+    assert not mail_chat_module.contains_blind_address("抄送给 visible@example.test")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "expected_to", "content", "expected_body"),
+    [
+        (
+            "不要把收件人改为 b@example.test，只把正文改成价格待定",
+            ["a@example.test"],
+            "只把正文改成价格待定",
+            "价格待定",
+        ),
+        (
+            "把收件人改为 b@example.test，并删掉价格",
+            ["b@example.test"],
+            "删掉价格",
+            "请确认。",
+        ),
+        (
+            "请将收件地址换成 b@example.test、c@example.test并删除价格",
+            ["b@example.test", "c@example.test"],
+            "删除价格",
+            "请确认。",
+        ),
+    ],
+)
+async def test_recipient_and_body_edits_share_one_revision(
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    expected_to: list[str],
+    content: str,
+    expected_body: str,
+) -> None:
+    chat, _, outbox = _chat()
+    draft = await outbox.draft(
+        to=["a@example.test"], subject="原主题", body_text="价格 100 元，请确认。"
+    )
+    payloads: list[dict[str, Any]] = []
+    _install_model(monkeypatch, _output(body_text=expected_body), payloads=payloads)
+    result = await chat.handle(message, _history(message), last_outbox_id=draft["id"])
+    assert result and result["outbox"] == {
+        **draft,
+        "to": expected_to,
+        "body_text": expected_body,
+        "revision": 2,
+    }
+    assert payloads[0]["request"] == content
+    assert payloads[0]["selected_draft"]["to"] == expected_to
+    assert payloads[0]["recent_chat"] == []
+    assert not outbox.send_calls
+
+
+@pytest.mark.asyncio
+async def test_recipient_and_subject_change_preserves_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chat, _, outbox = _chat()
+    draft = await outbox.draft(
+        to=["a@example.test"], subject="原主题", body_text="原正文"
+    )
+    _install_model(monkeypatch, _output(subject="会议安排"))
+    result = await chat.handle(
+        "把收件人改为 b@example.test，主题改为会议安排", [], last_outbox_id=draft["id"]
+    )
+    assert result and result["outbox"] == {
+        **draft,
+        "to": ["b@example.test"],
+        "subject": "会议安排",
+        "revision": 2,
+    }
+    assert "收件人和内容已修改" in result["reply"]
+    assert not outbox.send_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output",
+    [
+        _output(action="clarify"),
+        _output(body_text="价格 100 元，请确认。"),
+        _output(body_text=""),
+        _output(to=["other@example.test"]),
+        MailError("model_gateway_timeout"),
+    ],
+)
+async def test_failed_content_change_does_not_save_new_recipient(
+    monkeypatch: pytest.MonkeyPatch, output: dict[str, Any] | Exception
+) -> None:
+    chat, _, outbox = _chat()
+    draft = await outbox.draft(
+        to=["a@example.test"], subject="原主题", body_text="价格 100 元，请确认。"
+    )
+    _install_model(monkeypatch, output)
+    result = await chat.handle(
+        "把收件人改为 b@example.test，删除价格", [], last_outbox_id=draft["id"]
+    )
+    assert result and result["outbox"] == draft
+    assert outbox.get(draft["id"]) == draft
+    assert not outbox.send_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "不要把收件人改为 b@example.test",
+        "收件人不要改为 b@example.test",
+        "如果同意就把收件人改为 b@example.test",
+        "“把收件人改为 b@example.test”是什么意思？",
+        "把收件人改为 b@example.test 吗？",
+        "把收件人改为 b@example.test，如果需要改正文",
+        "把收件人改为 b@example.test，不对，只改正文",
+        "把收件人改为 b@example.test，并",
+        "把收件人改为 .b@example.test",
+        "把收件人改为 b@example.test 或者 c@example.test",
+        "把收件人改为同事，正文改为 b@example.test",
+        "把收件人改为 b@example.test，收件人改为 c@example.test",
+    ],
+)
+async def test_negated_or_unclear_recipient_change_leaves_draft_intact(
+    monkeypatch: pytest.MonkeyPatch, message: str
+) -> None:
+    chat, _, outbox = _chat()
+    draft = await outbox.draft(to=["a@example.test"], subject="主题", body_text="正文")
+    payloads: list[dict[str, Any]] = []
+    _install_model(monkeypatch, _output(), payloads=payloads)
+    result = await chat.handle(message, [], last_outbox_id=draft["id"])
+    assert result and result["outbox"] == draft
+    assert outbox.get(draft["id"]) == draft
+    assert not outbox.send_calls and not payloads
 
 
 @pytest.mark.asyncio

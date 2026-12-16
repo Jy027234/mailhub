@@ -6,6 +6,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime
 from email.errors import MessageError
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from mailhub.connectors.endpoints import imap_endpoint
@@ -535,7 +536,18 @@ class ProjectInbox:
                     },
                     max_tokens=2400,
                 )
-                changes = validate_changes(answer, parts, allowed_kinds=agent.kinds)
+                sent = None
+                try:
+                    stamp = parsedate_to_datetime(metadata["date"])
+                    if stamp.tzinfo:
+                        sent = stamp.astimezone(BUSINESS_TZ).date()
+                except (ValueError, TypeError, OverflowError):
+                    pass
+                issues: list[str] = []
+                changes = validate_changes(
+                    answer, parts, allowed_kinds=agent.kinds, sent=sent, issues=issues
+                )
+                partial |= bool(issues)
             for change in changes:
                 change["owner"] = change["owner"] or project.owner
             self.store.save(

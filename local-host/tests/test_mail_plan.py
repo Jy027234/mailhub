@@ -198,6 +198,146 @@ async def test_plan_recovers_only_missing_outputs(screening, monkeypatch):  # no
     saved = apply_steps(chat, entry["id"], False)
     assert saved["messages"][-1]["resolution"] == "已应用 2 项、已忽略 1 项"
     assert not projects.tracker.current()[1]["report"]["groups"][0]["tasks"]
+    captured = []
+
+    async def clarify(_settings, question, context, *, objectives):
+        captured.append(context["conversation"])
+        return "clarify", "要继续哪一项？"
+
+    async def unexpected_read(key):
+        pytest.fail("clarification must stop before opening the original")
+
+    monkeypatch.setattr(frontdesk, "decide", clarify)
+    monkeypatch.setattr(chat.mailbox, "original", unexpected_read)
+    for key in (KEY, "2" * 64):
+        follow = await chat.send(
+            "继续", selection_request=MailSelection(origin="mailbox", ids=[key])
+        )
+        assert follow["messages"][-1]["content"] == "要继续哪一项？"
+    assert captured[0][0]["text"].startswith("更新进展")
+    assert [s["outcome"] for s in captured[0][-1]["steps"]] == [
+        "已忽略",
+        "已应用",
+        "已应用",
+    ]
+    assert captured[0][-1]["draft_status"] == "draft"
+    assert captured[1] == [] and len(requests) == 3
+
+
+@pytest.mark.parametrize(
+    "route,goals,question",
+    [
+        ("mail_review", [], "只总结，不要回复或转发"),
+        ("mail", ["reply"], "请起草回复"),
+        ("mail_plan", ["reply"], "起草回复，不要创建待办"),
+        ("mail_plan", ["task"], "为这封邮件加一条待办"),
+    ],
+)
+async def test_selected_mail_rejects_unrequested_outputs(
+    screening,  # noqa: F811
+    monkeypatch,
+    route,
+    goals,
+    question,
+):
+    from dataclasses import replace
+
+    pytest.importorskip("agentctl")
+    from local_host import frontdesk, selected_mail
+    from local_host.personal import Personal
+    from local_host.mail_chat import WorkspaceMailChat
+
+    screening.settings = replace(
+        screening.settings, ai_gateway_url="https://test.example/v1"
+    )
+    projects = ProjectInbox(screening)
+    outbox = MailOutbox(screening)
+    chat = ScreeningChat(
+        screening,
+        WorkspaceMailChat(screening, outbox),
+        projects=projects,
+        personal=Personal(screening, projects.tracker),
+    )
+    chat.mailbox.account = screening.store.config("account")
+    chat.mailbox.sources = {KEY: ("INBOX", "23", 1)}
+
+    async def original(key):
+        return sample()
+
+    async def decide(*args, objectives):
+        objectives.extend(goals)
+        return route, ""
+
+    async def model(*args, payload, **kwargs):
+        assert payload["can_draft"] == ("reply" in goals)
+        task = dict(
+            project="RFQ", text="Verify shipment", quote="Verify the shipment", number=1
+        )
+        return dict(
+            answer="核对交货",
+            action="forward",
+            body="未经请求的转发",
+            steps=[dict(task, kind="task"), dict(task, kind="progress")],
+        )
+
+    monkeypatch.setattr(chat.mailbox, "original", original)
+    monkeypatch.setattr(frontdesk, "decide", decide)
+    monkeypatch.setattr(selected_mail, "call_structured_model", model)
+    reply = await chat.send(
+        question, selection_request=MailSelection(origin="mailbox", ids=[KEY])
+    )
+    assert not reply["outbox"] and not outbox.list()
+    entry = reply["messages"][-1]
+    assert [s["kind"] for s in entry.get("steps", [])] == (
+        ["task"] if "task" in goals else []
+    )
+    if "reply" in goals:
+        assert "未生成草稿" in entry["content"]
+
+
+async def test_standalone_reminder_links_its_source_beyond_top_five(
+    screening,  # noqa: F811
+    monkeypatch,
+):
+    from dataclasses import replace
+    from local_host import selected_mail
+
+    screening.settings = replace(
+        screening.settings, ai_gateway_url="https://test.example/v1"
+    )
+    chat = ScreeningChat(screening, projects=ProjectInbox(screening))
+    keys = [f"{i:064x}" for i in range(6)]
+    chat.mailbox.account = screening.store.config("account")
+    chat.mailbox.sources = {k: ("INBOX", "23", i) for i, k in enumerate(keys, 1)}
+
+    async def read(*args):
+        for n in range(1, 7):
+            yield n, sample()
+
+    async def model(*args, payload, **kwargs):
+        assert payload["requested_outputs"] == ["reminder"]
+        item = dict(
+            number=6,
+            quote="Verify the shipment",
+            project="RFQ",
+            text="核对交货",
+            day="2027-03-01",
+            clock="17:00",
+        )
+        return dict(
+            answer="核实交货",
+            sources=[1, 2, 3, 4, 5],
+            steps=[dict(item, kind="progress"), dict(item, kind="reminder")],
+        )
+
+    monkeypatch.setattr(selected_mail, "originals", read)
+    monkeypatch.setattr(selected_mail, "call_structured_model", model)
+    reply = await chat.send(
+        "核实并设提醒", selection_request=MailSelection(origin="mailbox", ids=keys)
+    )
+    message = reply["messages"][-1]
+    assert len(message["steps"]) == 1 and message["steps"][0]["remind"]
+    assert [link["id"] for link in message["mail_sources"]] == keys
 
 
 @pytest.mark.parametrize("review", [False, True])
@@ -244,7 +384,8 @@ async def test_plan_is_explicit_evidence_bound_and_idempotent(
 
     monkeypatch.setattr(selected_mail, "call_structured_model", model)
     reply = await chat.send(
-        "核实并设提醒", selection_request=MailSelection(origin="mailbox", ids=[KEY])
+        "更新进展，创建待办并设提醒",
+        selection_request=MailSelection(origin="mailbox", ids=[KEY]),
     )
     entry = reply["messages"][-1]
     assert len(entry["steps"]) == 3

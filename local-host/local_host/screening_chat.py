@@ -26,7 +26,7 @@ from local_host.organizer import Organizer, wants_organization
 from local_host.personal import Change, Personal, now, personal_key
 from local_host.resume_screening import ScreeningService
 from local_host.project_inbox import ACCOUNT, ProjectInbox
-from mailhub.projects import BUSINESS_TZ, Period
+from mailhub.projects import AUTH_SECRET, BUSINESS_TZ, Period
 from mailhub.resumes.screening import Criteria
 
 _MAX_HISTORY_MESSAGES = 200
@@ -35,6 +35,10 @@ _MODEL_CONTEXT_MESSAGES = 8
 _MODEL_PAYLOAD_CHARS = 22_000
 _MAX_FOLDER_OPTIONS = 20
 _MAX_MODEL_REPLY_CHARS = 1_500
+_SECRET_VALUE = re.compile(
+    rf"(?:{AUTH_SECRET.pattern})\s*(?:是|为|is\b)?\s*[:：=]?\s*[a-z0-9_-]{{4,}}",
+    re.I,
+)
 
 _ALLOWED_CRITERIA = frozenset(Criteria.model_fields)
 _PROTECTED_KEYS = {
@@ -159,7 +163,9 @@ class ScreeningChat:
                 except (ValueError, TypeError, KeyError):
                     # Unverifiable legacy timestamps cannot establish consent.
                     continue
-            if not contains_blind_address(item["content"]):
+            if not contains_blind_address(item["content"]) and not _SECRET_VALUE.search(
+                item["content"]
+            ):
                 result.append(item)
         return result
 
@@ -234,16 +240,21 @@ class ScreeningChat:
             state = self._load_state()
             if conversation_id and state["thread_id"] != conversation_id:
                 raise ScreeningChatError("chat_thread_changed")
-            if contains_blind_address(message):
-                # The address belongs in the local envelope, never in model history.
+            blind = contains_blind_address(message)
+            if blind or _SECRET_VALUE.search(message):
+                # Sensitive values must not enter chat storage or model history.
                 state["messages"].append(
-                    self._new_message("user", "设置密送（地址已隐藏）")
+                    self._new_message(
+                        "user", "设置密送（地址已隐藏）" if blind else "已隐藏验证信息"
+                    )
                 )
                 self._append_and_save(
                     state,
                     self._new_message(
                         "assistant",
-                        "请在右侧草稿的密送栏填写地址并核对。本次没有修改草稿或发信。",
+                        "请在右侧草稿的密送栏填写地址并核对。本次没有修改草稿或发信。"
+                        if blind
+                        else "消息可能包含验证码或授权码，未提交给模型。请移除这些信息后再试。",
                     ),
                 )
                 return {

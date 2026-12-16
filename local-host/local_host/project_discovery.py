@@ -12,7 +12,12 @@ from typing import Any, Literal
 
 from local_host.attachment_parser import parse_mail
 from mailhub.mime import extract_parsed_message
-from mailhub.projects import BUSINESS_TZ, SENSITIVE, evidence_parts
+from mailhub.projects import (
+    BUSINESS_TZ,
+    SENSITIVE,
+    completion_supported,
+    evidence_parts,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from local_host.dlp import evaluate_text
@@ -49,14 +54,6 @@ FOOTER = re.compile(
 )
 UNCERTAIN = re.compile(
     r"预计|计划|建议|拟于|待定|暂定|争取|希望|\b(?:tentative|proposed|estimate[d]?|might)\b",
-    re.I,
-)
-FINISHED = re.compile(
-    r"已(?:经|全部|按期|正式|顺利|于.{1,14})?(?:完成|交付|签收|提交|确认|回传|发出|发送|回复|结清|关闭|解决|批准|收到|报价|验收)|完成了|办理完毕|确认收悉|\b(?:completed|delivered|approved|resolved|sent|signed off|has been received)\b",
-    re.I,
-)
-NEGATIVE = re.compile(
-    r"尚未|未完成|没有|是否|能否|请确认|[?？]|\b(?:not|if|when|once|please|pending)\b",
     re.I,
 )
 
@@ -193,6 +190,16 @@ def validate(answer: dict[str, Any], parts: list[str]) -> Decision:
     for quote in [result.quote, *(a.quote for a in result.todos)]:
         if not any(quote in p for p in parts) or quote == "[已略]":
             raise ValueError("unsupported_quote")
+    result.todos = [
+        todo
+        for todo in result.todos
+        if not todo.done
+        or all(
+            completion_supported(part, todo.quote)
+            for part in parts
+            if todo.quote in part
+        )
+    ]
     if result.decision == "new" and result.category == "持续业务":
         result.name = re.sub(
             r"\s*[(（]?(?:[A-Z]{1,5}[- ]?)?\d{5,}(?:-\d+)*[)）]?\s*$",
@@ -203,6 +210,67 @@ def validate(answer: dict[str, Any], parts: list[str]) -> Decision:
         if not result.name:
             raise ValueError("invalid_project_name")
     return result
+
+
+def _merge_tasks(
+    group: dict[str, Any], changes: list[Todo], source: dict[str, Any]
+) -> None:
+    """Order task evidence by its own mail, independent of the project summary."""
+    if not changes:
+        return
+    stamp = source["at"]
+    sent = {s["id"]: s["at"] for s in group["sources"]}
+    sent[source["id"]] = stamp
+    tasks = [t.copy() for t in group["tasks"]]
+    unmatched = {}
+    for change in changes:
+        item = next((t for t in tasks if t["id"] == change.id), None)
+        if change.id and item is None:
+            raise ValueError("unknown_task")
+        if not item:
+            item = next((t for t in tasks if t["text"] == change.text), None)
+        if item and item["done"]:
+            continue
+        older = item is not None and stamp < sent.get(
+            item["source"], group.get("last_at", "")
+        )
+        if change.done:
+            if older:
+                continue
+            if item is None:
+                # The request may arrive in a later backfill. Keep the evidence
+                # without creating a task from a completion alone.
+                unmatched[change.text] = change.quote
+            elif stamp > item.get("reopened_at", ""):
+                item.update(done=True, closed_by=source["id"], completion=change.quote)
+            continue
+        due, estimated = deadline(change, date.fromisoformat(stamp[:10]))
+        if item is None:
+            item = dict(
+                id=cache_key("task", source["id"], change.text)[:12],
+                done=False,
+                due=None,
+                estimated=False,
+            )
+            for later in group["sources"]:
+                if later["at"] < stamp:
+                    break
+                quote = later.get("completions", {}).get(change.text)
+                if quote:
+                    item.update(done=True, closed_by=later["id"], completion=quote)
+                    break
+            tasks.append(item)
+        if (
+            due
+            and not item.get("manual_date")
+            and (not item.get("due") or (not older and not estimated))
+        ):
+            item.update(due=due, estimated=estimated, date_source=source["id"])
+        if not older:
+            item.update(text=change.text, source=source["id"], quote=change.quote)
+    if unmatched:
+        source["completions"] = unmatched
+    group["tasks"] = tasks
 
 
 def apply_update(
@@ -234,46 +302,13 @@ def apply_update(
             sources=[],
             tasks=[],
         )
+    if any(s["id"] == source["id"] for s in group["sources"]):
+        return group["id"]
+    _merge_tasks(group, result.todos, source)
     source.update(label="邮件进展", progress=result.summary, quote=result.quote)
     stamp = source["at"]
     if stamp >= group.get("last_at", ""):
-        tasks = [t.copy() for t in group["tasks"]]
-        for change in result.todos:
-            item = next((t for t in tasks if t["id"] == change.id), None)
-            if change.id and item is None:
-                raise ValueError("unknown_task")
-            if not item:
-                item = next((t for t in tasks if t["text"] == change.text), None)
-            if item and item["done"]:
-                continue
-            if change.done:
-                if (
-                    not item
-                    or not FINISHED.search(change.quote)
-                    or NEGATIVE.search(change.quote)
-                    or UNCERTAIN.search(change.quote)
-                ):
-                    continue
-                item.update(done=True, closed_by=source["id"], completion=change.quote)
-                continue
-            due, estimated = deadline(change, date.fromisoformat(stamp[:10]))
-            if item is None:
-                item = dict(
-                    id=cache_key("task", source["id"], change.text)[:12],
-                    done=False,
-                    due=None,
-                    estimated=False,
-                )
-                tasks.append(item)
-            if (
-                due
-                and not item.get("manual_date")
-                and (not item.get("due") or not estimated)
-            ):
-                item.update(due=due, estimated=estimated, date_source=source["id"])
-            item.update(text=change.text, source=source["id"], quote=change.quote)
         group.update(
-            tasks=tasks,
             last_at=stamp,
             latest=stamp[:10],
             status=result.status,
