@@ -1,0 +1,10 @@
+services:
+  online:
+    environment:
+      MAILHUB_SYNC_CONFIG: /run/secrets/mailhub-sync
+    secrets:
+      - mailhub-sync
+
+secrets:
+  mailhub-sync:
+    file: ${MAILHUB_SYNC_SECRET_FILE:?Specify the protected sync configuration file}

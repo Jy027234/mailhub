@@ -1,0 +1,15 @@
+services:
+  online:
+    image: mailhub-online:pilot-agentctl
+    build:
+      target: with-agentctl
+      additional_contexts:
+        agentctl_release: ${MAILHUB_AGENTCTL_RELEASE_DIR:?Specify the verified Agentctl b8 release directory}
+    environment:
+      MAILHUB_AGENTCTL_CONFIG: /run/secrets/mailhub-agentctl
+    secrets:
+      - mailhub-agentctl
+
+secrets:
+  mailhub-agentctl:
+    file: ${MAILHUB_AGENTCTL_SECRET_FILE:?Specify a protected JSON connection file}

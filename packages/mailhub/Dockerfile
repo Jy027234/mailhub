@@ -6,11 +6,12 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 
-COPY pyproject.toml README.md ./
-COPY src ./src
+COPY pyproject.toml README.md LICENSE NOTICE ./
+COPY src/mailhub ./src/mailhub
+RUN python -m pip install --no-cache-dir ".[postgres]"
+
 COPY migrations ./migrations
 COPY scripts/apply_migrations.py ./scripts/apply_migrations.py
-RUN python -m pip install --no-cache-dir ".[postgres]"
 
 USER nobody
 EXPOSE 8000

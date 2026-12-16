@@ -1,0 +1,9 @@
+# Only package metadata, runtime code and the PostgreSQL migration runner.
+**
+!pyproject.toml
+!README.md
+!LICENSE
+!NOTICE
+!src/mailhub/**/*.py
+!migrations/[0-9][0-9][0-9][0-9]_mailhub_*.sql
+!scripts/apply_migrations.py

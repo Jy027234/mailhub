@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MailHub 邮件工作台</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="symbols" aria-hidden="true">
+    <symbol id="mail" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 6 9 7 9-7"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
+    <symbol id="exit" viewBox="0 0 24 24"><path d="M11 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h6m-1-8h11m-5-5 5 5-5 5"/></symbol>
+    <symbol id="sync" viewBox="0 0 24 24"><path d="M3 4v6h6m12 10v-6h-6M3 10a9 9 0 0 1 17-2m1 6a9 9 0 0 1-17 2"/></symbol>
+    <symbol id="lens" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="org" viewBox="0 0 24 24"><path d="M2 21h20M4 21V3h11v18m0-13h5v13M8 7h3m-3 4h3m-3 4h3"/></symbol>
+    <symbol id="inbox" viewBox="0 0 24 24"><path d="M3 13 6 4h12l3 9v7H3zm0 0h5l2 3h4l2-3h5"/></symbol>
+    <symbol id="clip" viewBox="0 0 24 24"><path d="m20 11-9 9a6 6 0 0 1-8-8l9-9a4 4 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l8-8"/></symbol>
+    <symbol id="spark" viewBox="0 0 24 24"><path d="M10 4Q11 12 19 13Q11 14 10 22Q9 14 1 13Q9 12 10 4ZM19 2v6m-3-3h6"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M2 7V5q0-1 2-1h6l3 3h7q2 0 2 2v9q0 2-2 2H4q-2 0-2-2ZM2 9h20"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="letter" viewBox="0 0 540 440">
+      <defs>
+        <linearGradient id="sky" x2=".6" y2="1"><stop stop-color="#a7ceff"/><stop offset="1" stop-color="#376aff"/></linearGradient>
+        <linearGradient id="blue" x2=".3" y2="1"><stop stop-color="#568bff"/><stop offset="1" stop-color="#1645e9"/></linearGradient>
+        <linearGradient id="fold" x2="1" y2=".2"><stop stop-color="#80acff"/><stop offset="1" stop-color="#2e5dfc"/></linearGradient>
+        <linearGradient id="paper" x2=".4" y2="1"><stop stop-color="#fff"/><stop offset=".6" stop-color="#f7fbff"/><stop offset="1" stop-color="#c8deff"/></linearGradient>
+      </defs>
+      <g fill="none" stroke="#b7cffd">
+        <circle cx="270" cy="222" r="207" opacity=".58"/><circle cx="270" cy="222" r="172"/>
+        <path d="M12 295C70 360 153 325 121 273S-6 369 241 338 552 61 448 101c-55 21 18 75 52-40" stroke="#779ef9" stroke-width="2" stroke-dasharray="5 7"/>
+      </g>
+      <g fill="#709bff">
+        <circle cx="95" cy="112" r="6"/><circle cx="454" cy="316" r="4"/>
+        <path d="m59 171 4 12 12 4-12 4-4 12-4-12-12-4 12-4zm298-139 3 10 10 3-10 3-3 10-3-10-10-3 10-3z"/>
+      </g>
+      <g transform="rotate(-9 270 224)" class="envelope">
+        <path fill="url(#blue)" d="M128 194q0-10 10-17l118-90q14-11 28 0l118 90q10 7 10 17v143q0 20-20 20H148q-20 0-20-20Z"/>
+        <rect x="159" y="119" width="222" height="209" rx="14" fill="url(#paper)" stroke="#fff" stroke-width="2"/>
+        <path fill="#2558fb" d="M187 150h15v15h-15zm19 0h15v15h-15zm-19 19h15v15h-15zm19 0h15v15h-15z"/>
+        <path stroke="#c3d9ff" stroke-width="9" stroke-linecap="round" d="M191 212h154m-154 23h97"/>
+        <path fill="url(#sky)" d="M128 185 270 283 412 185v152q0 20-20 20H148q-20 0-20-20Z"/>
+        <path fill="url(#fold)" d="M128 185 285 291 135 352q-7-5-7-15Z"/>
+        <path fill="url(#blue)" d="m132 350 123-87q15-11 30 0l123 87q-6 7-16 7H148q-10 0-16-7Z"/>
+      </g>
+      <path fill="url(#blue)" d="m437 46 81-23-38 72-11-30Z"/><path fill="#91baff" d="m469 65 49-42-57 36-2 23Z"/>
+    </symbol>
+  </svg>
+  <header>
+    <div class="brand"><span class="mark" aria-hidden="true"></span>MailHub</div>
+    <span class="product">邮件工作台</span>
+    <div id="profile" hidden>
+      <label class="workspace">
+        <svg aria-hidden="true"><use href="#org"/></svg>
+        <select id="tenant" aria-label="当前组织，选择以切换"></select>
+        <svg aria-hidden="true"><use href="#down"/></svg>
+      </label>
+      <span id="name"></span>
+      <button id="logout"><svg aria-hidden="true"><use href="#exit"/></svg>退出</button>
+    </div>
+  </header>
+  <main>
+    <noscript>请启用 JavaScript 后再访问邮件工作台。</noscript>
+    <section id="state" class="center" role="status">
+      <svg class="spin" aria-hidden="true"><use href="#sync"/></svg>
+      <p id="status">正在检查登录状态…</p>
+      <button id="retry" class="outline" hidden>重试</button>
+    </section>
+    <section id="entry" hidden>
+      <svg class="art" aria-hidden="true"><use href="#letter"/></svg>
+      <form id="auth" method="post" autocomplete="off">
+        <h1 id="auth-title">登录工作台</h1>
+        <p id="intro">使用平台账号登录，查看自己的邮件摘要。</p>
+        <fieldset id="fields">
+          <label id="login-fields">邮箱或手机号
+            <span class="input"><svg aria-hidden="true"><use href="#mail"/></svg>
+              <input id="identifier" required maxlength="320" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="请输入平台账号">
+            </span>
+          </label>
+          <div id="invite-fields" hidden>
+            <label>邀请链接或邀请码
+              <input id="invitation" required disabled maxlength="2048" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="粘贴 Core 邀请链接或邀请码">
+            </label>
+            <label>显示名称（可选）<input id="display-name" disabled maxlength="120" placeholder="你在组织中的名字"></label>
+          </div>
+          <label>密码
+            <span class="input"><svg aria-hidden="true"><use href="#lock"/></svg>
+              <input id="password" required maxlength="1024" autocomplete="current-password" type="password" placeholder="请输入平台密码">
+            </span>
+          </label>
+          <label id="verification" hidden>动态验证码
+            <input id="code" required disabled inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="输入身份验证器中的 6 位验证码">
+          </label>
+          <p class="error" id="auth-error" role="alert"></p>
+          <button class="primary"><span id="submit-text">登录</span><svg aria-hidden="true"><use href="#arrow"/></svg></button>
+          <div class="alternate"><span id="prompt">收到组织邀请？</span><button type="button" id="mode">凭邀请加入</button></div>
+        </fieldset>
+      </form>
+    </section>
+    <section id="desk" hidden>
+      <div class="heading">
+        <h1 id="desk-title">我的邮件</h1>
+        <nav id="pages" hidden aria-label="工作台视图">
+          <button id="chat-tab" aria-controls="frontdesk"><svg aria-hidden="true"><use href="#spark"/></svg>对话</button>
+          <button id="mail-tab" aria-controls="mail-panel"><svg aria-hidden="true"><use href="#inbox"/></svg>邮件</button>
+          <button id="project-tab" aria-controls="project-panel"><svg aria-hidden="true"><use href="#folder"/></svg>项目<span id="due-count" hidden></span></button>
+        </nav>
+        <button class="outline" id="refresh"><svg aria-hidden="true"><use href="#sync"/></svg>刷新</button>
+      </div>
+      <p class="error" id="notice" role="alert"></p>
+      <div id="closed" class="center" hidden>
+        <svg class="badge" aria-hidden="true"><use href="#lock"/></svg>
+        <h2>当前组织尚未授权</h2>
+        <p>请联系管理员开通 MailHub 邮件读取权限，开通后刷新页面。也可以切换到已授权的组织。</p>
+      </div>
+      <div id="content" hidden>
+        <section id="frontdesk" class="panel" aria-label="Frontdesk 对话" hidden>
+          <div class="bar">
+            <h2><svg aria-hidden="true"><use href="#spark"/></svg>Frontdesk</h2>
+            <button id="clear-chat">清空对话</button>
+          </div>
+          <p class="scope">组织 AI 会结合最近 50 封邮件的脱敏主题、对话、个人记忆和项目资料回答问题。请勿输入密码或授权码。</p>
+          <div id="chat" role="log" aria-label="我的对话" tabindex="0"></div>
+          <details id="memory">
+            <summary>个人记忆<span id="memory-count"></span><svg class="chevron" aria-hidden="true"><use href="#down"/></svg></summary>
+            <div class="memory-body">
+              <p>仅保存你在此添加的内容，供当前组织内的个人助手使用。清空对话会保留记忆。</p>
+              <ul id="memories"></ul>
+              <form id="memory-form" method="post" autocomplete="off">
+                <input id="memory-input" required maxlength="500" aria-label="新增记忆" placeholder="例如，优先列出截止日期">
+                <button id="remember" class="outline">添加</button>
+              </form>
+            </div>
+          </details>
+          <p id="assistant-status" role="status"></p>
+          <form id="ask-form" method="post" autocomplete="off">
+            <textarea id="question" rows="2" required maxlength="2000" aria-label="向 Frontdesk 提问" placeholder="根据邮件主题提问…"></textarea>
+            <button id="ask" class="primary">发送<svg aria-hidden="true"><use href="#arrow"/></svg></button>
+          </form>
+        </section>
+        <section id="project-panel" class="panel" aria-label="项目跟踪" hidden>
+          <div class="bar">
+            <h2>项目跟踪</h2>
+            <button id="tracking" role="switch" aria-label="自动跟踪" aria-checked="false">自动跟踪</button>
+            <button id="update-projects" class="outline">手动整理</button>
+          </div>
+          <p class="scope">组织 AI 从最近 50 封邮件中提取尚未整理的脱敏主题，结合已有项目更新进展和待办。自动跟踪会在登录期间和已授权的离线同步期间定期更新。请对照原邮件核实。</p>
+          <p id="project-status" role="status"></p>
+          <section id="agenda" hidden aria-label="我的日程">
+            <h3>我的日程</h3>
+            <p class="scope">仅自己可见 · 按本地时间显示，提前 24 小时在站内提醒。</p>
+            <ol id="reminders"></ol>
+          </section>
+          <details id="shared" hidden>
+            <summary>组织共享区<svg class="chevron" aria-hidden="true"><use href="#down"/></svg></summary>
+            <div class="digest-bar">
+              <span>共享内容与个人项目分开显示，不随项目更新。</span>
+              <button id="shared-refresh" class="outline">刷新共享区</button>
+            </div>
+            <p id="shared-status" role="status"></p>
+            <div id="shared-list"></div>
+          </details>
+          <div id="projects"></div>
+        </section>
+        <div id="mail-panel">
+          <aside class="panel">
+            <details id="mailboxes">
+              <summary><svg aria-hidden="true"><use href="#mail"/></svg><span id="mailbox-title">我的邮箱</span><svg class="chevron" aria-hidden="true"><use href="#down"/></svg></summary>
+              <p id="sync-info" hidden></p>
+              <section id="offline" hidden aria-label="离线同步">
+                <div class="digest-bar">
+                  <strong>离线同步</strong>
+                  <button id="offline-toggle" class="outline"></button>
+                </div>
+                <p>开启后，退出登录或会话过期也会继续同步本组织下已绑定邮箱的邮件头。若同时开启项目自动跟踪，组织 AI 会使用脱敏主题更新项目。</p>
+                <p id="offline-status" role="status"></p>
+              </section>
+              <div id="connections"></div>
+            </details>
+            <button id="bind-add" hidden><svg aria-hidden="true"><use href="#plus"/></svg>绑定邮箱</button>
+            <p id="connection-status" role="status"></p>
+          </aside>
+        <section class="list" aria-label="邮件摘要">
+          <div class="toolbar">
+            <label class="input"><svg aria-hidden="true"><use href="#lens"/></svg>
+              <input id="search" type="search" autocomplete="off" maxlength="200" aria-label="搜索全部邮件的主题或发件人" placeholder="搜索全部邮件的主题或发件人">
+            </label>
+            <button id="compose-open" class="outline" aria-haspopup="dialog" hidden>写新邮件</button>
+          </div>
+          <div class="digest-bar" id="page-bar">
+            <span id="count" role="status"></span>
+            <nav id="pagination" aria-label="邮件翻页" hidden>
+              <button id="page-prev">上一页</button>
+              <span id="page-info"></span>
+              <button id="page-next">下一页</button>
+            </nav>
+          </div>
+          <section id="digest" hidden aria-label="主题简报">
+            <div class="digest-bar">
+              <span>组织 AI 仅分析本页邮件主题</span>
+              <button type="button" class="outline" id="summarize">生成主题简报</button>
+            </div>
+            <div id="brief" role="status"></div>
+            <details id="organizer">
+              <summary>自定义快速整理<svg class="chevron" aria-hidden="true"><use href="#down"/></svg></summary>
+              <form id="organize-form" autocomplete="off">
+                <textarea id="organize-input" aria-label="整理要求" placeholder="例如，按客户分组，列出需要确认的事项" rows="2" maxlength="500" required></textarea>
+                <div class="digest-bar">
+                  <span>仅按本页邮件主题分组，不移动邮件。</span>
+                  <button class="outline" id="organize">按要求整理</button>
+                </div>
+              </form>
+              <p id="organize-status" role="status"></p>
+              <div id="groups"></div>
+            </details>
+          </section>
+          <div id="messages"></div>
+          <div class="center" id="empty" hidden>
+            <svg class="art" aria-hidden="true"><use href="#letter"/></svg>
+            <h2 id="empty-title"></h2><p id="hint"></p>
+            <button id="clear" class="outline" hidden>清除筛选</button>
+          </div>
+        </section>
+        </div>
+      </div>
+    </section>
+  </main>
+  <dialog id="share-dialog" aria-labelledby="share-title" aria-describedby="share-info">
+    <h2 id="share-title">确认共享项目</h2>
+    <p id="share-info">共享后，组织「<bdi id="share-tenant"></bdi>」内所有有权使用邮件的成员都能查看以下内容。邮件原件和来源不共享。</p>
+    <p>共享快照 7 天后到期。同一项目再次共享会覆盖旧快照并重新计算 7 天。来源失效不会自动撤回快照，如需提前停止，请到组织共享区手动撤回。</p>
+    <div id="share-preview"></div>
+    <p id="share-status" role="status"></p>
+    <div class="bar">
+      <button id="share-cancel" autofocus>取消</button>
+      <button id="share-confirm" class="primary">确认共享 7 天</button>
+    </div>
+  </dialog>
+  <dialog id="compose-dialog" aria-labelledby="compose-title">
+    <div class="digest-bar">
+      <h2 id="compose-title">新邮件草稿</h2>
+      <button id="compose-close">关闭</button>
+    </div>
+    <form id="compose-form" autocomplete="off">
+      <p>组织 AI 将根据你输入的要求起草新邮件。请勿输入密码或授权码。草稿仅供复制，不会发送。</p>
+      <textarea id="compose-input" required maxlength="2000" rows="4" aria-label="新邮件要求" placeholder="写给谁、希望对方做什么、语气和其他要求"></textarea>
+      <button id="compose-submit" class="outline">生成草稿</button>
+    </form>
+    <p id="compose-status" role="status"></p>
+    <div id="compose-result"></div>
+    <button id="compose-copy" hidden>复制草稿</button>
+  </dialog>
+  <dialog id="project-dialog" aria-labelledby="project-title">
+    <div class="digest-bar">
+      <strong id="project-action"></strong>
+      <button id="project-close">关闭</button>
+    </div>
+    <h2 id="project-title"></h2>
+    <form id="schedule-form" autocomplete="off" hidden>
+      <p>仅自己可见。到期前 24 小时起，工作台会显示站内提醒。</p>
+      <label>提醒事项<input id="schedule-title" required maxlength="100"></label>
+      <label>到期时间（本地时间）<input type="datetime-local" id="schedule-due" required></label>
+      <button class="primary" id="schedule-save">添加提醒</button>
+    </form>
+    <p id="project-dialog-status" role="status"></p>
+    <div id="review-result"></div>
+  </dialog>
+  <dialog id="message-dialog" aria-labelledby="message-title">
+    <div class="digest-bar">
+      <strong>邮件详情</strong>
+      <button id="message-original">下载原邮件 (.eml)</button>
+      <button id="message-close" autofocus>关闭</button>
+    </div>
+    <h2 id="message-title" dir="auto"></h2>
+    <p id="message-meta"></p>
+    <p id="message-status" role="status"></p>
+    <div id="message-body" tabindex="0" role="region" aria-label="邮件正文"></div>
+    <div id="message-files"></div>
+    <section id="consult" aria-label="单封邮件助手" hidden>
+      <strong>Frontdesk</strong>
+      <p>提问或起草回复、转发说明时，会将邮件主题、正文节选、前 5 个可提取文本的附件节选（不计图片）和你的输入提交给组织 AI。请核实结果。草稿仅供复制，不会发送或转发邮件。</p>
+      <textarea id="consult-input" rows="2" maxlength="2000" autocomplete="off" aria-label="问题、回复或转发要求" placeholder="输入问题，或写下回复、转发要求（起草时可留空）"></textarea>
+      <div class="bar">
+        <button id="consult-ask" class="outline">问 Frontdesk</button>
+        <button id="consult-reply" class="outline">生成回复草稿</button>
+        <button id="consult-forward" class="outline">生成转发说明</button>
+      </div>
+      <p id="consult-status" role="status"></p>
+      <div id="consult-result"></div>
+      <button id="consult-copy" hidden>复制</button>
+    </section>
+  </dialog>
+  <dialog id="bind-dialog" aria-labelledby="bind-title">
+    <form id="bind-form" method="post" autocomplete="off">
+      <h2 id="bind-title">绑定邮箱</h2>
+      <p>请在邮箱设置中开启 IMAP 服务，并生成客户端授权码。Gmail 请使用应用专用密码。</p>
+      <label>邮箱地址<input type="email" id="bind-email" required maxlength="254" autocomplete="off" spellcheck="false" autocapitalize="none"></label>
+      <p>支持管理员配置的网易企业邮域名，以及 163.com、126.com、yeah.net、qq.com、foxmail.com、gmail.com 和 googlemail.com。</p>
+      <label>IMAP 授权码<input type="password" id="bind-code" required maxlength="512" autocomplete="off" placeholder="请勿输入邮箱登录密码"></label>
+      <p>授权码用于定期同步邮件头。解绑后停止同步并清除授权码，已同步的历史记录保留。</p>
+      <div class="bar">
+        <button id="bind-cancel" type="button">取消</button>
+        <button id="bind-submit" class="primary">确认绑定</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

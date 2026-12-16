@@ -1,0 +1,23 @@
+name: mailhub-online
+services:
+  online:
+    image: mailhub-online:pilot
+    build:
+      context: .
+      additional_contexts:
+        core_sdk: ${MAILHUB_CORE_SDK_DIR:-../../../zhiziagent-platform-core/sdk}
+    environment:
+      MAILHUB_PUBLIC_ORIGIN: ${MAILHUB_PUBLIC_ORIGIN:?Provide the public HTTPS MailHub origin}
+      MAILHUB_CORE_URL: ${MAILHUB_CORE_URL:?Provide the HTTPS Platform Core origin}
+      MAILHUB_PILOT_TENANTS: ${MAILHUB_PILOT_TENANTS:?Provide invited tenant IDs}
+      MAILHUB_DATABASE_URL: ${MAILHUB_DATABASE_URL:?Provide a restricted PostgreSQL URL}
+    ports:
+      - "127.0.0.1:${MAILHUB_ONLINE_PORT:-8190}:8000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=12)"]
+      interval: 30s
+      timeout: 15s
+      retries: 3

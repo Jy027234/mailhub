@@ -1,0 +1,15 @@
+**
+!mailhub_online.py
+!browser_auth.py
+!inbox.py
+!pilot_gateway.py
+!mail_sync.py
+!mail_detail.py
+!offline.py
+!shared_projects.py
+!workspace_jobs.py
+!online_assistant.py
+!static/index.html
+!static/app.css
+!static/app.js
+!static/*.svg
