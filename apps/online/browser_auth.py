@@ -24,9 +24,12 @@ class Login(BaseModel):
     totp_code: str | None = Field(None, pattern=r"^[0-9]{6}$")
 
 
-class Invitation(BaseModel):
+class InvitationCode(BaseModel):
     model_config = ConfigDict(extra="forbid")
     invitation: str = Field(min_length=1, max_length=2048)
+
+
+class Invitation(InvitationCode):
     display_name: str | None = Field(None, max_length=120)
     password: SecretStr = Field(min_length=8, max_length=1024)
     totp_code: str | None = Field(None, pattern=r"^[0-9]{6}$")
@@ -212,8 +215,7 @@ class BrowserSessions:
             )
             return await self.start(request, response, issued)
 
-        @router.post("/invite")
-        async def invite(body: Invitation, request: Request, response: Response) -> dict[str, Any]:
+        async def invitation_info(body: InvitationCode) -> tuple[str, dict[str, Any]]:
             path = "/invitations/" + _invitation_code(body.invitation)
             info = await self.core.request_json("GET", path, headers={})
             target = info.get("tenant_id")
@@ -223,6 +225,23 @@ class BrowserSessions:
                 or info.get("status") != "pending"
             ):
                 raise HTTPException(409, "invitation_unavailable")
+            return path, info
+
+        @router.post("/invite/inspect")
+        async def inspect_invitation(body: InvitationCode) -> dict[str, str]:
+            _, info = await invitation_info(body)
+            name, address = info.get("tenant_name"), info.get("email")
+            if not isinstance(name, str) or not isinstance(address, str) or "@" not in address:
+                raise HTTPException(409, "invitation_unavailable")
+            return {
+                "organization": name,
+                "account": address[:1] + "***@" + address.rsplit("@", 1)[1],
+            }
+
+        @router.post("/invite")
+        async def invite(body: Invitation, request: Request, response: Response) -> dict[str, Any]:
+            path, info = await invitation_info(body)
+            target = info["tenant_id"]
             issued = await self.core.request_json(
                 "POST",
                 path + "/accept",

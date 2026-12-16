@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MailHub 邮件工作台</title>
   <link rel="stylesheet" href="/static/app.css">
+  <script defer src="/static/delivery.js"></script>
   <script defer src="/static/app.js"></script>
 </head>
 <body>
@@ -84,9 +85,10 @@
             <label>邀请链接或邀请码
               <input id="invitation" required disabled maxlength="2048" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="粘贴 Core 邀请链接或邀请码">
             </label>
-            <label>显示名称（可选）<input id="display-name" disabled maxlength="120" placeholder="你在组织中的名字"></label>
+            <p id="invite-target" role="status" hidden></p>
+            <label id="invite-name" hidden>显示名称（可选）<input id="display-name" disabled maxlength="120" placeholder="你在组织中的名字"></label>
           </div>
-          <label>密码
+          <label id="password-label">密码
             <span class="input"><svg aria-hidden="true"><use href="#lock"/></svg>
               <input id="password" required maxlength="1024" autocomplete="current-password" type="password" placeholder="请输入平台密码">
             </span>
@@ -114,7 +116,8 @@
       <div id="closed" class="center" hidden>
         <svg class="badge" aria-hidden="true"><use href="#lock"/></svg>
         <h2>当前组织尚未授权</h2>
-        <p>请联系管理员开通 MailHub 邮件读取权限，开通后刷新页面。也可以切换到已授权的组织。</p>
+          <p>请联系组织管理员开通 MailHub 及邮件读取权限，开通后可直接检查。也可以切换到已授权的组织。</p>
+          <button id="check-access" class="outline">重新检查权限</button>
       </div>
       <div id="content" hidden>
         <section id="frontdesk" class="panel" aria-label="Frontdesk 对话" hidden>
@@ -192,6 +195,7 @@
           </div>
           <div class="digest-bar" id="page-bar">
             <span id="count" role="status"></span>
+            <button id="outbox-open" aria-haspopup="dialog" hidden>发送记录</button>
             <nav id="pagination" aria-label="邮件翻页" hidden>
               <button id="page-prev">上一页</button>
               <span id="page-info"></span>
@@ -239,19 +243,44 @@
       <button id="share-confirm" class="primary">确认共享 7 天</button>
     </div>
   </dialog>
+  <dialog id="outbox-dialog" aria-labelledby="outbox-title">
+    <div class="digest-bar"><h2 id="outbox-title">最近 30 条发送记录</h2><button id="outbox-close">关闭</button></div>
+    <p>服务器接受邮件后仍可能退信。结果未知时，请先核实，避免重复发送。</p>
+    <div id="outbox-rows" role="status"></div>
+  </dialog>
+  <dialog id="delivery-dialog" aria-labelledby="delivery-title">
+    <div class="digest-bar"><h2 id="delivery-title">编辑邮件</h2><button id="delivery-close">关闭</button></div>
+    <form id="delivery-form" autocomplete="off">
+      <label>发件邮箱<select id="delivery-from" required></select></label>
+      <label>收件人<input id="delivery-to" type="email" maxlength="254" required placeholder="单个邮箱地址"></label>
+      <label>主题<input id="delivery-subject" required maxlength="200"></label>
+      <label>正文<textarea id="delivery-body" rows="7" required maxlength="20000"></textarea></label>
+      <p id="delivery-hint"></p>
+      <button class="primary" id="delivery-prepare">预览邮件</button>
+    </form>
+    <section id="delivery-preview" hidden>
+      <p id="delivery-envelope"></p>
+      <h3 id="delivery-heading" dir="auto"></h3>
+      <div id="delivery-text" dir="auto" tabindex="0"></div>
+      <p id="delivery-expiry"></p>
+      <div class="bar"><button id="delivery-edit">返回修改</button><button id="delivery-send" class="primary">确认发送</button></div>
+    </section>
+    <p id="delivery-status" role="status"></p>
+  </dialog>
   <dialog id="compose-dialog" aria-labelledby="compose-title">
     <div class="digest-bar">
       <h2 id="compose-title">新邮件草稿</h2>
       <button id="compose-close">关闭</button>
     </div>
     <form id="compose-form" autocomplete="off">
-      <p>组织 AI 将根据你输入的要求起草新邮件。请勿输入密码或授权码。草稿仅供复制，不会发送。</p>
+      <p>组织 AI 将根据你输入的要求起草新邮件。请勿输入密码或授权码。生成草稿不会发送邮件。</p>
       <textarea id="compose-input" required maxlength="2000" rows="4" aria-label="新邮件要求" placeholder="写给谁、希望对方做什么、语气和其他要求"></textarea>
       <button id="compose-submit" class="outline">生成草稿</button>
     </form>
     <p id="compose-status" role="status"></p>
     <div id="compose-result"></div>
     <button id="compose-copy" hidden>复制草稿</button>
+    <button id="compose-edit" class="outline" hidden>编辑邮件</button>
   </dialog>
   <dialog id="project-dialog" aria-labelledby="project-title">
     <div class="digest-bar">
@@ -279,9 +308,10 @@
     <p id="message-status" role="status"></p>
     <div id="message-body" tabindex="0" role="region" aria-label="邮件正文"></div>
     <div id="message-files"></div>
+    <div class="bar" id="message-write" hidden><button id="message-reply" class="outline">回复</button><button id="message-forward" class="outline">转发正文</button></div>
     <section id="consult" aria-label="单封邮件助手" hidden>
       <strong>Frontdesk</strong>
-      <p>提问或起草回复、转发说明时，会将邮件主题、正文节选、前 5 个可提取文本的附件节选（不计图片）和你的输入提交给组织 AI。请核实结果。草稿仅供复制，不会发送或转发邮件。</p>
+      <p>提问或起草回复、转发说明时，会将邮件主题、正文节选、前 5 个可提取文本的附件节选（不计图片）和你的输入提交给组织 AI。请核实结果。生成草稿不会发送邮件。</p>
       <textarea id="consult-input" rows="2" maxlength="2000" autocomplete="off" aria-label="问题、回复或转发要求" placeholder="输入问题，或写下回复、转发要求（起草时可留空）"></textarea>
       <div class="bar">
         <button id="consult-ask" class="outline">问 Frontdesk</button>
@@ -291,6 +321,7 @@
       <p id="consult-status" role="status"></p>
       <div id="consult-result"></div>
       <button id="consult-copy" hidden>复制</button>
+      <button id="consult-edit" class="outline" hidden>编辑邮件</button>
     </section>
   </dialog>
   <dialog id="bind-dialog" aria-labelledby="bind-title">

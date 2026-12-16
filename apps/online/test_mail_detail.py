@@ -17,6 +17,7 @@ from mail_sync import MailSync, _aad
 from mailhub.connectors.imap_inventory import ImapInventoryError, ImapMailboxReader
 from mailhub.mime import MAX_MESSAGE_BYTES, MAX_SOURCE_CHARS
 from mailhub.persistence.sqlalchemy import SqlAlchemyMailRepository
+from ocr import OcrConfig, extract_attachment
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from zhiziagent_core_sdk import PlatformPrincipal
@@ -114,6 +115,62 @@ def test_worker_timeout_never_forwards_credentials_or_diagnostics(monkeypatch):
     assert "MAILHUB_DATABASE_URL" not in run.call_args.kwargs["env"]
     assert run.call_args.kwargs["stderr"] == subprocess.DEVNULL
     assert run.call_args.kwargs["timeout"] > 0
+
+
+@pytest.mark.asyncio
+async def test_ocr_selected_part_only_and_access_checks(sample, monkeypatch):
+    detail, user, row, fetch = sample
+    mid = uuid4()
+    config = OcrConfig("https://parsecore.test", "synthetic")
+    message = EmailMessage()
+    message.set_content("private body")
+    message.add_attachment(b"", maintype="image", subtype="jpeg")
+    png = b"\x89PNG\r\n\x1a\nsynthetic"
+    message.add_attachment(png, maintype="image", subtype="png", disposition="inline")
+    message.add_attachment(b"third", maintype="image", subtype="png")
+    fetch.return_value = message.as_bytes()
+    recognize = AsyncMock(return_value={"text": "识别文字", "status": "extracted"})
+    monkeypatch.setattr("ocr._recognize", recognize)
+    check = AsyncMock()
+    result = await detail.read(user, mid, check)
+    assert result["attachments"][1]["index"] == 2
+    assert await detail.raw(user, mid, check) == fetch.return_value
+    recognize.assert_not_awaited()
+
+    check.reset_mock()
+    fetched = await extract_attachment(detail, user, mid, 2, check, config)
+    assert fetched == {"index": 2, "text": "识别文字", "status": "extracted"}
+    assert check.await_count == 3
+    recognize.assert_awaited_once_with(config, user, "image/png", png)
+    recognize.reset_mock()
+    fetch.reset_mock()
+    detail._lookup.return_value = None
+    with pytest.raises(HTTPException, match="message_not_found"):
+        await extract_attachment(detail, user, mid, 2, check, config)
+    fetch.assert_not_called()
+    detail._lookup.return_value = row
+    # No upload if access expires or the mailbox changes during IMAP.
+    denied = HTTPException(403, "session_changed")
+    with pytest.raises(HTTPException, match="session_changed"):
+        await extract_attachment(
+            detail, user, mid, 2, AsyncMock(side_effect=[None, denied]), config
+        )
+    updated = SimpleNamespace(**{**vars(row), "revision": 3})
+    detail._lookup.side_effect = [row, updated]
+    with pytest.raises(HTTPException, match="connection_changed"):
+        await extract_attachment(detail, user, mid, 2, check, config)
+    recognize.assert_not_awaited()
+    # A result must also be withheld after a mid-OCR rebind or session change.
+    detail._lookup.side_effect = [row, row, updated]
+    with pytest.raises(HTTPException, match="connection_changed"):
+        await extract_attachment(detail, user, mid, 2, check, config)
+    detail._lookup.side_effect = None
+    with pytest.raises(HTTPException, match="session_changed"):
+        await extract_attachment(
+            detail, user, mid, 2, AsyncMock(side_effect=[None, None, denied]), config
+        )
+    assert recognize.await_count == 2
+    assert await detail.raw(user, mid, check) == fetch.return_value
 
 
 @pytest.mark.asyncio

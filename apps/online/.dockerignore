@@ -7,6 +7,10 @@
 !mail_detail.py
 !offline.py
 !shared_projects.py
+!outbox.py
+!pilot_check.py
+!ocr.py
+!static/delivery.js
 !workspace_jobs.py
 !online_assistant.py
 !static/index.html

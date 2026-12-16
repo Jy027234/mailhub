@@ -23,6 +23,7 @@ from inbox import check_message_access, recent_messages
 from mail_detail import MailDetail
 from mailhub.persistence.sqlalchemy import SqlAlchemyMailRepository
 from mailhub.persistence.sqlalchemy import connections as connection_table
+from ocr import extract_attachment
 from pilot_gateway import PilotGateway
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from shared_projects import SharedProjects
@@ -83,6 +84,22 @@ class ComposeRequest(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
 
 
+class Envelope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    connection_id: UUID
+    action: Literal["compose", "reply", "forward"]
+    message_id: UUID | None = None
+    recipient: str = Field(max_length=254)
+    subject: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=20000)
+
+
+class Delivery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    preview_id: UUID
+    confirmed: bool = Field(strict=True)
+
+
 class MailConsultation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     message_id: UUID
@@ -138,13 +155,16 @@ def create_app() -> FastAPI:
     )
     gateway = PilotGateway(core, os.environ.get("MAILHUB_AGENTCTL_CONFIG"))
     config = os.environ.get("MAILHUB_SYNC_CONFIG")
+    jobs = WorkspaceJobs.configured(config, repo, gateway) if config else None
+    if jobs and not (jobs.sharing_tenants | jobs.sending_tenants | jobs.ocr_tenants) <= tenants:
+        raise ValueError("mailhub_feature_tenant_not_invited")
     return build_app(
         core,
         repo,
         tenants,
         public_origin=os.environ["MAILHUB_PUBLIC_ORIGIN"],
         gateway=gateway,
-        jobs=WorkspaceJobs.configured(config, repo, gateway) if config else None,
+        jobs=jobs,
     )
 
 
@@ -392,6 +412,8 @@ def build_app(
         states = await jobs.sync.states(user) if jobs else {}
         return {
             "can_bind": bool(jobs and can_connect(user)),
+            "can_send": bool(jobs and jobs.can_send(user)),
+            "can_ocr": bool(jobs and jobs.can_ocr(user)),
             "sync_interval_seconds": INTERVAL if jobs else 0,
             "data": [
                 {
@@ -408,7 +430,7 @@ def build_app(
     mutations = [Depends(browser.check_origin)]
 
     def workspace(
-        request: Request, *, connect: bool = False
+        request: Request, *, connect: bool = False, sending: bool = False
     ) -> tuple[WorkspaceJobs, Callable[[], Awaitable[None]]]:
         if not jobs:
             raise HTTPException(403, "workspace_feature_disabled")
@@ -417,9 +439,60 @@ def build_app(
         active = jobs
 
         async def recheck() -> None:
-            await active.authorize(browser, sid, session, connect=connect)
+            fresh = await active.authorize(browser, sid, session, connect=connect)
+            if sending and not active.can_send(fresh):
+                raise HTTPException(403, "mail_send_disabled")
 
         return active, recheck
+
+    @app.post("/v1/mail/messages/{message_id}/attachments/{index}/ocr", dependencies=mutations)
+    async def recognize(
+        message_id: UUID,
+        index: int,
+        request: Request,
+        user: PlatformPrincipal = Depends(mail_reader),
+    ) -> dict[str, Any]:
+        active, recheck = workspace(request)
+        if not active.can_ocr(user):
+            raise HTTPException(403, "ocr_disabled")
+        return await extract_attachment(
+            MailDetail(active.sync), user, message_id, index, recheck, active.ocr
+        )
+
+    @app.post("/v1/mail/preview", dependencies=mutations)
+    async def preview(
+        body: Envelope, request: Request, user: PlatformPrincipal = Depends(mail_reader)
+    ) -> dict[str, Any]:
+        active, recheck = workspace(request, sending=True)
+        if not active.outbox or not active.can_send(user):
+            raise HTTPException(403, "mail_send_disabled")
+        return await active.outbox.prepare(
+            user, **body.model_dump(), session_id=request.cookies[COOKIE], recheck=recheck
+        )
+
+    @app.post("/v1/mail/send", dependencies=mutations)
+    async def confirm_delivery(
+        body: Delivery, request: Request, user: PlatformPrincipal = Depends(mail_reader)
+    ) -> dict[str, Any]:
+        active, recheck = workspace(request, sending=True)
+        if not active.outbox or not active.can_send(user):
+            raise HTTPException(403, "mail_send_disabled")
+        if not body.confirmed:
+            raise HTTPException(422, "confirmation_required")
+        return await active.outbox.send(
+            user, preview_id=body.preview_id, session_id=request.cookies[COOKIE], recheck=recheck
+        )
+
+    @app.get("/v1/mail/outbox")
+    async def delivery_history(
+        request: Request, user: PlatformPrincipal = Depends(mail_reader)
+    ) -> dict[str, Any]:
+        active, recheck = workspace(request, sending=True)
+        if not active.outbox or not active.can_send(user):
+            raise HTTPException(403, "mail_send_disabled")
+        rows = await active.outbox.history(user)
+        await recheck()
+        return {"data": rows}
 
     @app.get("/v1/mail/messages/{message_id}")
     async def open_message(

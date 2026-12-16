@@ -7,6 +7,7 @@ RUN python -m pip install --no-cache-dir /build/core-sdk "cryptography==46.0.7" 
     && python -m pip check
 COPY mailhub_online.py browser_auth.py inbox.py pilot_gateway.py /app/
 COPY mail_sync.py mail_detail.py online_assistant.py workspace_jobs.py offline.py shared_projects.py /app/
+COPY outbox.py ocr.py pilot_check.py /app/
 COPY static /app/static
 USER nobody
 CMD ["uvicorn", "mailhub_online:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers", "--no-access-log"]

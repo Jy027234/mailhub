@@ -1,10 +1,12 @@
-from unittest.mock import AsyncMock
+import json
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from mailhub.persistence.sqlalchemy import SqlAlchemyMailRepository
 from mailhub_online import _core_url, _pilot_tenants, build_app
+from pilot_check import check_config
 from zhiziagent_core_sdk import AsyncCoreClient
 
 
@@ -28,6 +30,36 @@ def test_invalid_core_url(origin):
 def test_no_implicit_pilot_access(value):
     with pytest.raises(ValueError):
         _pilot_tenants(value)
+
+
+def test_pilot_config_requires_isolated_roles_and_exact_tenant_coverage(monkeypatch):
+    for name, value in {
+        "PUBLIC_ORIGIN": "https://mail.test",
+        "CORE_URL": "https://core.test",
+        "PILOT_TENANTS": "a",
+        "DATABASE_URL": "postgresql+asyncpg://reader@db/pilot",
+        "SYNC_CONFIG": "sync.json",
+        "AGENTCTL_CONFIG": "model.json",
+    }.items():
+        monkeypatch.setenv("MAILHUB_" + name, value)
+    credentials = {"a": {"connection_id": "test", "service_token": "synthetic"}}
+    model = {"url": "https://model.test", "tenants": credentials}
+    with patch(
+        "pathlib.Path.read_text",
+        side_effect=[
+            json.dumps(model),
+            json.dumps({"database_url": "postgresql+asyncpg://mailhub_sync@db/pilot"}),
+            json.dumps(model),
+            json.dumps({"database_url": "postgresql+asyncpg://mailhub_sync@db/other"}),
+            json.dumps(model),
+        ],
+    ):
+        assert check_config(full=True) == "https://mail.test"
+        with pytest.raises(ValueError, match="database_target"):
+            check_config(full=True)
+        monkeypatch.setenv("MAILHUB_PILOT_TENANTS", "a,b")
+        with pytest.raises(ValueError, match="model_tenants"):
+            check_config(full=True)
 
 
 @pytest.fixture

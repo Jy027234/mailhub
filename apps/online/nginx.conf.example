@@ -1,0 +1,30 @@
+# Include in nginx's http context. Replace the example name and certificate paths.
+limit_req_zone $binary_remote_addr zone=mailhub_login:10m rate=20r/m;
+limit_req_zone $binary_remote_addr zone=mailhub_client:10m rate=20r/s;
+server {
+    listen 443 ssl;
+    server_name mailhub.example.org;
+    ssl_certificate /etc/nginx/mailhub/fullchain.pem;
+    ssl_certificate_key /etc/nginx/mailhub/privkey.pem;
+    server_tokens off;
+    access_log off;
+    client_max_body_size 256k;
+    limit_req_status 429;
+    proxy_cache off;
+    proxy_buffering off;
+    proxy_read_timeout 160s;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    add_header Strict-Transport-Security "max-age=86400" always;
+    location = / { return 302 /workspace/; }
+    location ^~ /v1/auth/ {
+        limit_req zone=mailhub_login burst=10 nodelay;
+        proxy_pass http://127.0.0.1:8190;
+    }
+    location ~ ^/(workspace/|static/|v1/) {
+        limit_req zone=mailhub_client burst=40 nodelay;
+        proxy_pass http://127.0.0.1:8190;
+    }
+    location / { return 404; }
+}

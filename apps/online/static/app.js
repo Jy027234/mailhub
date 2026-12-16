@@ -5,6 +5,7 @@ const channel = "BroadcastChannel" in window ? new BroadcastChannel("mailhub-acc
 let session = null;
 let revision = 0;
 let inviting = false;
+let inspectedInvite = "";
 let connections = [];
 let messages = [];
 let selected = "";
@@ -61,7 +62,7 @@ async function api(path, payload, key, original = false) {
   const response = await fetch("/v1/" + path, {
     method: payload ? "POST" : "GET", headers, body: JSON.stringify(payload),
     credentials: "same-origin", mode: "same-origin", redirect: "error", cache: "no-store",
-    signal: AbortSignal.timeout(path.startsWith("mail/messages/") ? 55000 :
+    signal: AbortSignal.timeout(!payload && path.startsWith("mail/messages/") ? 55000 :
       payload && (path.startsWith("mail/") || path.startsWith("assistant")) ? 150000 : 30000),
   });
   if (response.status === 204) return;
@@ -76,6 +77,17 @@ async function api(path, payload, key, original = false) {
 
 function reason(error) {
   switch (error.code) {
+    case "mail_send_disabled": return "当前组织或账号没有发信权限。";
+    case "preview_unavailable": return "预览已过期或已使用，请先核对发送记录。";
+    case "send_busy": return "邮箱正在处理其他发送请求，请稍后再试。";
+    case "smtp_unsupported": return "暂不支持此邮箱的发信服务。";
+    case "forward_incomplete": return "未获取完整正文，请在原邮箱转发。";
+    case "attachment_too_large": return "附件超过 8 MiB，请在原邮件中查看。";
+    case "ocr_disabled":
+    case "ocr_unsupported": return "当前附件未开放文字识别。";
+    case "ocr_busy": return "识别任务较多，请稍后再试。";
+    case "ocr_timeout":
+    case "ocr_unavailable": return "文字识别服务暂不可用，请稍后再试。";
     case "message_not_found": return "找不到这封邮件，请刷新列表后重试。";
     case "message_too_large": return "邮件超过大小限制，请在原邮箱中查看。";
     case "message_unreadable": return "无法解析这封邮件，请在原邮箱中查看。";
@@ -133,13 +145,14 @@ function statusPage(message, retry = false) {
 }
 
 function setMode(invite) {
+  inspectedInvite = "";
   inviting = invite;
   $("auth").reset();
   $("fields").disabled = false;
   $("auth-error").textContent = "";
   $("auth-title").textContent = invite ? "凭邀请加入组织" : "登录工作台";
   $("intro").textContent = invite
-    ? "新用户请设置至少 8 位密码。已有平台账号请使用原密码。"
+    ? "先核对受邀组织和账号，再设置密码或使用已有平台账号登录。"
     : "使用平台账号登录，查看自己的邮件摘要。";
   $("login-fields").hidden = $("identifier").disabled = invite;
   $("invite-fields").hidden = $("invitation").disabled = $("display-name").disabled = !invite;
@@ -149,10 +162,22 @@ function setMode(invite) {
   $("password").placeholder = invite ? "设置密码或输入原密码" : "请输入平台密码";
   $("prompt").textContent = invite ? "已加入组织？" : "收到组织邀请？";
   $("mode").textContent = invite ? "返回登录" : "凭邀请加入";
-  $("submit-text").textContent = invite ? "加入组织并登录" : "登录";
+  $("invite-target").hidden = $("invite-name").hidden = true;
+  $("invite-target").textContent = "";
+  $("password").disabled = $("password-label").hidden = invite;
+  $("submit-text").textContent = invite ? "核对邀请" : "登录";
 }
 
+$("invitation").oninput = () => {
+  if (!inviting || !inspectedInvite) return;
+  const value = $("invitation").value;
+  setMode(true);
+  $("invitation").value = value;
+};
+$("check-access").onclick = () => restore();
+
 function clearMail() {
+  resetDelivery();
   mailRevision++;
   clearTimeout(searchTimer);
   mailPage = 1;
@@ -254,6 +279,18 @@ async function authenticate(event) {
   $("fields").disabled = true;
   $("auth-error").textContent = "";
   try {
+    if (inviting && (!inspectedInvite || inspectedInvite !== payload.invitation)) {
+      const info = await api("auth/invite/inspect", {invitation: payload.invitation});
+      if (request !== revision) return;
+      inspectedInvite = payload.invitation;
+      $("invite-target").textContent = "受邀加入「" + info.organization + "」 · " + info.account;
+      $("invite-target").hidden = $("invite-name").hidden = false;
+      $("password").disabled = $("password-label").hidden = $("fields").disabled = false;
+      $("intro").textContent = "新用户请设置至少 8 位密码，已有平台账号请使用原密码。加入后还需管理员单独授权。";
+      $("submit-text").textContent = "确认加入并登录";
+      $("password").focus();
+      return;
+    }
     const account = await api(inviting ? "auth/invite" : "auth/login", payload);
     channel?.postMessage("changed");
     if (request === revision) enter(account);
@@ -327,7 +364,8 @@ async function loadMail(background = false, browsing = false) {
     mailTotal = summaries.total;
     mailPage = summaries.page;
     messages = recent;
-    $("compose-open").hidden = !canSummarize;
+    configureDelivery(boxes);
+    $("compose-open").hidden = !canSummarize && !senders().length;
     if (!canSummarize) closeCompose();
     if (!canBind) resetBinding();
     $("bind-add").hidden = !canBind;
@@ -538,6 +576,8 @@ async function updateOffline(enabled) {
 
 function closeMessage() {
   openedMessage = null;
+  $("message-write").hidden = $("consult-edit").hidden = true;
+  $("consult-edit").onclick = null;
   $("message-dialog").close();
   $("consult").hidden = $("consult-copy").hidden = true;
   $("consult-input").value = "";
@@ -552,7 +592,7 @@ function showMessageError(message, error, status) {
 }
 
 async function openMessage(item) {
-  const message = {id: item.message_id, path: "mail/messages/" + encodeURIComponent(item.message_id)};
+  const message = {id: item.message_id, item, path: "mail/messages/" + encodeURIComponent(item.message_id)};
   openedMessage = message;
   $("message-title").textContent = item.subject || "（无主题）";
   $("message-status").textContent = "正在读取正文和附件…";
@@ -582,8 +622,10 @@ async function openMessage(item) {
         row.append(title, excerpt);
         $("message-files").append(row);
       } else $("message-files").append(title);
+      addRecognition(file, message);
     }
     $("consult").hidden = $("pages").hidden;
+    $("message-write").hidden = !senders().some(box => box.connection_id === item.connection_id);
     setConsultBusy(false);
   } catch (error) {
     showMessageError(message, error, "message-status");
@@ -625,6 +667,7 @@ async function consult(action) {
     return input.focus();
   }
   setConsultBusy(true);
+  $("consult-edit").hidden = true;
   status.textContent = {ask: "正在分析这封邮件…", reply: "正在生成回复草稿…", forward: "正在生成转发说明…"}[action];
   $("consult-copy").hidden = true;
   $("consult-result").textContent = "";
@@ -633,6 +676,8 @@ async function consult(action) {
     if (message !== openedMessage) return;
     status.textContent = {ask: "Frontdesk 的回答", reply: "回复草稿 · 未发送", forward: "转发说明 · 未转发"}[action];
     $("consult-result").textContent = result.text;
+    $("consult-edit").hidden = action === "ask" || $("message-write").hidden;
+    $("consult-edit").onclick = () => editDelivery(action, message.item, result.text);
     $("consult-copy").hidden = false;
     status.scrollIntoView({block: "nearest"});
   } catch (error) {
@@ -673,6 +718,8 @@ function closeCompose() {
 }
 
 $("compose-open").onclick = () => {
+  if (!canSummarize) return editDelivery("compose");
+  $("compose-edit").hidden = !senders().length;
   $("compose-dialog").showModal();
   $("compose-input").focus();
 };
@@ -696,6 +743,7 @@ $("compose-form").onsubmit = async event => {
     if (request !== composeRevision) return;
     status.textContent = "新邮件草稿 · 未发送";
     $("compose-result").textContent = result.text;
+    $("compose-edit").hidden = !senders().length;
     $("compose-copy").hidden = false;
     status.scrollIntoView({block: "nearest"});
   } catch (error) {
@@ -1042,7 +1090,11 @@ function renderReminders() {
     const dismiss = element("button", "移除提醒");
     dismiss.dataset.action = "dismiss";
     dismiss.onclick = () => runAssistant("dismiss", reminder.id);
-    row.append(info, dismiss);
+    const calendar = element("button", "导出日历");
+    calendar.onclick = () => exportReminder(reminder);
+    const actions = element("div", null, "bar");
+    actions.append(calendar, dismiss);
+    row.append(info, actions);
     $("reminders").append(row);
   }
   $("agenda").hidden = !$("reminders").childElementCount;

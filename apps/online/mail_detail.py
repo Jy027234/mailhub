@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from email import policy
+from email.message import EmailMessage
 from email.parser import BytesParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -28,16 +30,34 @@ if TYPE_CHECKING:
 _Result = TypeVar("_Result")
 _REF = re.compile(r"INBOX:([1-9][0-9]{0,9}):([1-9][0-9]{0,9})")
 _MAX_PARTS = 256
+MAX_OCR_BYTES = 8 * 1024 * 1024
 
 
 def _plain(value: str) -> str:
     return value.replace("\0", "").encode("utf-8", "replace").decode()
 
 
-def _parse_message(raw: bytes) -> dict[str, Any]:
+def _parse_mime(raw: bytes) -> EmailMessage:
     message = BytesParser(policy=policy.default).parsebytes(raw)
     if sum(1 for _ in message.walk()) > _MAX_PARTS:
         raise ValueError("message_part_limit")
+    return message
+
+
+def _attachment(raw: bytes, index: int) -> dict[str, Any]:
+    # Use the same indices as the detail view. Do not run any document parsers
+    # or include names, headers, the body, or any other attachment in the result.
+    for position, part in enumerate(_walk_parts(_parse_mime(raw)), 1):
+        if position == index:
+            data = part.get_payload(decode=True) or b""
+            if len(data) > MAX_OCR_BYTES:
+                return {"error": "attachment_too_large"}
+            return {"mime": part.get_content_type(), "data": base64.b64encode(data).decode()}
+    return {"error": "attachment_not_found"}
+
+
+def _parse_message(raw: bytes) -> dict[str, Any]:
+    message = _parse_mime(raw)
     parsed = extract_parsed_message(message, preserve_plain=True)
     issues = parsed["issues"]
     if "message_body_unreadable" in issues or "message_attachment_scan_incomplete" in issues:
@@ -78,14 +98,17 @@ def _parse_message(raw: bytes) -> dict[str, Any]:
     }
 
 
-def _extract(raw: bytes) -> dict[str, Any]:
+def _extract(raw: bytes, index: int | None = None) -> dict[str, Any]:
     # Keep document parsers out of the server process. No credentials, command-line
     # message data, temporary files, external uploads or parser diagnostics in logs.
     env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "PATH") if k in os.environ}
     env["PYTHONPATH"] = str(Path(mailhub.__file__).resolve().parents[1])
+    command = [sys.executable, "-B", __file__]
+    if index is not None:
+        command.append(str(index))
     try:
         result = subprocess.run(
-            [sys.executable, "-B", __file__],
+            command,
             env=env,
             input=raw,
             stdout=subprocess.PIPE,
@@ -94,7 +117,10 @@ def _extract(raw: bytes) -> dict[str, Any]:
             timeout=12,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return json.loads(result.stdout)
+        payload = json.loads(result.stdout)
+        if not isinstance(payload, dict):
+            raise ValueError
+        return payload
     except (OSError, subprocess.SubprocessError, ValueError):
         raise HTTPException(422, "message_unreadable") from None
 
@@ -210,4 +236,6 @@ if __name__ == "__main__":
 
         resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2, 512 * 1024**2))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    sys.stdout.buffer.write(json.dumps(_parse_message(sys.stdin.buffer.read())).encode())
+    raw = sys.stdin.buffer.read()
+    result = _parse_message(raw) if len(sys.argv) == 1 else _attachment(raw, int(sys.argv[1]))
+    sys.stdout.buffer.write(json.dumps(result).encode())

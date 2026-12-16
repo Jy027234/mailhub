@@ -16,9 +16,11 @@ from fastapi import HTTPException
 from inbox import recent_messages
 from mail_sync import MailSync
 from mailhub.persistence.sqlalchemy import SqlAlchemyMailRepository
+from ocr import OcrConfig
 from offline import Grant, OfflineAccess, can_connect, can_read
 from online_assistant import OnlineAssistant
-from pilot_gateway import PilotGateway
+from outbox import Outbox
+from pilot_gateway import PilotGateway, _unique_object
 from shared_projects import SharedProjects
 from zhiziagent_core_sdk import PlatformPrincipal
 
@@ -36,6 +38,9 @@ class WorkspaceJobs:
         *,
         shared: SharedProjects | None = None,
         sharing_tenants: frozenset[str] = frozenset(),
+        sending_tenants: frozenset[str] = frozenset(),
+        ocr_tenants: frozenset[str] = frozenset(),
+        ocr: OcrConfig | None = None,
     ) -> None:
         self.reader = reader
         self.sync = sync
@@ -44,10 +49,25 @@ class WorkspaceJobs:
         self.offline = OfflineAccess(sync.repo, gateway)
         self.shared = shared
         self.sharing_tenants = sharing_tenants
+        self.sending_tenants = sending_tenants
+        self.outbox = Outbox(sync) if sending_tenants else None
+        self.ocr = ocr or OcrConfig()
+        self.ocr_tenants = ocr_tenants
         self.limit = asyncio.Semaphore(4)
 
     def can_share(self, user: PlatformPrincipal) -> bool:
         return self.shared is not None and user.tenant_id in self.sharing_tenants
+
+    def can_send(self, user: PlatformPrincipal) -> bool:
+        return (
+            self.outbox is not None
+            and user.tenant_id in self.sending_tenants
+            and can_read(user)
+            and bool({"mail.execute", "mail.*", "*"}.intersection(user.permissions))
+        )
+
+    def can_ocr(self, user: PlatformPrincipal) -> bool:
+        return self.ocr.enabled and user.tenant_id in self.ocr_tenants and can_read(user)
 
     @classmethod
     def configured(
@@ -57,23 +77,33 @@ class WorkspaceJobs:
         gateway: PilotGateway,
     ) -> WorkspaceJobs:
         try:
-            config = json.loads(Path(path).read_text("utf-8-sig"))
+            config = json.loads(Path(path).read_text("utf-8-sig"), object_pairs_hook=_unique_object)
             if set(config) - {
                 "database_url",
                 "encryption_key",
                 "netease_domains",
                 "sharing_tenants",
+                "sending_tenants",
+                "ocr_tenants",
+                "parsecore",
             }:
                 raise ValueError
             key = base64.b64decode(config["encryption_key"], validate=True)
             domains = config.get("netease_domains", [])
             sharing = config.get("sharing_tenants", [])
+            sending = config.get("sending_tenants", [])
+            ocr_tenants = config.get("ocr_tenants", [])
+            ocr = OcrConfig(**config.get("parsecore", {}))
+            for allowed in (sharing, sending, ocr_tenants):
+                if not isinstance(allowed, list) or any(
+                    not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", tenant) for tenant in allowed
+                ):
+                    raise ValueError
             if (
                 len(key) != 32
                 or len(set(key)) < 8
                 or not isinstance(domains, list)
-                or not isinstance(sharing, list)
-                or any(not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", tenant) for tenant in sharing)
+                or bool(ocr_tenants) != ocr.enabled
                 or any(not re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,63}", d) for d in domains)
             ):
                 raise ValueError
@@ -93,6 +123,9 @@ class WorkspaceJobs:
             gateway,
             shared=SharedProjects(writer, key) if sharing else None,
             sharing_tenants=frozenset(sharing),
+            sending_tenants=frozenset(sending),
+            ocr_tenants=frozenset(ocr_tenants),
+            ocr=ocr,
         )
 
     async def ready(self) -> None:
@@ -101,6 +134,8 @@ class WorkspaceJobs:
         await self.offline.check_ready()
         if self.shared is not None:
             await self.shared.check_ready()
+        if self.outbox is not None:
+            await self.outbox.check_ready()
 
     async def authorize(
         self,

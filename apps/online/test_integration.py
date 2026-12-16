@@ -7,7 +7,7 @@ import secrets
 from contextlib import AsyncExitStack
 from email.message import EmailMessage
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import httpx
@@ -24,7 +24,9 @@ from mailhub.domain import (
 )
 from mailhub.persistence.sqlalchemy import SqlAlchemyMailRepository
 from mailhub_online import build_app
+from ocr import OcrConfig
 from online_assistant import OnlineAssistant
+from pilot_check import check_app
 from shared_projects import SharedProjects
 from sqlalchemy.engine import make_url
 from workspace_jobs import WorkspaceJobs
@@ -194,6 +196,9 @@ async def test_core_and_postgres() -> None:
                 gateway,
                 shared=SharedProjects(sync_repo, key),
                 sharing_tenants=frozenset([alice["tenant_id"]]),
+                sending_tenants=frozenset([alice["tenant_id"]]),
+                ocr_tenants=frozenset([alice["tenant_id"]]),
+                ocr=OcrConfig("https://parsecore.invalid", "synthetic"),
             )
         app = build_app(
             core, reader, tenants, public_origin="https://host.test", gateway=gateway, jobs=jobs
@@ -209,9 +214,7 @@ async def test_core_and_postgres() -> None:
                 db.flush()
             for who in (alice, bob):
                 db.add(TenantApp(app_id="mailhub", tenant_id=who["tenant_id"]))
-            db.add(
-                TenantMember(tenant_id=alice["tenant_id"], user_id=bob["user_id"], role="member")
-            )
+            db.add(TenantMember(tenant_id=alice["tenant_id"], user_id=bob["user_id"], role="admin"))
             db.commit()
 
         switched = await auth.post(
@@ -326,6 +329,7 @@ async def test_core_and_postgres() -> None:
             await writer.dispose()
 
         assert (await web.get("/readyz")).status_code == 200
+        await check_app(app, "https://host.test")
 
         async def read(identity, name):
             result = await web.get("/v1/mail/connections", headers=headers(identity))
@@ -343,7 +347,29 @@ async def test_core_and_postgres() -> None:
 
         await asyncio.gather(read(alice, "alice"), read(team, "team"), read(bob, "bob"))
         if os.getenv("MAILHUB_CHECK_BROWSER") == "1":
-            await _chrome(app, password, alice["tenant_id"], bool(jobs))
+            browser_invite = await auth.post(
+                f"/tenants/{alice['tenant_id']}/invitations",
+                headers=headers(alice),
+                json={"email": "browser@example.com", "role": "member"},
+            )
+            browser_invite.raise_for_status()
+            with (
+                patch("smtplib.SMTP_SSL") as smtp,
+                patch(
+                    "ocr._recognize",
+                    new=AsyncMock(return_value={"status": "extracted", "text": "附件测试内容"}),
+                ) as recognize,
+            ):
+                await _chrome(
+                    app,
+                    password,
+                    alice["tenant_id"],
+                    bool(jobs),
+                    browser_invite.json()["invite_url"],
+                )
+                if jobs:
+                    smtp.return_value.__enter__.return_value.send_message.assert_called_once()
+                    recognize.assert_awaited_once()
         await _browser_flow(app, auth, platform, alice, bob, password)
         principal, subjects = gateway.summarize.await_args.args
         assert principal.user_id == bob["user_id"] and principal.tenant_id == alice["tenant_id"]
@@ -472,6 +498,11 @@ async def _browser_flow(app, auth, platform, alice, bob, password):
             "password": password,
             "display_name": "New",
         }
+        check = await web.post(
+            "/v1/auth/invite/inspect", json={"invitation": invitation["invitation"]}
+        )
+        assert check.json() == {"organization": "Check alice", "account": "n***@example.com"}
+        assert "set-cookie" not in check.headers
         joined = await web.post("/v1/auth/invite", json=invitation)
         assert joined.status_code == 200, joined.text
         assert joined.json()["tenant_id"] == alice["tenant_id"] and not joined.json()["enabled"]
@@ -479,6 +510,24 @@ async def _browser_flow(app, auth, platform, alice, bob, password):
             await web.get(path, headers={"X-MailHub-Session": joined.json()["session_key"]})
         ).status_code == 403
         assert (await web.post("/v1/auth/invite", json=invitation)).status_code == 409
+        grant_path = f"/tenants/{alice['tenant_id']}/apps/mailhub/grants/{joined.json()['user_id']}"
+        admin = {"Authorization": "Bearer " + alice["access_token"]}
+        member = {"X-MailHub-Session": joined.json()["session_key"]}
+        grant = await auth.put(grant_path, headers=admin, json={})
+        grant.raise_for_status()
+        assert (await web.get("/v1/account")).json()["enabled"]
+        assert (await web.get(path, headers=member)).json()["data"] == []
+        if company["can_assist"]:
+            assert (await web.get("/v1/mail/outbox", headers=member)).status_code == 403
+            assert (
+                await web.post(
+                    "/v1/mail/send",
+                    headers=member,
+                    json={"preview_id": str(uuid4()), "confirmed": True},
+                )
+            ).status_code == 403
+        assert (await auth.delete(grant_path, headers=admin)).status_code == 204
+        assert (await web.get(path, headers=member)).status_code == 403
 
 
 class _TestMailbox:
@@ -497,10 +546,13 @@ class _TestMailbox:
         message = EmailMessage()
         message.set_content("请核对下周的项目验收安排。")
         message.add_attachment("需准备验收清单。", filename="checklist.txt")
+        message.add_attachment(
+            b"\x89PNG\r\n\x1a\nexample", maintype="image", subtype="png", filename="scan.png"
+        )
         return message.as_bytes()
 
 
-async def _chrome(app, password, target, extended):
+async def _chrome(app, password, target, extended, invitation):
     """Bridge Chrome to this in-memory ASGI fixture without publishing a test listener."""
     proc = await asyncio.create_subprocess_exec(
         "node",
@@ -514,7 +566,9 @@ async def _chrome(app, password, target, extended):
         await proc.stdin.drain()
 
     try:
-        await send({"password": password, "target": target, "extended": extended})
+        await send(
+            {"password": password, "target": target, "extended": extended, "invitation": invitation}
+        )
         async with asyncio.timeout(60):
             while line := await proc.stdout.readline():
                 request = json.loads(line)
