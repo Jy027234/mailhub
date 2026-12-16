@@ -35,6 +35,12 @@ _MODEL_CONTEXT_MESSAGES = 8
 _MODEL_PAYLOAD_CHARS = 22_000
 _MAX_FOLDER_OPTIONS = 20
 _MAX_MODEL_REPLY_CHARS = 1_500
+# A bare salutation needs neither mailbox access nor a model round trip.
+# Never match a prefix of a request or a turn bound to a tool or draft.
+_GREETING = re.compile(
+    r"(?:你好[呀啊吗]?|您好[呀啊]?|嗨|哈[喽啰]|在吗|早上好|早安|下午好|晚上好|hi|hello|hey)[\s。！!？?~～.]*",
+    re.I,
+)
 _SECRET_VALUE = re.compile(
     rf"(?:{AUTH_SECRET.pattern})\s*(?:是|为|is\b)?\s*[:：=]?\s*[a-z0-9_-]{{4,}}",
     re.I,
@@ -92,6 +98,7 @@ class ChatMessage(TypedDict):
     outbox_id: NotRequired[str]
     organize_id: NotRequired[str]
     project_query: NotRequired[bool]
+    greeting: NotRequired[bool]
     tracking_scope: NotRequired[str]
     mail_scope: NotRequired[str]
     mail_sources: NotRequired[list[dict[str, Any]]]
@@ -154,6 +161,8 @@ class ScreeningChat:
         """Keep UI history intact. Never reuse pre-reset turns in any model route."""
         result = []
         for item in messages:
+            if item.get("greeting"):
+                continue
             if after:
                 try:
                     if datetime.fromisoformat(
@@ -328,6 +337,31 @@ class ScreeningChat:
                 return await self._review_selected(
                     state, selection_request, message, context
                 )
+            if (
+                self.personal
+                and not (set(context or {}) - {"view"})
+                and _GREETING.fullmatch(message)
+            ):
+                view = (
+                    (context or {}).get("view") or state.get("last_view") or "mailbox"
+                )
+                state["last_view"] = view
+                for entry in (
+                    self._new_message("user", message),
+                    self._new_message(
+                        "assistant", "你好！今天想先看邮件，还是跟进项目？"
+                    ),
+                ):
+                    entry["greeting"] = True
+                    entry["project_query"] = True
+                    state["messages"].append(entry)
+                self._save_state(state)
+                return {
+                    "messages": state["messages"][hidden_count(state) :],
+                    "job": None,
+                    "view": view,
+                    "frontdesk": "greeting",
+                }
             route = None
             if (context or {}).get("scope") and (
                 not self.personal
@@ -1109,6 +1143,8 @@ class ScreeningChat:
                             record["resolution"] = item["resolution"]
                 if item.get("project_query") is True:
                     record["project_query"] = True
+                if item.get("greeting") is True:
+                    record["greeting"] = True
                 if item.get("tracking_scope"):
                     if scope is None and self.projects:
                         scope = self.projects.tracker.scope()

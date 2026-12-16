@@ -7,7 +7,7 @@ import pytest
 from local_host.ai import _ModelReply
 from local_host import personal, project_research
 from local_host.personal import Personal, Change, Proposal
-from local_host.screening_chat import ScreeningChat
+from local_host.screening_chat import ScreeningChat, ScreeningChatError
 from local_host.resume_screening import ScreeningError
 
 import test_resume_screening_service as fixtures
@@ -49,6 +49,63 @@ def action(d, verb, **fields):
     return Change(
         action=verb, scope=snapshot["scope"], version=snapshot["version"], **fields
     )
+
+
+async def test_greeting_preserves_history_without_reading_projects_or_routing(
+    screening, monkeypatch
+):
+    desk = desk_for(screening)
+    chat = ScreeningChat(desk.service, personal=desk)
+    tid = chat.snapshot()["conversation"]["id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(desk, "groups", lambda: pytest.fail("read projects"))
+        patch.setattr(frontdesk, "decide", lambda *a, **kw: pytest.fail("called model"))
+        for greeting in ("你好", "您好！", "在吗？", "Hello"):
+            reply = await chat.send(greeting, {"view": "projects"}, conversation_id=tid)
+            assert reply["frontdesk"] == "greeting" and reply["view"] == "projects"
+            assert reply["messages"][-2]["content"] == greeting
+            assert reply["messages"][-1]["role"] == "assistant"
+    assert len(chat.history()) == 8
+    assert not chat.model_history(chat.history(), "")
+    with pytest.raises(ScreeningChatError, match="chat_thread_changed"):
+        await chat.send("你好", conversation_id="f" * 32)
+    requests = []
+
+    async def decide(settings, text, context, **kwargs):
+        requests.append((text, context["selected"]))
+        return "answer", "已收到问题。"
+
+    monkeypatch.setattr(frontdesk, "decide", decide)
+    await chat.send("你好，今天要跟进哪些项目？")
+    await chat.send("你好", {"outbox_id": "draft"})
+    assert requests == [
+        ("你好，今天要跟进哪些项目？", {}),
+        ("你好", {"outbox_id": "draft"}),
+    ]
+
+
+async def test_routing_prompt_keeps_policy_tools_and_observations():
+    tool = dict(
+        capability_id="mailhub.project",
+        title="查项目",
+        description="查项目和待办",
+        score_breakdown={"lexical": 0.1},
+        required_scopes=["workspace.read"],
+        governance=dict(mode_if_selected="delegate"),
+        input_schema={"type": "object"},
+    )
+    data = dict(
+        user_request="进展？",
+        candidate_capabilities=[tool],
+        routing_policy={"safety": "preserve"},
+        context_summary=dict(title="must stay", query_language="zh"),
+        read_assist={"observations": [1]},
+    )
+    compact = json.loads(frontdesk.routing_prompt(json.dumps(data, ensure_ascii=False)))
+    assert compact.pop("candidate_capabilities") == [
+        {k: v for k, v in tool.items() if k not in ("title", "score_breakdown")}
+    ]
+    assert compact == {k: v for k, v in data.items() if k != "candidate_capabilities"}
 
 
 async def test_agentctl_selected_mail_objectives(screening, monkeypatch):

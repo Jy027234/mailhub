@@ -65,6 +65,52 @@ def capabilities(tenant):
     )
 
 
+def routing_prompt(raw: str) -> str:
+    """Keep the SDK's policy, evidence, tool order and contracts intact.
+
+    Discovery also emits search diagnostics and catalog bookkeeping on every
+    candidate. They are still available to the coordinator and its validators.
+    Put invariant instructions first so compatible gateways can reuse a prefix.
+    """
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(data, dict) or not isinstance(
+        data.get("candidate_capabilities"), list
+    ):
+        return raw
+    for tool in data["candidate_capabilities"]:
+        if not isinstance(tool, dict):
+            return raw
+        for field in (
+            "score_breakdown",
+            "search_scoring_version",
+            "search_score",
+            "query_language",
+            "catalog_version",
+            "schema_version",
+        ):
+            tool.pop(field, None)
+        if tool.get("title") and str(tool.get("description", "")).startswith(
+            tool["title"]
+        ):
+            tool.pop("title")
+        for field in (
+            "when_to_use",
+            "when_not_to_use",
+            "result_object_types",
+            "idempotency",
+            "rollback",
+        ):
+            if field in tool and tool[field] in ([], {}):
+                del tool[field]
+    for key in ("candidate_capabilities", "context_summary", "user_request"):
+        if key in data:
+            data[key] = data.pop(key)
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
 class Gateway:
     def __init__(self, settings, instruction=""):
         self.config = settings
@@ -111,7 +157,7 @@ class Gateway:
                 if attempt
                 else ""
             ),
-            user_prompt=messages[-1].content,
+            user_prompt=routing_prompt(messages[-1].content),
             max_tokens=max_tokens,
             json_mode=True,
             timeout=65,

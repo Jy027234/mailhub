@@ -133,8 +133,11 @@ describe("ResumeScreeningWorkspace", () => {
     expect(screen.getByText("已选 2 封邮件")).toBeTruthy();
     fireEvent.click(screen.getByRole("button",{name:/访客 two/}));
     await screen.findByRole("region",{name:"完整邮件视图"});
+    const input=screen.getByRole("textbox",{name:"消息"}) as HTMLTextAreaElement;
+    fireEvent.change(input,{target:{value:"后面再问"}});
     fireEvent.click(screen.getByRole("button",{name:"总结邮件"}));
     await screen.findByText("本次核实完毕");
+    expect(input.value).toBe("后面再问");
     expect(sendChat).toHaveBeenCalledWith(expect.objectContaining({context:{view:"mailbox",mail:{origin:"mailbox",ids:["two"],action:"summary",request_id:expect.stringMatching(/^[0-9a-f]{32}$/)}}}));
     fireEvent.click(screen.getByRole("button",{name:"返回邮件列表"}));
     await screen.findByText("已选 2 封邮件");
@@ -698,6 +701,61 @@ describe("ResumeScreeningWorkspace", () => {
     });
     expect(client.getJob).toHaveBeenCalledWith("job-2");
     intervalSpy.mockRestore();
+  });
+
+  it("echoes a greeting immediately, preserves the next draft and skips project reloads",async()=>{
+    let finish!:()=>void;
+    const waiting=new Promise<void>(resolve=>{finish=resolve});
+    const projects=vi.fn(async()=>({account:null,projects:[],coverage:{},unassigned:[]}));
+    const client=makeClient({
+      projects:projects as NonNullable<ResumeScreeningClient["projects"]>,
+      sendChat:vi.fn(async()=>{
+        await waiting;
+        return {frontdesk:"greeting",job:null,view:"projects" as const,messages:[
+          {id:"u",role:"user" as const,created_at:"2026-12-16",content:"你好"},
+          {id:"a",role:"assistant" as const,created_at:"2026-12-16",content:"您好，有什么可以帮忙？"},
+        ]};
+      }),
+    });
+    render(<ResumeScreeningWorkspace client={client}/>);
+    const input=await screen.findByRole("textbox",{name:"消息"}) as HTMLTextAreaElement;
+    const calls=projects.mock.calls.length;
+    fireEvent.change(input,{target:{value:"你好"}});
+    fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
+    expect(input.value).toBe("");
+    expect(input.readOnly).toBe(false);
+    expect(screen.getByText("你好").closest('[role="log"]')).toBeTruthy();
+    fireEvent.change(input,{target:{value:"下一条"}});
+    fireEvent.keyDown(input,{key:"Enter",ctrlKey:true});
+    fireEvent.submit(input.form!);
+    expect(client.sendChat).toHaveBeenCalledTimes(1);
+    await act(async()=>finish());
+    expect(screen.getByText("您好，有什么可以帮忙？")).toBeTruthy();
+    expect(screen.getAllByText("你好")).toHaveLength(1);
+    expect(input.value).toBe("下一条");
+    expect(projects).toHaveBeenCalledTimes(calls);
+  });
+
+  it.each([["验证码 567891","cancelled"],["密件抄送 blind@example.test","error"]])("hides sensitive pending text and recovers both drafts (%s)",async(message,outcome)=>{
+    let finish!:()=>void;
+    const waiting=new Promise<void>(resolve=>{finish=resolve});
+    const client=makeClient({sendChat:async()=>{
+      await waiting;
+      if(outcome==="error")throw new Error("offline");
+      return {frontdesk:"cancelled",job:null,messages:[]};
+    }});
+    render(<ResumeScreeningWorkspace client={client}/>);
+    const input=await screen.findByRole("textbox",{name:"消息"}) as HTMLTextAreaElement;
+    fireEvent.change(input,{target:{value:message}});
+    fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
+    expect(screen.getByRole("log").textContent).not.toMatch(/567891|blind@example.test/);
+    fireEvent.change(input,{target:{value:"下一条"}});
+    await act(async()=>finish());
+    expect(input.value).toBe("下一条");
+    fireEvent.click(screen.getByRole("button",{name:/切换草稿/}));
+    expect(input.value).toBe(message);
+    fireEvent.click(screen.getByRole("button",{name:/切换草稿/}));
+    expect(input.value).toBe("下一条");
   });
 
   it("reports a mocked chat service failure and keeps the request available to retry", async () => {
