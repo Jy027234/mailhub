@@ -62,11 +62,11 @@ it("requires opt-in for additional alerts and distinguishes postponed, handled a
   expect(ics).toContain("TRIGGER:-PT15M");
 });
 
-it("shows unscheduled priority reviews without a deadline or calendar export", () => {
+it.each([null, "", "未标日期", "2026-02-29", "2026-13-01"])("keeps undated priority reviews actionable and out of the calendar (due: %s)", due => {
   const { open, change } = panel([], {
     reminders: [{
       id: "review1", kind: "review", task: "task", group: "alpha", source: "mail", role: "",
-      project: "项目甲", text: "核对报价", high: true, due: null, estimated: false, dismissed: false,
+      project: "项目甲", text: "核对报价", high: true, due, estimated: !!due, overdue: !!due, dismissed: false,
     }],
   });
   fireEvent.click(screen.getByRole("button", { name: "提醒 1" }));

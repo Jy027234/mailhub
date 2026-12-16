@@ -1,3 +1,4 @@
+import { isHosted } from "./hosted-account.js";
 import { ArrowClockwiseIcon } from "@phosphor-icons/react/dist/csr/ArrowClockwise";
 import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
 import { CaretRightIcon } from "@phosphor-icons/react/dist/csr/CaretRight";
@@ -94,6 +95,7 @@ interface Grant {
   blocked:keyof typeof moveReasons | "";
 }
 const managementErrors:Record<string,string> = {
+  mail_execute_required: "当前平台账号没有邮箱管理权限，请联系组织管理员。",
   mailbox_single_folder:"请在同一个文件夹内选择邮件。",
   mailbox_management_denied:"当前审批策略不允许在工作台管理邮箱。",
   mailbox_inspection_failed:"无法核对服务器标记，请检查邮箱连接并刷新。",
@@ -194,7 +196,7 @@ function Management({request, ids, folders, disabled, onUnauthorized, onFlags, o
           <span>当前只读。开启后可修改同一文件夹内所选 {ids.length} 封邮件的服务器状态。授权限一次操作，5 分钟内有效。</span>
           <button type="button" disabled={locked} onClick={()=>void enable()}>开启邮箱管理</button>
         </> : confirmation ? <>
-          <span>确认将邮件「{access.subject||"（无主题）"}」从「{folderName(access.folder)}」移动到「{folderName(target)}」？原件会加密保留在本机，原文件夹中的邮件链接可能失效。</span>
+          <span>确认将邮件「{access.subject||"（无主题）"}」从「{folderName(access.folder)}」移动到「{folderName(target)}」？原件会加密保留在{isHosted() ? "服务端" : "本机"}，原文件夹中的邮件链接可能失效。</span>
           <button type="button" disabled={locked} onClick={()=>void apply("move")}>确认移动</button>
         </> : <>
           <span>服务器 · {folderName(access.folder)} · 未读 {flags.filter(f=>!f.read).length} 封 · 星标 {flags.filter(f=>f.star).length} 封</span>
@@ -472,7 +474,7 @@ export function MailboxPanel({request, open, onUnauthorized, selected, onSelecti
             {index.remote && <span>建立索引时，支持的附件将发送至已配置的解析服务。</span>}
             {!index.running && (index.indexed<data.total || index.outdated>0) &&
               <button type="button" disabled={!!loading || changing} onClick={()=>void updateIndex("start")}
-                title="只读下载全邮箱尚未索引的邮件原件，加密保存在本机">建立正文和附件索引</button>}
+                title={`只读下载全邮箱尚未索引的邮件原件，加密保存在${isHosted() ? "服务端" : "本机"}`}>建立正文和附件索引</button>}
           </>}
           {showScope && <>
             <strong>当前范围可见 {visible} 封 · 服务器报告 {reported} 封</strong>
@@ -485,7 +487,7 @@ export function MailboxPanel({request, open, onUnauthorized, selected, onSelecti
     </div>
     {index && !error && <>
       {index.running ? <div className="mb-progress">
-        <span role="status">{index.local?"整理本机缓存":"建立索引"} {index.done} / {index.total} 封</span>
+        <span role="status">{index.local?`整理${isHosted() ? "服务端" : "本机"}缓存`:"建立索引"} {index.done} / {index.total} 封</span>
         <button type="button" disabled={changing} onClick={()=>void updateIndex("cancel")}>取消索引</button>
       </div> : index.cancelled && <p role="status" className="mb-warning">已取消，已建索引保留</p>}
       {!!index.errors && <p role="alert" className="mb-warning">{index.errors} 封索引失败，请检查连接后重试。</p>}

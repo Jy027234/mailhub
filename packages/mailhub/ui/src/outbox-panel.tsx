@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { PaperclipIcon } from "@phosphor-icons/react/dist/csr/Paperclip";
 import { XIcon } from "@phosphor-icons/react/dist/csr/X";
 import type { OutboxAttachment, OutboxAttachmentInput, OutboxRecord, ResumeScreeningClient, ResumeScreeningFullMessage, WorkspaceRequest } from "./resume-screening.js";
+import { MessageDownload } from "./hosted-account.js";
 import "./outbox-panel.css";
 
 type OutboxClient = Pick<ResumeScreeningClient, "getOutbox" | "updateOutbox" | "sendOutbox" | "workspace">;
@@ -314,7 +315,7 @@ export function OutboxPanel(props: {
                   </div>
                   <p>{record.kind === "forward" ? "转发邮件" : record.kind === "reply" ? "回复邮件" : "撰写邮件"} · 更新于 {formatDate(record.updated_at)}</p>
                 </div>
-                {record.status === "sent" && record.items.length === 1 && record.items[0].status === "sent" ? <a className="resume-screening__button resume-screening__button--secondary" href={rawUrl(record.id, record.items[0].id)} download="mailhub-sent-message.eml">下载已发邮件 (.eml)</a> : null}
+                {record.status === "sent" && record.items.length === 1 && record.items[0].status === "sent" ? <MessageDownload className="resume-screening__button resume-screening__button--secondary" href={rawUrl(record.id, record.items[0].id)} download="mailhub-sent-message.eml">下载已发邮件 (.eml)</MessageDownload> : null}
               </div>
               {record.sender ? <p className="outbox-panel__sender">发件人：{record.sender}</p> : null}
               {record.has_source && props.client.workspace ? (
@@ -409,7 +410,7 @@ export function OutboxPanel(props: {
                           {record.status !== "draft" ? <small>已发副本：{copyStatusLabel(item.sent_copy_status)}</small> : null}
                         </div>
                         {record.source_job_id && item.source_result_id ? <button type="button" className="resume-screening__link-button" disabled={locked || changed} onClick={() => props.onOpenMessage(record.source_job_id!, item.source_result_id!)}>查看原邮件</button> : null}
-                        {item.status === "sent" ? <a href={rawUrl(record.id, item.id)} download="mailhub-sent-message.eml">下载此封 (.eml)</a> : null}
+                        {item.status === "sent" ? <MessageDownload href={rawUrl(record.id, item.id)} download="mailhub-sent-message.eml">下载此封 (.eml)</MessageDownload> : null}
                       </li>
                     ))}
                   </ul>
@@ -574,6 +575,7 @@ function isDefiniteRequestRejection(error: unknown): boolean {
 
 function outboxErrorMessage(error: unknown, fallback: string): string {
   const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "";
+  if (code === "mail_execute_required") return "当前平台账号没有发信权限，请联系组织管理员。";
   if (code === "mail_outbox_revision_conflict") return "这封草稿已被其他操作更新。请刷新最新版本后再保存或发送；当前编辑内容仍保留。";
   if (code === "mail_outbox_not_editable") return "这封邮件已不能作为草稿修改。请刷新状态后核对邮件记录。";
   if (code === "mail_outbox_not_sendable") return "这封邮件当前不能发送。请刷新状态后核对邮件记录。";

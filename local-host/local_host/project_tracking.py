@@ -469,7 +469,10 @@ class ProjectTracker:
                         exc, "code", "project_analysis_failed"
                     )
                     stats["error"] = state["failures"][sid]
-                    if isinstance(exc, GatewayError):
+                    if isinstance(exc, GatewayError) or getattr(exc, "code", "") in (
+                        "imap_provider_unavailable",
+                        "imap_auth_failed",
+                    ):
                         break
                 else:
                     stats["folders"][ref["folder"]]["seen"].append(h.uid)
@@ -503,13 +506,20 @@ class ProjectTracker:
             stats["duplicates"] += 1
             return
         raw = await asyncio.to_thread(
-            reader.fetch_by_uid,
-            cred,
-            ref["folder"],
-            ref["validity"],
-            h.uid,
-            max_bytes=MAX_MESSAGE_BYTES,
+            _cached_raw, self.workspace, _raw_cache_key(cache_identity(account), **ref)
         )
+        if raw is None:
+            raw = await asyncio.to_thread(
+                reader.fetch_by_uid,
+                cred,
+                ref["folder"],
+                ref["validity"],
+                h.uid,
+                max_bytes=MAX_MESSAGE_BYTES,
+            )
+        if raw is None:
+            raise ImapInventoryError("imap_message_not_returned")
+        self._check(discovery_key(account))
         parsed, _, refs, auto = await asyncio.to_thread(
             parse_project_mail, raw, self.workspace, cache_identity(account)
         )

@@ -1,5 +1,6 @@
+import { isHosted } from "./hosted-account.js";
 import {Desk} from "./workday.js";
-import {calendarDownload} from "./project-calendar.js";
+import {calendarDownload, validCalendarDay} from "./project-calendar.js";
 import { useContext,useEffect, useState, useRef } from "react";
 import "./assistant-panel.css";
 
@@ -99,9 +100,9 @@ const errors: Record<string, string> = {
   personal_paused: "请先启用记忆并恢复学习。",
   style_no_sample: "项目中还没有可供学习的本人发件。",
   personal_no_sources: "请先在项目跟踪中分析邮箱。",
-  reference_empty: "请提供资料或在本机配置知识库或公开来源。",
+  reference_empty: `请提供资料或在${isHosted() ? "服务端" : "本机"}配置知识库或公开来源。`,
   reference_no_match: "资料中没有找到可核对的相关内容，已保留已有参考。",
-  reference_unavailable: "无法读取配置的资料来源，请检查本机目录或网络。",
+  reference_unavailable: `无法读取配置的资料来源，请检查${isHosted() ? "服务端" : "本机"}目录或网络。`,
   reference_source_invalid: "资料包含敏感内容或来源配置不正确。",
   chat_busy: "正在分析，请稍后重试。",
   model_gateway_unconfigured: "请先在设置中连接模型。",
@@ -171,8 +172,8 @@ export function usePersonal(api: AssistantRequest | undefined, account: string, 
   return { data: account ? data : undefined, error, busy, change, reload: () => again((n) => n + 1) };
 }
 
-function calendar(r: Reminder) {
-  const start = new Date(Math.max(new Date(r.due+"T09:00:00+08:00").getTime(),Date.now()+30*60000));
+function calendar(r: Reminder, due: string) {
+  const start = new Date(Math.max(new Date(due+"T09:00:00+08:00").getTime(),Date.now()+30*60000));
   const title = (r.estimated ? "[预估] " : "") + r.project + " · " + r.text;
   return calendarDownload([{ id: r.id, title, start, alarm: true }]);
 }
@@ -224,7 +225,9 @@ export function AssistantPanel({
   );
   const question = d.items.find(conflict);
   const reminders = d.reminders.filter((r) => !r.dismissed);
-  const visibleReminders = d.reminders.filter((r) => reminderFilter === "全部提醒" || reminderStatus(r) === reminderFilter);
+  const visibleReminders = d.reminders
+    .filter((r) => reminderFilter === "全部提醒" || reminderStatus(r) === reminderFilter)
+    .map(r => validCalendarDay(r.due) ? r : {...r, due: null, estimated: false, overdue: false});
   const receipt = d.notification;
   const locked = d.temporary || d.paused;
   const selected =
@@ -655,7 +658,7 @@ export function AssistantPanel({
                   </>}
                   {!r.dismissed && <button onClick={() => run("snooze", { id: r.id }, "已延后两小时")}>两小时后提醒</button>}
                   {r.source && <button onClick={() => open(r.source)}>查看原件 ↗</button>}
-                  {r.due && <a href={calendar(r)} download={"MailHub-" + r.due + ".ics"}>
+                  {r.due && <a href={calendar(r, r.due)} download={"MailHub-" + r.due + ".ics"}>
                     导入日历
                   </a>}
                   <button onClick={() => run(r.dismissed ? "restore" : "dismiss", { id: r.id })}>
@@ -686,7 +689,7 @@ export function AssistantPanel({
                 </select>
               </label>
               <p>
-                按需分析补充资料及本机已配置的知识库和公开网页，相关摘录会交给当前模型。项目内容不会发送给网页。
+                按需分析补充资料及{isHosted() ? "服务端" : "本机"}已配置的知识库和公开网页，相关摘录会交给当前模型。项目内容不会发送给网页。
               </p>
               <textarea
                 aria-label="补充资料"

@@ -11,6 +11,7 @@ import hashlib
 import mimetypes
 import re
 import smtplib
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email import policy
 from email.headerregistry import Address
@@ -271,6 +272,7 @@ class MailOutbox:
 
     def __init__(self, service: ScreeningService) -> None:
         self.service = service
+        self.authorize_delivery: Callable[[], Awaitable[None]] | None = None
         self._tasks: dict[str, asyncio.Task[None]] = {}
 
     def initialize(self) -> None:
@@ -547,6 +549,8 @@ class MailOutbox:
         return _public(record)
 
     async def send(self, record_id: str, revision: int) -> dict[str, Any]:
+        if self.authorize_delivery is not None:
+            await self.authorize_delivery()
         record = self._owned(record_id)
         if record.get("revision") != revision:
             raise MailOutboxError("mail_outbox_revision_conflict")

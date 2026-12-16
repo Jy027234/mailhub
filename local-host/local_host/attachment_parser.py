@@ -63,8 +63,12 @@ _LIMIT = threading.BoundedSemaphore(2)
 _LOCKS = [threading.Lock() for _ in range(32)]
 
 
+def has_local_socket() -> bool:
+    return bool(os.getenv("MAILHUB_PARSECORE_SOCKET"))
+
+
 def engine() -> str:
-    if os.getenv("MAILHUB_PARSECORE_URL"):
+    if os.getenv("MAILHUB_PARSECORE_URL") or os.getenv("MAILHUB_PARSECORE_SOCKET"):
         return "service"
     if os.getenv("MAILHUB_PARSECORE_PYTHON"):
         return "local"
@@ -72,7 +76,11 @@ def engine() -> str:
 
 
 def version() -> str:
-    target = os.getenv("MAILHUB_PARSECORE_URL", "")
+    target = (
+        os.getenv("MAILHUB_PARSECORE_SOCKET")
+        or os.getenv("MAILHUB_PARSECORE_URL")
+        or ""
+    )
     return f"{engine()}-{VERSION}-2-" + hashlib.sha256(target.encode()).hexdigest()[:12]
 
 
@@ -134,6 +142,16 @@ def _local(suffix: str, data: bytes) -> dict[str, Any]:
 
 
 def _remote(suffix: str, data: bytes) -> dict[str, Any]:
+    socket = os.getenv("MAILHUB_PARSECORE_SOCKET")
+    if socket:
+        with httpx.Client(
+            transport=httpx.HTTPTransport(uds=socket), timeout=100, trust_env=False
+        ) as client:
+            return (
+                client.post("http://parser/parse/" + suffix, content=data)
+                .raise_for_status()
+                .json()
+            )
     # External deployments are opt-in. Never retry an upload on a different host.
     url = os.environ["MAILHUB_PARSECORE_URL"].rstrip("/")
     parsed = urlsplit(url)

@@ -11,7 +11,11 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from mailhub.connectors.imap_inventory import ImapInventoryError
+from mailhub.connectors.imap_inventory import (
+    BodySession,
+    ImapInventoryError,
+    ImapMailboxReader,
+)
 from mailhub.mime import MAX_MESSAGE_BYTES
 from local_host.attachment_parser import engine, needs_parse, parse_mail
 from local_host.mailbox_actions import management_routes
@@ -409,6 +413,7 @@ class MailboxIndex:
         validity: str,
         batch: dict[int, str],
         local: bool,
+        session: BodySession | None = None,
     ) -> dict[str, bytes]:
         identity = cache_identity(account)
         bodies: dict[str, bytes] = {}
@@ -430,14 +435,21 @@ class MailboxIndex:
             if wanted:
                 self._check(account)
                 try:
-                    fetched = await asyncio.to_thread(
-                        self.service.reader(account).fetch_many_by_uid,
-                        self.service.credential(account),
-                        folder,
-                        validity,
-                        wanted,
-                    )
-                except ImapInventoryError:
+                    if session is not None:
+                        fetched = await asyncio.to_thread(
+                            session.fetch, folder, validity, wanted
+                        )
+                    else:
+                        fetched = await asyncio.to_thread(
+                            self.service.reader(account).fetch_many_by_uid,
+                            self.service.credential(account),
+                            folder,
+                            validity,
+                            wanted,
+                        )
+                except ImapInventoryError as exc:
+                    if exc.code in ("imap_provider_unavailable", "imap_auth_failed"):
+                        raise
                     return bodies
                 self._check(account)
                 for body in fetched:
@@ -465,12 +477,19 @@ class MailboxIndex:
             if source := self.sources.get(key):
                 folder, validity, uid = source
                 by_folder[folder, validity].append((uid, key))
+        session = None
         try:
+            if not local:
+                reader = self.service.reader(account)
+                if isinstance(reader, ImapMailboxReader):
+                    session = BodySession(reader, self.service.credential(account))
             for (folder, validity), members in by_folder.items():
                 members.sort(reverse=True)
                 for start in range(0, len(members), 6):
                     batch = dict(members[start : start + 6])
-                    bodies = await self._batch(account, folder, validity, batch, local)
+                    bodies = await self._batch(
+                        account, folder, validity, batch, local, session
+                    )
                     for key in batch.values():
                         self._check(account)
                         try:
@@ -486,6 +505,9 @@ class MailboxIndex:
                     del bodies
         except Exception:
             progress["errors"] += progress["total"] - progress["done"]
+        finally:
+            if session is not None:
+                await asyncio.to_thread(session.close)
 
     def listing(self, query: ListQuery) -> Record:
         self.ensure(query.refresh)

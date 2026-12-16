@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from local_host.outbound import folder_list
+
+# The standalone host inherits its operator's settings. A hosted request or
+# background task must use only its own workspace's explicitly bound values.
+integration_settings: ContextVar[dict[str, str] | None] = ContextVar(
+    "mailhub_integrations", default=None
+)
+
+
+def integration(name: str) -> str:
+    scoped = integration_settings.get()
+    return os.getenv(name, "") if scoped is None else scoped.get(name, "")
+
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _PUBLIC_EXAMPLES = {

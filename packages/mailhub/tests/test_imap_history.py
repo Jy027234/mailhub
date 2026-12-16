@@ -412,6 +412,29 @@ def test_fetch_many_uses_peek_and_returns_per_uid_size_limit_results(
     assert session.selected_readonly is True
 
 
+def test_index_session_reuses_login_and_rechecks_validity(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _InventorySession(status_counts=[2], uids=(1, 2), bodies={1: b"a", 2: b"b"})
+    reader = _inventory_reader(monkeypatch, client)
+    logins = []
+
+    def connect(_: object) -> _InventorySession:
+        logins.append(True)
+        return client
+
+    monkeypatch.setattr(reader, "_connect", connect)
+    session = imap_inventory.BodySession(reader, {"username": "u", "password": "p"})
+    try:
+        assert session.fetch('"INBOX"', "77", [1])[0].raw_message == b"a"
+        assert session.fetch('"INBOX"', "77", [2])[0].raw_message == b"b"
+        with pytest.raises(imap_inventory.ImapInventoryError, match="imap_uidvalidity_changed"):
+            session.fetch('"INBOX"', "78", [1])
+    finally:
+        session.close()
+    assert len(logins) == 1 and client.selected_readonly
+    with pytest.raises(imap_inventory.ImapInventoryError, match="imap_session_closed"):
+        session.fetch('"INBOX"', "77", [1])
+
+
 def test_fetch_many_uses_literal_boundary_when_rfc822_size_is_inaccurate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

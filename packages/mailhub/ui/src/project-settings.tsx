@@ -1,3 +1,4 @@
+import { isHosted } from "./hosted-account.js";
 import { useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
@@ -255,7 +256,7 @@ function AgentFields({ agent }: { agent?: ProjectAgent }) {
         <input type="checkbox" name="include_attachments" defaultChecked={agent?.include_attachments ?? true} />
         将附件提取文本交给模型分析
       </label>
-      <p className="project-settings__hint">仅影响后续分析。附件仍在本机用于归属和敏感内容检查。建议需经人工确认，历史记录保留。</p>
+      <p className="project-settings__hint">仅影响后续分析。附件仍在{isHosted() ? "服务端" : "本机"}用于归属和敏感内容检查。建议需经人工确认，历史记录保留。</p>
       <div className="project-settings__grid">
         <label className="project-settings__field">
           汇报节奏
@@ -270,7 +271,7 @@ function AgentFields({ agent }: { agent?: ProjectAgent }) {
           <input name="report_time" type="time" required defaultValue={agent?.report_time ?? "18:00"} />
         </label>}
       </div>
-      {cadence !== "manual" && <p className="project-settings__hint">本机服务运行时定时汇总已确认事项，只保留最新一期，不自动发信。邮件同步需单独开启。</p>}
+      {cadence !== "manual" && <p className="project-settings__hint">{isHosted() ? "工作台" : "本机服务"}运行时定时汇总已确认事项，只保留最新一期，不自动发信。邮件同步需单独开启。</p>}
     </div>
   </details>;
 }
@@ -377,7 +378,7 @@ function ProjectEditor({ projects, selectedCode, working, change }: {
                   <input name="reviewers" defaultValue={selectedProject?.reviewers.join(", ")} spellCheck={false} />
                 </label>
               </div>
-              <p className="project-settings__hint">多个 ID 用逗号分隔。读者只能查看已确认报告，审核者可以查看原件并审批。两项留空时仅本机管理员可以访问。</p>
+              <p className="project-settings__hint">多个 ID 用逗号分隔。读者只能查看已确认报告，审核者可以查看原件并审批。两项留空时仅{isHosted() ? "工作台" : "本机"}管理员可以访问。</p>
             </details>
             {validation ? <p className="project-settings__error" role="alert">{validation}</p> : null}
             <div className="project-settings__actions">

@@ -3,7 +3,6 @@
 from __future__ import annotations
 import asyncio
 import logging
-import os
 from contextlib import suppress
 
 from collections import Counter
@@ -17,6 +16,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from mailhub.projects import BUSINESS_TZ
 from local_host.screening_store import cache_identity
+from local_host.config import integration
 from local_host.ai import call_structured_model
 from local_host.organizer import protected
 from local_host.project_discovery import PRIVATE, FOOTER
@@ -508,8 +508,8 @@ class Personal:
             "notification": notification,
             "channels": channels(),
             "research_available": bool(
-                os.getenv("MAILHUB_RESEARCH_FEEDS")
-                or os.getenv("MAILHUB_KNOWLEDGE_DIR")
+                integration("MAILHUB_RESEARCH_FEEDS")
+                or integration("MAILHUB_KNOWLEDGE_DIR")
             ),
             "engine": agentctl.__version__,
             "scope": scope,

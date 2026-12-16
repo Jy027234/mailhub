@@ -20,6 +20,7 @@ import { GatewayProfiles } from "./gateway-profiles.js";
 import { MailboxPanel } from "./mailbox-panel.js";
 import { OutboxPanel, type OutboxGuard } from "./outbox-panel.js";
 import { WorkspaceAppearanceProvider, WorkspaceAppearanceSettings } from "./workspace-appearance.js";
+import { AccountButton, HostedGate, hostedFetch, isHosted, MessageDownload, useHostedSession, type HostedSession } from "./hosted-account.js";
 
 export type ResumeScreeningJobStatus =
   | "queued"
@@ -262,7 +263,7 @@ class ResumeScreeningRequestError extends Error {
 }
 
 /** Same-origin API adapter. Secrets are submitted only in request bodies and are never retained here. */
-export const resumeScreeningApi: ResumeScreeningClient = {
+const workspaceApi = (request: WorkspaceRequest): ResumeScreeningClient => ({
   workspace: (path, options) => request("/api/workspace" + path, options),
   observeProject:(scope,project)=>request("/api/workspace/assistant/interest",{method:"POST",body:{scope,project}}),
   assistant: body=>request("/api/workspace/assistant",body?{method:"POST",body}:{}),
@@ -290,13 +291,16 @@ export const resumeScreeningApi: ResumeScreeningClient = {
   updateOutbox: (id, input) => request<OutboxRecord>(`/api/workspace/outbox/${encodeURIComponent(id)}`, { method: "PATCH", body: input }),
   sendOutbox: (id, input) => request<OutboxRecord>(`/api/workspace/outbox/${encodeURIComponent(id)}/send`, { method: "POST", body: input }),
   getFullMessage: (jobId, resultId) => request<ResumeScreeningFullMessage>(messagePath(jobId,resultId)),
-};
+});
+
+export const resumeScreeningApi = workspaceApi(request);
 
 async function request<T = unknown>(
   path: string,
   options: { method?: string; body?: unknown } = {},
+  session?: HostedSession,
 ): Promise<T> {
-  const response = await fetch(path, {
+  const init: RequestInit = {
     method: options.method ?? "GET",
     credentials: "same-origin",
     cache: "no-store",
@@ -305,13 +309,16 @@ async function request<T = unknown>(
       "Content-Type": "application/json",
     },
     ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
-  });
+  };
+  const response = session ? await hostedFetch(path, init, session) : await fetch(path, init);
   if (response.status === 401) throw new ResumeScreeningRequestError(response.status);
   if (!response.ok) {
     let code: string | null = null;
     try {
       const payload: unknown = await response.json();
       if (payload && typeof payload === "object" && "code" in payload && typeof payload.code === "string") code = payload.code;
+      else if (session && payload && typeof payload === "object" && "detail" in payload &&
+        typeof payload.detail === "string" && /^[a-z][a-z0-9_]{1,72}$/.test(payload.detail)) code = payload.detail;
     } catch {
       // The interface returns a safe generic error below; response bodies are never rendered directly.
     }
@@ -343,16 +350,25 @@ export interface ResumeScreeningWorkspaceProps {
 }
 
 export function ResumeScreeningWorkspace(props: ResumeScreeningWorkspaceProps) {
+  const workspace = <AccountWorkspace {...props} />;
+  return <WorkspaceAppearanceProvider>
+    {isHosted() ? <HostedGate>{workspace}</HostedGate> : workspace}
+  </WorkspaceAppearanceProvider>;
+}
+
+function AccountWorkspace(props: ResumeScreeningWorkspaceProps) {
   // Keep account-specific state and pending responses in the old component tree.
   const [accountVersion, setAccountVersion] = useState(0);
-  return <WorkspaceAppearanceProvider>
-    <WorkspaceContent {...props} key={accountVersion} afterSwitch={accountVersion > 0}
-      onSwitch={() => setAccountVersion(version => version + 1)} />
-  </WorkspaceAppearanceProvider>;
+  const session = useHostedSession();
+  const client = useMemo(() => session
+    ? workspaceApi((path, options) => request(path, options, session)) : props.client, [session, props.client]);
+  return <WorkspaceContent {...props} client={client} key={accountVersion} afterSwitch={accountVersion > 0}
+    onSwitch={() => setAccountVersion(version => version + 1)} />;
 }
 
 function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSwitch, onSwitch }:
   ResumeScreeningWorkspaceProps & { afterSwitch: boolean; onSwitch: () => void }) {
+  const hosted = useHostedSession();
   const [sessionState, setSessionState] = useState<"loading" | "ready" | "unauthenticated" | "failed">("loading");
   const [status, setStatus] = useState<ResumeScreeningStatus | null>(null);
   const [jobs, setJobs] = useState<ResumeScreeningJob[]>([]);
@@ -542,7 +558,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
         return null;
       }
       setSessionState("failed");
-      setPageError("暂时无法连接邮件服务。请确认 MailHub 本地服务正在运行，然后重试。");
+      setPageError(hosted ? "暂时无法连接邮件服务，请稍后重试。" : "暂时无法连接邮件服务。请确认 MailHub 本地服务正在运行，然后重试。");
       return null;
     }
   };
@@ -633,7 +649,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
 
   useEffect(() => {
     let alive = true;
-    const token = readSessionTokenFromFragment();
+    const token = hosted ? null : readSessionTokenFromFragment();
     if (token) removeFragmentFromAddressBar();
     void (async () => {
       if (token) {
@@ -889,9 +905,9 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
       const nextStatus = await refreshDashboard(selectedJob?.id);
       setActionNotice(nextStatus?.gateway.status === "ready" || gatewayResponseReady(check)
         ? "AI 服务连接检查已通过。"
-        : "AI 服务仍未就绪。请检查本机 AI 服务配置后重试。");
+        : hosted ? "AI 服务仍未就绪。请检查工作台设置后重试。" : "AI 服务仍未就绪。请检查本机 AI 服务配置后重试。");
     } catch (error) {
-      showActionError(error, setActionNotice, setSessionState, "连接检查未通过。请检查本机 AI 服务配置后重试。");
+      showActionError(error, setActionNotice, setSessionState, hosted ? "连接检查未通过。请检查工作台设置后重试。" : "连接检查未通过。请检查本机 AI 服务配置后重试。");
       await refreshDashboard(selectedJob?.id);
     } finally {
       setBusy(false);
@@ -949,7 +965,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
       if (["view","new","clear","open"].includes(command.action)) closeHistory();
       return true;
     } catch (error) {
-      showActionError(error,setActionNotice,setSessionState,"未能更新对话，请检查本机服务后重试。");
+      showActionError(error,setActionNotice,setSessionState,hosted ? "未能更新对话，请稍后重试。" : "未能更新对话，请检查本机服务后重试。");
       return false;
     } finally {
       setBusy(false);
@@ -1161,7 +1177,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
   return (
     <Desk.Provider value={personal.data&&!focusReport?{personal,ask,jump,observe:client.observeProject,projects:client.projects,refresh:()=>{personal.reload();refreshProjects(n=>n+1)}}:null}><main className={"resume-screening resume-screening--workspace " + (focusReport ? "is-discovery " : "") + (emailView && readingExpanded ? "is-reading-expanded " : "") + className} aria-label="MailHub 邮件工作台">
       <header className="resume-screening__topbar">
-        <a className="resume-screening__brand" href="/workspace" aria-label="MailHub 工作台首页" onClick={event => { if (editing) event.preventDefault(); }}>
+        <a className="resume-screening__brand" href={hosted ? "/workspace/" : "/workspace"} aria-label="MailHub 工作台首页" onClick={event => { if (editing) event.preventDefault(); }}>
           <span className="resume-screening__brand-mark" aria-hidden="true"><i /><i /><i /><i /></span>
           <span>MailHub</span>
         </a>
@@ -1179,6 +1195,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
           <button className="fd-entry desk-settings" type="button" disabled={editing} aria-label="设置" title="设置" onClick={() => { setActionNotice(""); setSettingsOpen(true); }}>
             <GearSixIcon size={23}/>
           </button>
+          {hosted && <AccountButton disabled={editing}/>}
         </div>
       </header>
 
@@ -1248,7 +1265,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
                   <strong>{message.resolution||"待确认的操作"}</strong>
                   {message.steps.map((step,i)=><details key={i}>
                     <summary>{step.outcome && <b>{step.outcome} · </b>}{({task:"待办",progress:"进展",event:step.remind?"到时提醒（北京时间）":"仅日程（北京时间）"})[step.kind]} · {step.expected_day && <>从 {step.expected_day} {step.expected_clock} 改至 </>}{[step.project,step.day,step.clock,step.text].filter(Boolean).join(" ")}
-                      {step.kind==="event" && step.remind && " · 按当前邮箱的机器人设置发送数量，未启用时仅在本机记录"}
+                      {step.kind==="event" && step.remind && ` · 按当前邮箱的机器人设置发送数量，未启用时仅在${hosted ? "工作台" : "本机"}记录`}
                     </summary>
                     <small>原件 {step.number} · {step.quote}</small>
                     {!step.outcome && !message.resolution && <div>
@@ -1312,7 +1329,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
               readOnly={workspaceBusy}
             />
             <div className="resume-screening__composer-footer">
-              <span>{focusedMail?"仅引用当前邮件范围":assistantMode?(personal.data?.temporary?"个人记忆已停用":personal.data?.paused?"已暂停学习":"直接说出变化，随时纠正我的理解"):organizing ? "只读整理，不发送或移动邮件" : projectMode ? "自动跟踪仅更新本机记录" : "草稿仅在你明确发送后寄出"}</span>
+              <span>{focusedMail?"仅引用当前邮件范围":assistantMode?(personal.data?.temporary?"个人记忆已停用":personal.data?.paused?"已暂停学习":"直接说出变化，随时纠正我的理解"):organizing ? "只读整理，不发送或移动邮件" : projectMode ? `自动跟踪仅更新${hosted ? "工作台" : "本机"}记录` : "草稿仅在你明确发送后寄出"}</span>
               <button className="resume-screening__button resume-screening__button--primary" type="submit" disabled={!canSend || !chatDraft.trim()} aria-label={chatLoading?"正在处理…":"发送消息"} title="发送消息 · Ctrl + Enter">
                 <PaperPlaneTiltIcon size={22} weight="bold"/>
               </button>
@@ -1482,7 +1499,7 @@ function MailboxSettings({account, disabled, canCheck, submit}: {
         </label>
       </div>)}
       <p className="resume-screening__field-help">请核对两个服务器均属于你的邮箱服务商。使用 SSL/TLS 连接，SMTP 端口 587 使用 STARTTLS。修改地址或端口后需重新输入授权码。</p>
-    </div> : <p className="resume-screening__field-help">自动识别常用邮箱，其他邮箱使用本机配置。企业邮箱可自定义服务器。</p>}
+    </div> : <p className="resume-screening__field-help">自动识别常用邮箱，其他邮箱使用{isHosted() ? "服务端" : "本机"}配置。企业邮箱可自定义服务器。</p>}
     <label>IMAP 客户端授权码
       <input type="password" autoComplete="new-password" maxLength={512} required disabled={disabled} value={code}
         onChange={event=>setCode(event.target.value)} aria-describedby="resume-screening-auth-help"/>
@@ -1543,7 +1560,7 @@ function SettingsDialog(props: {
           {props.workspace ? <GatewayProfiles request={props.workspace} gateway={props.gateway}
             onUpdated={props.onUpdated} onUnauthorized={props.onUnauthorized}/> : <>
           <div className="resume-screening__settings-section-head"><div><h3 id="resume-screening-ai-settings-heading">AI 服务</h3><p>用于项目分析、对话和简历筛选</p></div><StatusDot state={props.gateway.status === "ready" ? "ready" : props.gateway.status === "unavailable" ? "warning" : "missing"} label={gatewayLabel(props.gateway.status)} /></div>
-          {props.gateway.status === "ready" ? <p className="resume-screening__connected-summary">{props.gateway.model || "模型已配置"}{props.gateway.base_url ? " · " + props.gateway.base_url : ""} · 密钥保存在本机服务中</p> : <p className="resume-screening__setup-hint">连接 AI 服务后即可处理邮件和简历请求。</p>}
+          {props.gateway.status === "ready" ? <p className="resume-screening__connected-summary">{props.gateway.model || "模型已配置"}{props.gateway.base_url ? " · " + props.gateway.base_url : ""} · 密钥保存在{isHosted() ? "工作台" : "本机服务"}中</p> : <p className="resume-screening__setup-hint">连接 AI 服务后即可处理邮件和简历请求。</p>}
           <details className="resume-screening__disclosure" open={props.gateway.status !== "ready"}>
             <summary>{props.gateway.status === "ready" ? "修改 AI 服务配置" : "配置 AI 服务"}</summary>
             <form onSubmit={props.onGatewaySubmit} className="resume-screening__form-stack">
@@ -1590,7 +1607,7 @@ function EmailDetailView({ className, view, expanded, onToggleExpanded, onBack, 
     return <section className={"resume-screening--email-embedded is-loading " + className} aria-busy="true"><section className="resume-screening__state-card"><span className="resume-screening__spinner" aria-hidden="true" /><h2>正在读取完整邮件</h2><p>正在加载邮件正文和附件提取内容。</p><button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={onBack}>{backLabel}</button></section></section>;
   }
   if (view.state === "failed" || !view.message) {
-    return <section className={"resume-screening--email-embedded is-failed " + className}><section className="resume-screening__state-card"><h2>无法读取完整邮件</h2><p>邮件正文暂时无法加载。你可以重试，或下载原始邮件继续查看。</p><div className="resume-screening__email-actions"><button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={onBack}>{backLabel}</button><button type="button" className="resume-screening__button resume-screening__button--primary" onClick={onRetry}>重试读取</button><a className="resume-screening__button resume-screening__button--secondary" href={rawHref} download="mailhub-message.eml">下载原始邮件</a></div></section></section>;
+    return <section className={"resume-screening--email-embedded is-failed " + className}><section className="resume-screening__state-card"><h2>无法读取完整邮件</h2><p>邮件正文暂时无法加载。你可以重试，或下载原始邮件继续查看。</p><div className="resume-screening__email-actions"><button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={onBack}>{backLabel}</button><button type="button" className="resume-screening__button resume-screening__button--primary" onClick={onRetry}>重试读取</button><MessageDownload className="resume-screening__button resume-screening__button--secondary" href={rawHref} download="mailhub-message.eml">下载原始邮件</MessageDownload></div></section></section>;
   }
   const message = view.message;
   const recipients = Array.isArray(message.to) ? message.to.join("、") : message.to;
@@ -1605,7 +1622,7 @@ function EmailDetailView({ className, view, expanded, onToggleExpanded, onBack, 
         {!fromReport && <button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={onToggleExpanded} aria-pressed={expanded}>{expanded ? "恢复双栏" : "展开阅读"}</button>}
       </header>
       <article className="resume-screening__email-card">
-        <div className="resume-screening__email-head"><div><p className="resume-screening__eyebrow">原始邮件 · 只读</p><h2>{message.subject || "（无主题）"}</h2></div><a className="resume-screening__button resume-screening__button--secondary" href={rawHref} download="mailhub-message.eml">下载原始邮件 (.eml)</a></div>
+        <div className="resume-screening__email-head"><div><p className="resume-screening__eyebrow">原始邮件 · 只读</p><h2>{message.subject || "（无主题）"}</h2></div><MessageDownload className="resume-screening__button resume-screening__button--secondary" href={rawHref} download="mailhub-message.eml">下载原始邮件 (.eml)</MessageDownload></div>
         <dl className="resume-screening__email-meta">
           <div><dt>发件人</dt><dd>{message.sender || "未提供"}</dd></div>
           <div><dt>收件人</dt><dd>{recipients || "未提供"}</dd></div>
@@ -1622,7 +1639,7 @@ function EmailDetailView({ className, view, expanded, onToggleExpanded, onBack, 
             </article>
           )) : <p className="resume-screening__attachment-empty">这封邮件没有附件。</p>}
         </section>
-        <div className="resume-screening__email-bottom"><button type="button" className="resume-screening__back-button" onClick={onBack}>← {backLabel}</button><a className="resume-screening__button resume-screening__button--secondary" href={rawHref} download="mailhub-message.eml">下载原始邮件 (.eml)</a></div>
+        <div className="resume-screening__email-bottom"><button type="button" className="resume-screening__back-button" onClick={onBack}>← {backLabel}</button><MessageDownload className="resume-screening__button resume-screening__button--secondary" href={rawHref} download="mailhub-message.eml">下载原始邮件 (.eml)</MessageDownload></div>
       </article>
     </section>
   );
@@ -1871,7 +1888,7 @@ function CoverageDetails({ coverage, availableFolders }: { coverage: ResumeScree
 }
 
 function ScreeningLoading({ className }: { className: string }) {
-  return <main className={`resume-screening resume-screening--state ${className}`.trim()} aria-busy="true"><div className="resume-screening__state-card"><span className="resume-screening__spinner" aria-hidden="true" /><h1>正在打开邮件工作台</h1><p>正在确认本机登录状态。</p></div></main>;
+  return <main className={`resume-screening resume-screening--state ${className}`.trim()} aria-busy="true"><div className="resume-screening__state-card"><span className="resume-screening__spinner" aria-hidden="true" /><h1>正在打开邮件工作台</h1><p>{isHosted() ? "正在加载邮件和项目。" : "正在确认本机登录状态。"}</p></div></main>;
 }
 
 function ScreeningAccessState({ className, onRetry }: { className: string; onRetry: () => void }) {
@@ -1879,7 +1896,7 @@ function ScreeningAccessState({ className, onRetry }: { className: string; onRet
 }
 
 function ScreeningServiceFailure({ className, message, onRetry }: { className: string; message: string; onRetry: () => void }) {
-  return <main className={`resume-screening resume-screening--state ${className}`.trim()}><div className="resume-screening__state-card"><div className="resume-screening__state-icon is-warning" aria-hidden="true">!</div><p className="resume-screening__eyebrow">MAILHUB 本机工作台</p><h1>工作台暂时无法连接</h1><p>{message}</p><button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={onRetry}>重新连接</button></div></main>;
+  return <main className={`resume-screening resume-screening--state ${className}`.trim()}><div className="resume-screening__state-card"><div className="resume-screening__state-icon is-warning" aria-hidden="true">!</div><p className="resume-screening__eyebrow">{isHosted() ? "MailHub" : "MAILHUB 本机工作台"}</p><h1>工作台暂时无法连接</h1><p>{message}</p><button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={onRetry}>重新连接</button>{isHosted() && <AccountButton disabled={false}/>}</div></main>;
 }
 
 function StatusDot({ state, label }: { state: "ready" | "missing" | "warning" | "working" | "muted"; label: string }) {
@@ -1911,6 +1928,10 @@ function gatewayResponseReady(value: unknown): boolean {
 function showActionError(error: unknown, setNotice: (message: string) => void, setSessionState: (state: "loading" | "ready" | "unauthenticated" | "failed") => void, fallback: string) {
   if (isUnauthorized(error)) setSessionState("unauthenticated");
   const code = error instanceof ResumeScreeningRequestError ? error.code : null;
+  if (isHosted() && (code === "imap_host_unconfigured" || code === "smtp_host_unconfigured")) {
+    setNotice("请核对 IMAP 和 SMTP 服务器地址。在线工作台仅支持可从公网访问的邮箱服务器。");
+    return;
+  }
   if (code === "imap_host_unconfigured" || code === "mailbox_servers_incomplete") {
     setNotice("无法自动识别邮箱服务商。请填写自定义 IMAP 和 SMTP 服务器。");
     return;

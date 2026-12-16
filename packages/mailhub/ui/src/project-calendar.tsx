@@ -1,3 +1,4 @@
+import { isHosted } from "./hosted-account.js";
 import { FlagIcon } from "@phosphor-icons/react/dist/csr/Flag";
 import {Plan,TaskTools} from "./workday.js";
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
@@ -16,6 +17,13 @@ const todayInShanghai = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia
 
 interface CalendarEntry { id: string; title: string; start: Date | string; alarm?: boolean }
 const utcDateTime = (value: Date) => value.toISOString().replace(/[-:]/g, "").split(".")[0] + "Z";
+
+// Reject placeholders and dates that JavaScript would silently roll into another month.
+export function validCalendarDay(value: unknown): value is string {
+  if (typeof value !== "string" || !/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value + "T00:00:00Z");
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
 
 // RFC 5545 counts UTF-8 octets, including the leading space on continuation lines.
 const encoder = new TextEncoder();
@@ -121,7 +129,7 @@ function CalendarImport({preview, save, busy}: {preview: PreviewCalendar; save: 
       setPlan({...await preview(text), text});
     } catch (err) {
       setError(err instanceof Error && err.message === "unauthorized" ? "登录已过期，请重新登录。" :
-        "无法预览。请检查本机连接，并选择包含 1 至 500 项日程的 UTF-8 ICS 2.0 文件。");
+        `无法预览。请检查${isHosted() ? "网络" : "本机"}连接，并选择包含 1 至 500 项日程的 UTF-8 ICS 2.0 文件。`);
     } finally {
       setReading(false);
     }
@@ -129,13 +137,13 @@ function CalendarImport({preview, save, busy}: {preview: PreviewCalendar; save: 
   async function apply() {
     if (!plan || busy) return;
     if (await save("calendar-import", {text:plan.text, revision:plan.revision})) {
-      setNotice("已写入本机日历 " + changes + " 项，跳过 " + (plan.rows.length - changes) + " 项。");
+      setNotice(`已写入${isHosted() ? "工作台" : "本机"}日历 ` + changes + " 项，跳过 " + (plan.rows.length - changes) + " 项。");
       setPlan(null);
     } else setError("请重新选择文件并核对最新预览。");
   }
   return <details className="calendar-import">
     <summary>导入或更新日程（ICS）</summary>
-    <p>仅在本机按 UID 同步名称和开始时间，不启用到时提醒，保留本地编辑和删除记录。支持全天、UTC 和 Asia/Shanghai 整分钟日程，跳过重复日程。不会删除文件中缺少的日程。</p>
+    <p>仅在{isHosted() ? "工作台" : "本机"}按 UID 同步名称和开始时间，不启用到时提醒，保留{isHosted() ? "工作台" : "本地"}编辑和删除记录。支持全天、UTC 和 Asia/Shanghai 整分钟日程，跳过重复日程。不会删除文件中缺少的日程。</p>
     <input type="file" aria-label="选择 ICS 文件" accept=".ics,text/calendar" disabled={busy || reading}
       onChange={e=>{const file=e.target.files?.[0]; e.target.value=""; if(file) void read(file);}}/>
     {reading && <p role="status">正在预览…</p>}
@@ -181,7 +189,7 @@ function CalendarMail({source, open}: {source: Source; open: Controls["open"]}) 
 
 export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:select,previewCalendar}:Props) {
   const today = todayInShanghai();
-  const day=selectedDay??today;
+  const day=validCalendarDay(selectedDay) ? selectedDay : today;
   const [draft,setDraft] = useState<CalendarEvent|null>(null);
   const [agenda,setAgenda] = useState(false);
   const editor = useRef<HTMLFormElement>(null);
@@ -216,15 +224,22 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
   const conflicts = (e: CalendarEvent) => (counts.get(slot(e)) ?? 0) > 1;
   const clashes = draft ? events.filter(e => e.id !== draft.id && slot(e) === slot(draft)) : [];
   const download = useMemo(() => {
-    const saved = (report?.events ?? []).flatMap(e => e.id ? [{
-      id: e.id, title: e.title, start: e.clock ? new Date(e.day + "T" + e.clock + ":00+08:00") : e.day,
-    }] : []);
-    return saved.length ? { count: saved.length, href: calendarDownload(saved) } : null;
+    const saved: CalendarEntry[] = [];
+    let skipped = 0;
+    for (const e of report?.events ?? []) {
+      if (!e.id) continue;
+      if (!validCalendarDay(e.day) || (e.clock !== "" && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(e.clock))) {
+        skipped++;
+        continue;
+      }
+      saved.push({id: e.id, title: e.title, start: e.clock ? new Date(e.day + "T" + e.clock + ":00+08:00") : e.day});
+    }
+    return {count: saved.length, skipped, href: saved.length ? calendarDownload(saved) : null};
   }, [report?.events]);
   const dated = tasks.filter(({t})=>t.due && !t.done);
   const schedule = events.filter(e=>e.day===day);
   const channel = report?.calendar_channel;
-  const delivery = channel ? channel + " · 仅发送数量" : channel === "" ? "仅在本机记录，不外发" : "未启用机器人时仅在本机记录";
+  const delivery = channel ? channel + " · 仅发送数量" : channel === "" ? `仅在${isHosted() ? "工作台" : "本机"}记录，不外发` : `未启用机器人时仅在${isHosted() ? "工作台" : "本机"}记录`;
   const status = (event: CalendarEvent) => {
     if (!event.remind) return "仅日程";
     const receipt = event.id && report?.calendar_receipts?.[event.id];
@@ -245,7 +260,7 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
   const upcoming = [
     ...dated.map(({t,name})=>({date:t.due!,text:(t.estimated?"预计 · ":"待办 · ")+name})),
     ...events.map(e=>({date:e.day,text:(e.clock || "全天")+" · "+e.title})),
-  ].filter(x=>x.date>=today && x.date<until).sort((a,b)=>a.date.localeCompare(b.date));
+  ].filter(x=>x.date>=today && x.date<until && validCalendarDay(x.date)).sort((a,b)=>a.date.localeCompare(b.date));
   return <section className="project-calendar" aria-label="项目日历">
     <header>
       <h2>{year} 年 {month} 月</h2>
@@ -259,9 +274,10 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
     </header>
     <div className="project-calendar__legend">
       <span>北京时间</span><span>待办 · ! 含高优先级</span><span>日程</span><span>邮件</span>
-      {download && <a href={download.href} download="MailHub-calendar.ics">
-        导出全部日程（{download.count} 项，ICS）
+      {download.href && <a href={download.href} download="MailHub-calendar.ics">
+        {download.skipped ? "导出有效日程" : "导出全部日程"}（{download.count} 项，ICS）
       </a>}
+      {download.skipped > 0 && <span role="status">{download.skipped} 项日程的日期或时间无效，未导出。</span>}
     </div>
     {previewCalendar && <CalendarImport preview={previewCalendar} save={save} busy={busy || !!draft}/>}
     <div className="project-calendar__layout">
@@ -307,7 +323,7 @@ export function ProjectCalendar({report,tasks,open,busy,save,selectedDay,setDay:
           {!!clashes.length && <small className="calendar-conflict" role="alert">
             时间冲突 · {draft.clock || "全天"} 已有「{clashes.map(e => e.title).join("」「")}」。可修改时间或继续保存。
           </small>}
-          <small>{draft.remind ? `北京时间 ${draft.day} ${draft.clock || "请填写时间"} · ${delivery}。按当前邮箱的通知设置投递，停机期间的提醒将在服务恢复后补发。` : "仅保存在当前邮箱的本机日历中。"}</small>
+          <small>{draft.remind ? `北京时间 ${draft.day} ${draft.clock || "请填写时间"} · ${delivery}。按当前邮箱的通知设置投递，停机期间的提醒将在服务恢复后补发。` : `仅保存在当前邮箱的${isHosted() ? "工作台" : "本机"}日历中。`}</small>
           <div>
             <button type="submit" disabled={busy || !draft.title.trim()}>保存</button>
             <button type="button" disabled={busy} onClick={()=>setDraft(null)}>取消</button>

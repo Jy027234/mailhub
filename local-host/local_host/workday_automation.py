@@ -5,30 +5,32 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import os
 import time
 from urllib.parse import urlencode
 import httpx
 
 from local_host.resume_screening import ScreeningError, cache_key
+from local_host.config import integration
 
 
 def channels():
     return [
-        k for k in ("wecom", "dingtalk") if os.getenv("MAILHUB_" + k.upper() + "_TOKEN")
+        k
+        for k in ("wecom", "dingtalk")
+        if integration("MAILHUB_" + k.upper() + "_TOKEN")
     ]
 
 
 def endpoint(channel):
     if channel not in channels():
         raise ScreeningError("reference_unavailable")
-    token = os.environ["MAILHUB_" + channel.upper() + "_TOKEN"]
+    token = integration("MAILHUB_" + channel.upper() + "_TOKEN")
     if channel == "wecom":
         return "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?" + urlencode(
             {"key": token}
         )
     params = {"access_token": token}
-    secret = os.getenv("MAILHUB_DINGTALK_SECRET")
+    secret = integration("MAILHUB_DINGTALK_SECRET")
     if secret:
         stamp = str(int(time.time() * 1000))
         signed = hmac.new(

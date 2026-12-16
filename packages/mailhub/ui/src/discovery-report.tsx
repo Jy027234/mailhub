@@ -1,3 +1,4 @@
+import { isHosted } from "./hosted-account.js";
 import { ArrowClockwiseIcon } from "@phosphor-icons/react/dist/csr/ArrowClockwise";
 import { DotsThreeIcon } from "@phosphor-icons/react/dist/csr/DotsThree";
 import { ArrowRightIcon } from "@phosphor-icons/react/dist/csr/ArrowRight";
@@ -91,7 +92,7 @@ function TrackerActions({tabs,report,tracking,save,busy,model,onGateway}: Props)
         </details>
       </div>
     </div>
-    {!enabled && <p className="project-panel__meta">开启后，本机服务每 {tracking.interval} 分钟只读检查{tracking.folders.join("和")}，将业务邮件和附件的脱敏节选交给所配置的模型，自动归类并更新待办。</p>}
+    {!enabled && <p className="project-panel__meta">开启后，{isHosted() ? "工作台" : "本机服务"}每 {tracking.interval} 分钟只读检查{tracking.folders.join("和")}，将业务邮件和附件的脱敏节选交给所配置的模型，自动归类并更新待办。</p>}
     {(tracking.error || tracking.retry > 0) && <p role="alert" className="project-panel__warning">
       {problem} {tracking.retry > 0 && tracking.retry + " 封待重试。"}{enabled ? "下次检查将自动重试。" : "请手动重试。"}
     </p>}

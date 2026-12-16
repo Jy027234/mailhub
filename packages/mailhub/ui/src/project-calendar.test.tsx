@@ -84,6 +84,15 @@ it("marks saved conflicts and exports escaped, folded, timezone-safe ICS across 
   expect(plain).not.toContain("VALARM");
 });
 
+it("keeps valid events exportable when a saved day or time is invalid", () => {
+  show([meeting, {...meeting, id:"m2", day:"2026-02-29"}, {...meeting, id:"m3", clock:"24:00"}]);
+  const ics = decodeURIComponent(screen.getByRole<HTMLAnchorElement>("link",{name:/导出.*日程/}).href);
+  expect(ics).toContain("UID:m1@mailhub.local");
+  expect(ics).not.toContain("UID:m2@");
+  expect(ics).not.toContain("UID:m3@");
+  expect(screen.getByText(/2 项日程.*未导出/)).toBeTruthy();
+});
+
 it("requires a Beijing time for explicit reminders and explains local-only delivery", async () => {
   const save = show([]);
   fireEvent.click(screen.getByRole("button", {name:/新建日程/}));

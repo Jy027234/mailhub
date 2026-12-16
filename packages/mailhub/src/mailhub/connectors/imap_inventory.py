@@ -20,6 +20,7 @@ from email import policy
 from email.header import decode_header, make_header
 from email.parser import BytesParser
 from email.utils import getaddresses, parsedate_to_datetime
+from threading import Lock
 
 from mailhub.connectors.endpoints import imap_endpoint
 from mailhub.mime import MAX_MESSAGE_BYTES
@@ -101,6 +102,51 @@ class MailboxSnapshot:
     complete: bool
     coverage_scope: str
     gaps: tuple[str, ...]
+
+
+class BodySession:
+    """One read-only login across bounded batches for a single mailbox scan."""
+
+    def __init__(self, reader: ImapMailboxReader, credential: Mapping[str, str]) -> None:
+        self.reader = reader
+        self.credential = dict(credential)
+        self.client: imaplib.IMAP4_SSL | None = None
+        self.lock = Lock()
+        self.closed = False
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            self.credential.clear()
+            self._disconnect()
+
+    def _disconnect(self) -> None:
+        if self.client is not None:
+            _logout(self.client)
+            self.client = None
+
+    def fetch(self, folder: str, validity: str, uids: Sequence[int]) -> tuple[MessageBody, ...]:
+        if not 1 <= len(uids) <= 25 or any(type(uid) is not int or uid < 1 for uid in uids):
+            raise ValueError("imap_uid_batch_invalid")
+        mailbox = _folder_ref(folder)
+        with self.lock:
+            if self.closed:
+                raise ImapInventoryError("imap_session_closed")
+            reconnect = self.client is not None
+            while True:
+                if self.client is None:
+                    self.client = self.reader._connect(self.credential)
+                try:
+                    _select_readonly(self.client, mailbox, validity)
+                    return _fetch_bodies(self.client, uids, MAX_MESSAGE_BYTES)
+                except ImapInventoryError:
+                    self._disconnect()
+                    raise
+                except (imaplib.IMAP4.error, OSError) as exc:
+                    self._disconnect()
+                    if not reconnect:
+                        raise ImapInventoryError("imap_body_fetch_failed") from exc
+                    reconnect = False
 
 
 class ImapMailboxReader:

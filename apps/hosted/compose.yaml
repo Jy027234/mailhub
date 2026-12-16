@@ -1,0 +1,56 @@
+name: mailhub-unified
+services:
+  parser:
+    image: mailhub-parsecore:bounded
+    entrypoint: ["python","-B","/worker/parse_socket.py"]
+    restart: unless-stopped
+    init: true
+    user: "65534:65534"
+    network_mode: none
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=512m"]
+    volumes:
+      - ./parser:/worker:ro
+      - ./socket:/run/parser
+    cpus: 4
+    mem_limit: 4g
+    pids_limit: 256
+    logging: {driver: none}
+  workspace:
+    image: mailhub-workspace:${RELEASE:?required}
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    user: "65534:65534"
+    init: true
+    depends_on: [parser]
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=192m"]
+    environment:
+      MAILHUB_HOSTED_CONFIG: /run/secrets/hosted.json
+      HOME: /tmp
+    volumes:
+      - ./private/hosted.json:/run/secrets/hosted.json:ro
+      - ./data:/srv/data
+      - ./knowledge:/srv/knowledge:ro
+      - ./socket:/run/parser:ro
+      - ../mailhub-pilot/publicca.pem:/usr/local/lib/python3.12/site-packages/certifi/cacert.pem:ro
+    ports: ["127.0.0.1:8191:8000"]
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/readyz',timeout=5)"]
+      interval: 20s
+      start_interval: 2s
+      start_period: 20s
+      timeout: 8s
+      retries: 4
+    pids_limit: 256
+    mem_limit: 4g
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+networks:
+  default:
+    external: true
+    name: mailhub-pilot_default

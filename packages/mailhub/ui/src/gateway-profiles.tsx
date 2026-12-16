@@ -1,3 +1,4 @@
+import { isHosted } from "./hosted-account.js";
 import { useEffect, useState } from "react";
 import type { ResumeScreeningGateway, WorkspaceRequest } from "./resume-screening.js";
 import "./gateway-profiles.css";
@@ -32,7 +33,7 @@ const blank = { id: "", name: "", model: "", base_url: "", current: false };
 const link = "resume-screening__link-button";
 const errors: Record<string, string> = {
   model_gateway_key_required: "请输入此地址对应的密钥。",
-  model_gateway_url_invalid: "请输入 HTTPS 基础地址，本机可用 HTTP。地址中不能包含账号、密码或查询参数。",
+  model_gateway_url_invalid: isHosted() ? "请输入公开的 HTTPS 基础地址。地址中不能包含账号、密码或查询参数。" : "请输入 HTTPS 基础地址，本机可用 HTTP。地址中不能包含账号、密码或查询参数。",
   model_gateway_auth_failed: "认证失败，请检查密钥和模型权限。",
   model_gateway_model_invalid: "请检查模型 ID 和访问权限。",
   model_gateway_endpoint_not_found: "找不到接口，请核对基础地址和模型 ID。",
@@ -181,7 +182,7 @@ export function GatewayProfiles({ request, gateway, onUpdated, onUnauthorized }:
     </form>}
     {draft && <form className="resume-screening__form-stack" onSubmit={e => { e.preventDefault(); void run("save", draft); }}>
       <strong>{draft.id ? "编辑模型" : "新增模型"}</strong>
-      <small>仅支持兼容 OpenAI Chat Completions、可返回 JSON 的服务。填写基础地址，系统会追加 /chat/completions。密钥在本机加密保存。</small>
+      <small>仅支持兼容 OpenAI Chat Completions、可返回 JSON 的服务。填写基础地址，系统会追加 /chat/completions。密钥在{isHosted() ? "服务端" : "本机"}加密保存。</small>
       <label>配置名称（可选）<input disabled={!!busy} maxLength={100} value={draft.name} onChange={e => setDraft({...draft, name:e.target.value})}/></label>
       <label>基础地址<input type="url" disabled={!!busy} required maxLength={1000} placeholder="https://api.example.com/v1" value={draft.base_url}
         onChange={e => { setKey(""); setDraft({...draft, base_url:e.target.value}); }}/></label>

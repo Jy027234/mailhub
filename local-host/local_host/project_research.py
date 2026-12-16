@@ -5,7 +5,6 @@ from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from ipaddress import ip_address
 import json
-import os
 from pathlib import Path
 import re
 import socket
@@ -19,6 +18,7 @@ from mailhub.intelligence import _INJECTION_RE
 from mailhub.mime import MAX_MESSAGE_BYTES, _html_to_text
 from mailhub.projects import BUSINESS_TZ
 from local_host import attachment_parser
+from local_host.config import integration
 from local_host.ai import _STRUCTURED_INPUT_CHARS, call_structured_model
 from local_host.organizer import protected
 from local_host.resume_screening import ScreeningError, cache_key
@@ -112,13 +112,13 @@ def _rank(rows, terms):
 
 
 def knowledge(terms=None):
-    directory = os.getenv("MAILHUB_KNOWLEDGE_DIR")
+    directory = integration("MAILHUB_KNOWLEDGE_DIR")
     if not directory:
         return []
     terms = terms or {}
     text_types = {".md", ".txt", ".csv", ".tsv"}
     types = text_types.copy()
-    if attachment_parser.engine() == "local":
+    if attachment_parser.engine() == "local" or attachment_parser.has_local_socket():
         types.update(attachment_parser.EXTENSIONS)
     root = Path(directory).resolve(strict=True)
     paths = sorted(
@@ -158,7 +158,12 @@ def knowledge(terms=None):
                 if not attachment_parser._validate(suffix, data):
                     raise ValueError
                 with attachment_parser._LIMIT:
-                    result = attachment_parser._local(suffix, data)
+                    parse = (
+                        attachment_parser._remote
+                        if attachment_parser.has_local_socket()
+                        else attachment_parser._local
+                    )
+                    result = parse(suffix, data)
                 if result["status"] not in ("extracted", "partial"):
                     raise ValueError
                 text = result["text"]
@@ -246,7 +251,7 @@ async def _fetch(client, url):
 
 
 async def public_sources(terms=None):
-    urls = os.getenv("MAILHUB_RESEARCH_FEEDS", "").splitlines()
+    urls = integration("MAILHUB_RESEARCH_FEEDS").splitlines()
     if not urls:
         return []
     rows = []

@@ -1,3 +1,4 @@
+import { isHosted } from "./hosted-account.js";
 import { ArrowsOutSimpleIcon } from "@phosphor-icons/react/dist/csr/ArrowsOutSimple";
 import { AssistantAnswer } from "./assistant-answer.js";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -80,7 +81,7 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
   const version = useRef(0);
   const handleError = useCallback((err: unknown) => {
     if (err instanceof Error && err.message === "unauthorized") onUnauthorized();
-    else setError(issues[err instanceof Error ? err.message : ""] || "操作未完成，请检查本机服务并重试。");
+    else setError(issues[err instanceof Error ? err.message : ""] || `操作未完成，请检查${isHosted() ? "工作台" : "本机服务"}并重试。`);
   }, [onUnauthorized]);
 
   const refresh = useCallback(async (selected = code) => {
@@ -236,7 +237,7 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
           {agent && <p className="project-panel__meta">
             {agent.responsibility && <>{agent.responsibility} · </>}
             跟踪{agent.kinds.map(kind => kinds[kind]).join("、")} · {agent.include_attachments ? "含附件" : "仅主题与正文"} · {" "}
-            {agent.cadence === "manual" ? "手动查看" : (agent.cadence === "day" ? "每日 " : "每周五 ") + agent.report_time + "（北京时间）生成本地" + periods[agent.cadence]}
+            {agent.cadence === "manual" ? "手动查看" : (agent.cadence === "day" ? "每日 " : "每周五 ") + agent.report_time + `（北京时间）生成${isHosted() ? "" : "本地"}` + periods[agent.cadence]}
           </p>}
           {scheduled && <details>
             <summary>上次自动生成的{periods[scheduled.period]} · {scheduled.date} {scheduled.generated_at.slice(11,16)}（北京时间）</summary>
@@ -249,7 +250,7 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
             <AssistantAnswer text={report.text}/>
             <div className="project-panel__actions">
               <a className={link} href={"data:text/plain;charset=utf-8," + encodeURIComponent(report.text)} download={selected + "-" + report.date + "-" + periods[report.period] + ".txt"}>下载报告</a>
-              <span>本地跟踪清单</span>
+              <span>{isHosted() ? "跟踪清单" : "本地跟踪清单"}</span>
             </div>
           </article>
           {report.changes.length>0 && <details>

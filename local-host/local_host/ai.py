@@ -9,6 +9,7 @@ code. Callers can then distinguish a model result from a local rules result.
 from __future__ import annotations
 
 import json
+import os
 import re
 import ssl
 from dataclasses import dataclass
@@ -133,6 +134,13 @@ async def _request_chat_model(
     }
     if json_mode:
         request_body["response_format"] = {"type": "json_object"}
+        # Only the configured compatible gateway accepts this OpenAI extension.
+        if (
+            base_url
+            and base_url == os.getenv("MAILHUB_FAST_JSON_ENDPOINT")
+            and model.startswith("deepseek-v4")
+        ):
+            request_body["reasoning_effort"] = "none"
     async with httpx.AsyncClient(
         timeout=timeout, follow_redirects=False, transport=transport
     ) as client:
