@@ -4,10 +4,10 @@
 
 ## 首次安装
 
-准备 Python 3.11 或以上版本（带 `venv`、`ensurepip` 和 `py.exe` 或 `python.exe`）、Node.js 24.x 和 npm。若要使用本机 ParseCore，建议直接安装 Windows x64 Python 3.13。在线安装需能访问 pip 和 npm 包源。Agentctl 另需已登录的 GitHub CLI 对私有库 `Jy027234/Agent` 的 `v0.3.0b8` 发布有读取权限，或使用下方离线发布目录。
+准备 Python 3.11 或以上版本（带 `venv`、`ensurepip` 和 `py.exe` 或 `python.exe`）、Node.js 24.x 和 npm。若要使用本机 ParseCore，建议直接安装 Windows x64 Python 3.13。在线安装需能访问 pip 和 npm 包源。本版 Agentctl 使用私有 Beta 包。首次安装准备与 [版本锁](agentctl.lock.json) 匹配的 wheel，目录参数见下方示例。
 
 ```powershell
-.\local-host\scripts\install_workspace.ps1
+.\local-host\scripts\install_workspace.ps1 -AgentctlReleaseDirectory 'D:\media\agentctl'
 .\local-host\scripts\start_product.ps1
 ```
 
@@ -38,13 +38,7 @@
 
 ## 使用离线材料
 
-只缺私有发布权限时，指定 `-AgentctlReleaseDirectory 'D:\media\agentctl'` 即可。目录需包含这三个原始文件。
-
-- `agentctl_core-0.3.0b8-py3-none-any.whl`
-- `SHA256SUMS`
-- `release-manifest.json`
-
-脚本核对校验和、固定版本、发布提交和 wheel 摘要，将验证过的文件缓存到 `local-host/data/runtime/release-0.3.0b8`。也可预先放在该目录。显式指定的目录缺文件时直接报错，不会改用 GitHub 下载。
+将完整的 `agentctl_core-0.3.0b8+frontdesk.20261217.3-py3-none-any.whl` 放入要传给 `-AgentctlReleaseDirectory` 的目录。安装脚本按仓库锁定的 SHA-256 校验，缓存至 `local-host/data/runtime/release-<版本>`。后续启动使用本机缓存。旧版目录可保留用于配套回退。缺少文件或摘要不符会停止安装。
 
 ParseCore 可使用现有本地 Git 仓库，或由可信发布方在有源码的机器导出如下 ZIP。通过独立可信渠道提供 SHA-256。接收方不要用待验文件自行生成期望值。
 

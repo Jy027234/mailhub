@@ -6,13 +6,13 @@
 
 ## Frontdesk 个人助理
 
-[功能和记忆管理说明](../docs/frontdesk-personal-assistant.md)中列出了实际能力及边界。工作台启动脚本使用 MailHub 自己的 Agentctl 0.3.0b8。首次安装需要已登录的 GitHub CLI 对 Jy027234/Agent 私有发布包有读取权限，或事先将该版本的 wheel、SHA256SUMS 和 release-manifest.json 放入 local-host/data/runtime/release-0.3.0b8/。安装脚本会校验版本、发布提交和 SHA-256。全局 CLI 与其他产品的运行环境保持原样。更新本地代码后，重启本机服务才能应用 Python 端变更。
+[功能和记忆管理说明](../docs/frontdesk-personal-assistant.md)中列出了实际能力及边界。工作台与云端共用 [Agentctl 版本锁](agentctl.lock.json)。本次私有 Beta 包随内部发布介质分发，首次安装按 [安装说明](INSTALL.md) 提供 wheel 目录。全局 CLI 与其他产品的运行环境保持原样。更新本地代码后，重启本机服务才能应用 Python 端变更。
 
 独立运行参考宿主的基础邮件接口可以不装 Agentctl，此时不开放个人助理入口。桌面启动器仍会验证所需版本。在仓库根目录直接启动 Python 或运行测试时，先在同一 PowerShell 会话中执行以下命令。
 
 ~~~powershell
 $env:PYTHONPATH = "$PWD/local-host;$PWD/packages/mailhub/src;$PWD"
-. ./local-host/scripts/install_frontdesk.ps1
+. ./local-host/scripts/install_frontdesk.ps1 -ReleaseDirectory 'D:\media\agentctl'
 python -m pytest --asyncio-mode=auto local-host/tests/test_frontdesk.py
 ~~~
 
