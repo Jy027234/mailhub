@@ -10,9 +10,8 @@ from local_host.mail_actions import apply_steps
 from local_host.resume_screening import ScreeningError
 from local_host.screening_chat import ScreeningChat
 from local_host.selected_mail import MailSelection
-from test_assist_recovery import FIRST, SECOND, REQUEST
-
-pytest_plugins = ["test_assist_recovery"]
+from test_assist_recovery import FIRST, SECOND, REQUEST, desk as desk
+from test_screening_mail import screening, settings  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 A, B = "a" * 32, "b" * 32
