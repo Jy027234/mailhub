@@ -312,6 +312,15 @@ arguments 列出本轮动作、目标引用和原话依据，排除用户否定�
         return await Gateway(settings, hint, after_read=bool(workspace and workspace.calls)).complete(**kwargs)
 
     read = getattr(workspace, "invoke", None)
+    read_ids = {row["capability_id"] for row in read_catalog()} if read else set()
+
+    def remaining_ids():
+        # Only the goals captured before any untrusted observation may
+        # authorize a handoff to the original-mail review, never execution.
+        if workspace.goals and not workspace.read_only:
+            return read_ids | {"mailhub.mail_plan"}
+        return set(read_ids)
+
     ports = InProcessAssist(
         catalog=catalog, gateway=complete, tenant_id=TENANT,
         budget=budget,
@@ -324,7 +333,7 @@ arguments 列出本轮动作、目标引用和原话依据，排除用户否定�
                           "mailhub.mail_plan", "mailhub.project_priority", "mailhub.memory"),
         ),
         timeout_seconds=150 if read else 75, read=read,
-        read_ids={row["capability_id"] for row in read_catalog()} if read else set(),
+        read_ids=read_ids, after_read_ids=remaining_ids if read else None,
         check=getattr(workspace, "check", None), progress=progress,
         product_context={"product_id": "mailhub", "adapter_id": "mailhub_workspace"},
         data_sensitivity="D2",
@@ -458,6 +467,8 @@ arguments 列出本轮动作、目标引用和原话依据，排除用户否定�
         return "clarify", "本轮没有保存偏好或修改项目。请明确需要记住的内容。"
     if route == "answer" and workspace and workspace.calls:
         receipts = outcome.evidence["receipts"]
+        if workspace.goals:
+            return "clarify", "已停止在查证阶段，未建立计划或草稿。请核对原件并指定要继续办理的事项。"
         if any(r["status"] != "succeeded" for r in receipts):
             return route, result.message + "\n部分查证失败，结论仅限已核实的来源。"
         if receipts and all(r.get("coverage") == "no_match" for r in receipts):

@@ -129,6 +129,52 @@ async def test_search_and_status_with_evidence_then_resume(desk, monkeypatch):
     assert not chat.projects.tracker.current()[1] and not commands
 
 
+@pytest.mark.parametrize("goals", [[], ["task"]])
+async def test_compact_catalog_only_exposes_pre_read_goals(desk, goals):
+    chat, commands, _ = desk
+    shown = []
+
+    def inspect(next_command):
+        def respond(text):
+            data = json.loads(text)
+            shown.append({c["capability_id"] for c in data["candidate_capabilities"]})
+            return next_command(text) if callable(next_command) else next_command
+        return respond
+
+    commands.extend([
+        inspect(delegate("search", query="验收", objectives=goals)),
+        inspect(delegate("outbox", query="验收")),
+        inspect(answer),
+    ])
+    response = await chat.send("查验收和发件记录" + ("，再建待办" if goals else ""))
+    reads = {"mailhub.search", "mailhub.outbox", "mailhub.project"}
+    allowed = reads | ({"mailhub.mail_plan"} if goals else set())
+    assert len(shown[0]) == 12 and reads <= shown[0]
+    assert shown[1:] == [allowed, allowed]
+    assert response["frontdesk"] == ("clarify" if goals else "answer") and not commands
+    assert not chat.mail.outbox.list() and not chat.projects.tracker.current()[1]
+
+
+async def test_discovery_cannot_expand_authority_after_read(desk):
+    chat, commands, _ = desk
+    exposed = []
+
+    def observe(text):
+        data = json.loads(text)
+        exposed.extend(item["capability_id"] for key in (
+            "candidate_capabilities", "described_capabilities"
+        ) for item in data.get(key, []))
+        return answer(text)
+
+    commands.extend([delegate("search", query="验收"),
+                     {"capability_search_query": "修改项目优先级置顶"},
+                     observe, observe])
+    response = await chat.send("查验收，不修改任何记录")
+    assert response["frontdesk"] in {"blocked", "answer"}
+    assert set(exposed) <= {"mailhub.search", "mailhub.project", "mailhub.outbox"}
+    assert not chat.mail.outbox.list() and not chat.projects.tracker.current()[1]
+
+
 @pytest.mark.parametrize("follow", ["memory", "mail", "mail_plan"])
 async def test_evidence_does_not_authorize_changes(desk, follow):
     chat, commands, _ = desk
