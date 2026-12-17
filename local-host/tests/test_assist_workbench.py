@@ -141,13 +141,27 @@ async def test_ordinary_chat_cancel_preserves_progress_without_action(desk, monk
     assert not chat.history() and not chat.mail.outbox.list()
 
 
-async def test_faulty_gateway_cant_start_a_second_repair(desk):
+async def test_faulty_gateway_cant_start_a_second_repair(desk, monkeypatch):
     chat, commands, _ = desk
+    original = frontdesk._request_chat_model
+    prompts = []
+
+    async def capture(**kwargs):
+        prompts.append(kwargs["system_prompt"])
+        return await original(**kwargs)
+
+    monkeypatch.setattr(frontdesk, "_request_chat_model", capture)
     commands.extend([{"bad": True}, {"bad": True}, delegate("memory")])
     response = await chat.send("查验收")
     assert response["frontdesk"] == "blocked"
     assert response["assist"]["stop_reason"] == "invalid_json"
     assert len(commands) == 1 and not chat.personal.state()["items"]
+    assert len(prompts) == 2 and "上一轮未通过格式核对" not in prompts[0]
+    assert "上一轮未通过格式核对" in prompts[1] and "非空字符串 message" in prompts[1]
+    assert response["assist"]["decision_repairs"] == 1
+    commands[:] = [dict(mode="answer", message="请补充线索")]
+    await chat.send("另一个问题")
+    assert len(prompts) == 3 and "上一轮未通过格式核对" not in prompts[-1]
 
 
 async def test_compatible_selected_outputs_combine_but_unknown_arguments_never_do(desk, monkeypatch):
