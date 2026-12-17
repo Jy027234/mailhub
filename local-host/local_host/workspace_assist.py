@@ -10,7 +10,7 @@ from agentctl.sdk.assist_plan import bind_continuation, current_continuation
 
 from agentctl.embed.assist import ReadObservation
 from local_host.frontdesk_reads import WorkspaceReads
-from local_host.resume_screening import ScreeningError, TENANT
+from local_host.resume_screening import ScreeningError
 from local_host.selected_mail import MailSelection
 
 READ_TOOLS = {

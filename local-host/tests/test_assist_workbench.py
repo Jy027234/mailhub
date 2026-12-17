@@ -4,12 +4,67 @@ import json
 
 import pytest
 
-from test_workspace_assist import answer, delegate, desk, screening, settings  # noqa: F401
+from test_workspace_assist import answer, delegate, desk as desk, screening, settings  # noqa: F401
 from local_host import frontdesk
 from local_host.ai import _ModelReply
 from local_host.workspace_assist import ordinal_matches
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_preference_and_later_execution_require_separate_product_results(desk, monkeypatch):
+    from local_host import personal
+
+    chat, commands, _ = desk
+    group = dict(id="A", name="申请", status="准备材料", tasks=[], sources=[])
+    monkeypatch.setattr(chat.personal, "groups", lambda: [group])
+
+    async def learn(*args, **kwargs):
+        assert kwargs["payload"]["request"] == "只记住我关注 A，别改排序"
+        return dict(items=[dict(kind="focus", text="关注申请", project="A",
+                                confidence="high", quote="我关注 A")])
+
+    monkeypatch.setattr(personal, "call_structured_model", learn)
+    commands.append(delegate("memory"))
+    first = await chat.send("只记住我关注 A，别改排序")
+    assert first["frontdesk"] == "memory"
+    assert "已记住" in first["messages"][-1]["content"]
+    state = chat.personal.state()
+    assert not state.get("project_marks")
+    assert len(state["items"]) == 1 and state["items"][0]["confirmed"]
+
+    commands.append(delegate("project_priority", quote="把 A 置顶",
+                             changes=[dict(ref="P1", action="pin")]))
+    second = await chat.send("刚才只记住了，现在把 A 置顶")
+    assert second["frontdesk"] == "project_priority"
+    assert chat.personal.state()["project_marks"] == {"A": "pin"}
+    assert chat.personal.state()["items"] == state["items"]
+    receipt, = second["messages"][-1]["action_receipts"]
+    assert receipt["status"] == "completed" and receipt["receipt_ref"]
+
+
+@pytest.mark.parametrize("message, proposal, status", [
+    ("不要记下我的偏好", delegate("memory"), "clarify"),
+    ("记一下我关心申请项目，暂时别置顶。", dict(mode="answer", message="好的"), "clarify"),
+    ("只记住我关注 A", dict(mode="answer", message="已经保存偏好"), "blocked"),
+])
+async def test_omission_or_negation_never_acknowledged_as_a_change(desk, message, proposal, status):
+    chat, commands, _ = desk
+    commands.append(proposal)
+    result = await chat.send(message)
+    assert result["frontdesk"] == status
+    assert "没有" in result["messages"][-1]["content"]
+    assert not chat.personal.state()["items"] and not chat.personal.state().get("project_marks")
+
+
+async def test_no_priority_entry_does_not_fall_back_to_preferences(desk):
+    chat, commands, _ = desk
+    commands.append(delegate("memory"))
+    route, message = await frontdesk.decide(
+        chat.service.model_settings("chat"), "把申请置顶", {}, priority=None
+    )
+    assert route == "blocked" and "没有调整项目优先级的入口" in message
+    assert not chat.personal.state()["items"]
 
 
 async def test_read_metadata_and_untrusted_tool_output_never_become_grants(desk):

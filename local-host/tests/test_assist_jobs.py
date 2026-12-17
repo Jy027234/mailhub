@@ -6,7 +6,7 @@ import pytest
 from local_host.resume_screening import ScreeningError
 from local_host.screening_chat import ScreeningChat
 from test_screening_chat import _install_model, _output
-from test_workspace_assist import delegate, desk, screening, settings  # noqa: F401
+from test_workspace_assist import delegate, desk as desk, screening, settings  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 
