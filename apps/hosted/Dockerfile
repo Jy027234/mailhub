@@ -31,5 +31,9 @@ COPY apps/bff/src/ apps/bff/src/
 COPY local-host/local_host/ local-host/local_host/
 COPY apps/hosted/ apps/hosted/
 COPY web/ web/
+# Release archives can inherit a restrictive umask on the build host.
+# Only static application files are present here. Runtime secrets mount later.
+RUN --network=none chmod -R a+rX packages apps local-host web
 USER 65534:65534
+RUN --network=none python -B -c "import server, local_host.frontdesk, local_host.plan_check; from pathlib import Path; Path('web/index.html').read_bytes()"
 CMD ["python","-m","uvicorn","server:create_app","--factory","--loop","asyncio","--host","0.0.0.0","--port","8000","--no-proxy-headers","--no-access-log"]
