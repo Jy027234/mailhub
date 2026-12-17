@@ -95,16 +95,36 @@ class Document:
         return ""
 
 
+def query_terms(query: str) -> tuple[str, ...]:
+    """Split independent conditions, preserving punctuation inside identifiers."""
+    text = re.sub(r"(?<=[a-z0-9])(?=[一-鿿])|(?<=[一-鿿])(?=[a-z0-9])", " ", query.casefold())
+    words = re.split(r"[\s·、，,；;（）()]+", text)
+    terms = [word.removesuffix("项目") if len(words) > 1 else word for word in words if word]
+    return tuple(dict.fromkeys(filter(None, terms))) or (query.casefold(),)
+
+
 def matches(
     rows: list[Record], documents: dict[str, Document], needle: str
 ) -> list[Record]:
     found = []
+    terms = query_terms(needle)
+    if len(terms) > 12:
+        terms = (needle,)
     for row in rows:
-        if any(needle in row[k].casefold() for k in ("subject", "name", "address")):
-            found.append(row)
-        elif doc := documents.get(row["id"]):
-            if label := doc.match(needle):
-                found.append(dict(row, match=label))
+        header = [row[k].casefold() for k in ("subject", "name", "address")]
+        header.append((row.get("date") or "")[:10])
+        doc = documents.get(row["id"])
+        labels = []
+        for term in terms:
+            if any(term in value for value in header):
+                continue
+            label = doc.match(term) if doc else ""
+            if not label:
+                break
+            if label not in labels:
+                labels.append(label)
+        else:
+            found.append(dict(row, match="、".join(labels)) if labels else row)
     return found
 
 

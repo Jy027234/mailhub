@@ -14,6 +14,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from local_host.mail_index import query_terms
 from local_host.mail_outbox import MailOutboxError
 from local_host.resume_screening import ScreeningError
 from local_host.screening_routes import COOKIE, sign_token
@@ -271,9 +272,10 @@ async def read(local, action, query):
 def project_results(data, query, limit, tasks):
     tracking = data.get("tracking") or {}
     rows = []
+    terms = query_terms(query)
     for group in (data.get("discovery") or {}).get("groups", []):
         name = text(group.get("name"))
-        if query.casefold() not in name.casefold():
+        if not all(term in name.casefold() for term in terms):
             continue
         pending = [t for t in group.get("tasks") or [] if not t.get("done")]
         if tasks:

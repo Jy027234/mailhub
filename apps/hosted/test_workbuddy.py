@@ -179,6 +179,15 @@ async def test_queries_use_original_routes_and_limit_data(boundary, monkeypatch)
             assert result.json()["items"] == []
 
 
+async def test_project_name_handles_separators():
+    groups = [{"name": "ACME · EASA Part-145", "tasks": [{"text": "核实"}]}]
+    for tasks in (True, False):
+        result = wb.project_results(
+            {"discovery": {"groups": groups}}, "ACME EASA", 1, tasks
+        )
+        assert result["matched"] == 1
+
+
 async def test_inflight_revocation(boundary, monkeypatch):
     async with client(boundary) as (http, h, d, url):
 

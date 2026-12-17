@@ -33,6 +33,7 @@ from mailhub.resumes.screening import Criteria
 
 _MAX_HISTORY_MESSAGES = 200
 _MAX_MESSAGE_CHARS = 2_000
+_MAX_ANSWER_CHARS = 12_000
 _MODEL_CONTEXT_MESSAGES = 8
 _MODEL_PAYLOAD_CHARS = 22_000
 _MAX_FOLDER_OPTIONS = 20
@@ -1252,7 +1253,7 @@ class ScreeningChat:
                     "id": str(item.get("id") or uuid4()),
                     "role": item["role"],
                     "content": content[
-                        : 12000 if item.get("mail_scope") else _MAX_MESSAGE_CHARS
+                        : _MAX_ANSWER_CHARS if item["role"] == "assistant" else _MAX_MESSAGE_CHARS
                     ],
                     "created_at": created_at,
                 }
@@ -1325,7 +1326,7 @@ class ScreeningChat:
         item: ChatMessage = {
             "id": str(uuid4()),
             "role": role,
-            "content": content[:_MAX_MESSAGE_CHARS],
+            "content": content[:_MAX_ANSWER_CHARS if role == "assistant" else _MAX_MESSAGE_CHARS],
             "created_at": datetime.now(UTC).isoformat(),
         }
         if job_id:

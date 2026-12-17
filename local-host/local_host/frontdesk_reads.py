@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from copy import deepcopy
-from dataclasses import replace
+from datetime import datetime
+from itertools import zip_longest
 from typing import Any
 
-from mailhub.projects import QUOTED
+from mailhub.projects import BUSINESS_TZ, QUOTED
 from local_host.mail_index import mail_key, snapshot_key
+from local_host.mail_index import query_terms as _terms
 from local_host.organizer import protected
 from local_host.project_discovery import EXCLUDE, FOOTER, PRIVATE
 from local_host.project_tracking import folders
@@ -37,13 +40,24 @@ def _safe(value: str | None) -> str:
     clean = PRIVATE.sub("[已略]", value)
     if "@" in clean or "＠" in clean:
         return ""
-    return " ".join(clean.replace("\x00", "").split())
+    # Strip nonprinting controls before budgeting escaped JSON for a page.
+    return " ".join(re.sub(r"[\x00-\x08\x0e-\x1f]", "", clean).split())
 
 
 def _date(value: str | None) -> str:
     return (
         value[:10] if value and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value[:10]) else ""
     )
+
+
+def _mail_time(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+        if stamp.tzinfo:
+            return stamp.astimezone(BUSINESS_TZ).isoformat(timespec="seconds")
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return _date(value)
 
 
 def _snippet(text: str, needle: str) -> str:
@@ -54,31 +68,85 @@ def _snippet(text: str, needle: str) -> str:
     return text[start : start + 180]
 
 
-def _hit(subject, parsed, needle):
+def _contains(text: str, term: str) -> bool:
+    if re.fullmatch(r"\d{4}-\d{2}", term):
+        return bool(re.search(r"(?<![a-z0-9_-])" + term + r"(?![a-z0-9])", text))
+    # Do not treat e.g. a request for PN-123 as evidence for PN-1234.
+    if re.search(r"[0-9]", term) and re.fullmatch(r"[a-z0-9_/.-]+", term):
+        return bool(
+            re.search(r"(?<![a-z0-9_-])" + re.escape(term) + r"(?![a-z0-9_-])", text)
+        )
+    return term in text
+
+
+def _hit(subject, name, date, parsed, terms):
+    # Match only safe fields, even when a compressed index hit suggested a candidate.
+    remaining = set(terms)
+    fields = []
+    hit = {}
+
+    def include(label, value, attachment=""):
+        folded = value.casefold()
+        found = [t for t in terms if t in remaining and _contains(folded, t)]
+        if not found:
+            return
+        remaining.difference_update(found)
+        if label not in fields:
+            fields.append(label)
+        if label in ("正文", "附件名", "附件正文") and not hit:
+            hit["snippet"] = _snippet(value, found[0])
+            if attachment:
+                hit["attachment"] = attachment[:96]
+
+    include("主题", subject)
+    include("日期", date)
+    include("发件人", name)
+    for field, label in (("sender", "发件人"), ("to", "收件人"), ("cc", "抄送人")):
+        if remaining:
+            include(label, _safe(str(parsed.get(field) or "")).replace("[已略]", ""))
     body = QUOTED.split(parsed.get("body_text") or "", maxsplit=1)[0]
-    body = FOOTER.split(body, maxsplit=1)[0]
-    safe_body = _safe(body)
-    snippet = _snippet(safe_body, needle)
+    safe_body = _safe(FOOTER.split(body, maxsplit=1)[0])
+    include("正文", safe_body)
     for item in parsed.get("attachments", [])[:32]:
+        if not remaining:
+            break
         name = _safe(item.get("name") or "附件")
         if not name or item.get("inline"):
             continue
-        excerpt = _snippet(_safe(item.get("text")), needle)
-        if excerpt or needle in name.casefold():
-            return dict(
-                match="附件正文" if excerpt else "附件名",
-                attachment=name[:96],
-                snippet=excerpt or _snippet(name, needle),
-            )
-    if snippet:
-        return dict(match="正文", snippet=snippet)
-    if needle in subject.casefold():
-        return dict(
-            match="主题",
-            snippet=_snippet(subject, needle),
-            body_excerpt=safe_body[:180],
-        )
-    return None
+        include("附件名", name, name)
+        include("附件正文", _safe(item.get("text")), name)
+    if remaining:
+        return None
+    if not hit:
+        hit.update(snippet=subject[:120], body_excerpt=safe_body[:180])
+    return dict(match="、".join(fields), **hit)
+
+
+def _fits(data, *, chars=3050, size=None):
+    payload = json.dumps(data, ensure_ascii=False)
+    return len(payload) <= chars and (not size or len(payload.encode()) <= size)
+
+
+def _pending_digest(items, total):
+    pending = Counter(
+        (item["text"], item["due"], item["estimated"])
+        for item in sorted(items, key=lambda item: item["due"] or "9999")
+    )
+    lines = []
+    truncated = len(items) < total
+    for (text, due, estimated), count in pending.items():
+        prefix = (("估算" if estimated else "明确") + due + " ") if due else ""
+        suffix = f" ×{count}" if count > 1 else ""
+        limit = 65 - len(prefix) - len(suffix)
+        if len(text) > limit:
+            truncated = True
+            text = text[: limit - 1] + "…"
+        line = prefix + text + suffix
+        if not _fits([*lines, line], chars=1800):
+            truncated = True
+            break
+        lines.append(line)
+    return dict(pending_digest=lines, pending_truncated=truncated)
 
 
 class WorkspaceReads:
@@ -87,6 +155,7 @@ class WorkspaceReads:
         self.store = chat.service.store
         self.account = deepcopy(self.store.config("account") or {})
         self.links: list[dict[str, Any]] = []
+        self._matches: dict[tuple[str, ...], set[str]] = {}
 
     def _current(self):
         return (
@@ -95,45 +164,69 @@ class WorkspaceReads:
             and self.account == self.store.config("account")
         )
 
-    def read(self, kind: str, query: str) -> dict:
+    def read(self, kind: str, query: str, *, offset: int = 0) -> dict:
         if not self._current():
             self.links.clear()
+            self._matches.clear()
             return dict(coverage="邮箱未连接或已切换", results=[])
         needle = query.strip().casefold()
         if len(query) > 120 or (kind == "search" and not needle):
             return dict(coverage="请使用简短的检索词", results=[])
+        if type(offset) is not int or offset < 0:
+            return dict(coverage="请使用非负整数 offset", results=[])
+        meta = {}
         if kind == "search":
-            scope, rows = (
-                "本地邮箱索引最近至多2000封，至多查阅250封缓存的正文和附件片段",
-                self._search(needle),
-            )
+            terms = tuple(sorted(_terms(needle)))
+            rows, scope = self._search(terms)
+            # Count whole result sets, independent of what fits in a page or is cited.
+            keys = {row["_key"] for row in rows}
+            self._matches.pop(terms, None)
+            self._matches[terms] = keys
+            if len(self._matches) > 1:
+                previous = next(k for k in reversed(self._matches) if k != terms)
+                meta.update(
+                    cross_search_union=len(set().union(*self._matches.values())),
+                    overlap_previous=len(keys & self._matches[previous]),
+                )
         elif kind == "project":
-            scope, rows = "当前邮箱至多200个个人跟踪项目的记录", self._projects(needle)
+            rows, meta = self._projects(needle)
+            scope = "当前邮箱个人跟踪项目，按项目名查详情，超长详情按段分页"
         elif kind == "outbox":
-            scope, rows = (
-                "当前邮箱最近至多100条本地发件记录，仅按主题或状态筛选",
-                self._outbox(needle),
-            )
+            scope = "当前邮箱最近至多100条本地发件记录，仅按主题或状态筛选"
+            rows = list(self._outbox(needle))
         else:
             return dict(coverage="不支持的查询", results=[])
 
-        results: list[dict[str, Any]] = []
-        for row in rows:
+        results = []
+        budget = {"chars": 5500} if kind == "project" else {"size": 5900}
+        for row in rows[offset : offset + 8]:
             before = len(self.links)
             for source in row.get("evidence", [row]):
                 if key := source.pop("_key", None):
                     source["number"] = self._number(key, source["subject"])
-            if len(json.dumps([*results, row], ensure_ascii=False)) > 3300:
+            if not _fits([*results, row], **budget):
                 del self.links[before:]
                 break
             results.append(row)
-            if len(results) == 8:
-                break
         if not self._current():
             self.links.clear()
+            self._matches.clear()
             return dict(coverage="邮箱已切换", results=[])
+        cursor = offset + len(results)
+        if cursor < len(rows):
+            meta.update(next_offset=cursor)
+        if not rows:
+            meta["hint"] = (
+                "本地范围内未命中，不能推断没有往来。可减少关键词，或分别查显示名、主题、编号。"
+                if kind == "search"
+                else "本地未命中，可缩短关键词或留空查看。"
+            )
         return dict(
-            coverage=scope + "，仅列部分可安全展示的结果，未实时同步", results=results
+            coverage=scope + "，仅列可安全展示的结果，未实时同步",
+            matched=len(rows),
+            has_more=cursor < len(rows),
+            results=results,
+            **meta,
         )
 
     def _number(self, key, subject):
@@ -154,11 +247,12 @@ class WorkspaceReads:
         saved = self.store.config(snapshot_key(self.account)) or {}
         return saved.get("rows", []), saved.get("sources", {}), {}
 
-    def _search(self, needle):
+    def _search(self, terms):
         rows, sources, documents = self._index()
         directions = folders(self.account)
         identity = cache_identity(self.account)
-        reads = 0
+        reads = cached = 0
+        matches = []
         for row in rows[:2000]:
             key = row["id"]
             source = sources.get(key)
@@ -167,95 +261,193 @@ class WorkspaceReads:
             subject = _safe(row.get("subject") or "无主题")
             if not subject:
                 continue
+            name = _safe(row.get("name")).replace("[已略]", "")
+            at = _mail_time(row.get("date"))
+            date = at[:10]
             doc = documents.get(key)
-            if (
-                needle not in subject.casefold()
-                and doc
-                and not replace(doc, contacts=b"").match(needle)
-            ):
+            header = " ".join([subject, name, date]).casefold()
+            if doc and any(t not in header and not doc.match(t) for t in terms):
                 continue
-            if reads >= 250:
-                break
-            reads += 1
-            parsed = self.store.cached(_parsed_cache_key(identity, *source)) or {}
-            if hit := _hit(subject, parsed, needle):
+            parsed = {}
+            if reads < 250:
+                reads += 1
+                parsed = self.store.cached(_parsed_cache_key(identity, *source)) or {}
+                cached += bool(parsed)
+            if hit := _hit(subject, name, date, parsed, terms):
                 direction = directions.get(source[0], "方向待核实")
                 if (
                     row.get("address", "").casefold()
                     == self.account["email_address"].casefold()
                 ):
                     direction = "本人发出"
-                yield dict(
-                    _key=key,
-                    subject=subject[:120],
-                    date=_date(row.get("date")),
-                    direction=direction,
-                    **hit,
+                matches.append(
+                    dict(
+                        _key=key,
+                        subject=subject[:120],
+                        date=date,
+                        at=at,
+                        direction=direction,
+                        **hit,
+                    )
                 )
+        matches.sort(key=lambda row: row["at"], reverse=True)
+        return matches, (
+            f"本地最近{min(len(rows), 2000)}/{len(rows)}封索引，核对{cached}封缓存"
+            "（按北京时间从新到旧，首页第一条为最近命中；最多读取250封，仅已解析的联系人显示名、正文和附件节选，抄送可能缺失）"
+        )
 
     def _projects(self, needle):
         if not self.chat.personal:
-            return
+            return [], {}
         account, state = self.chat.personal.tracker.current()
         if account != self.account:
-            return
+            return [], {}
+        groups = state.get("report", {}).get("groups", [])
         _, sources, _ = self._index()
-        for group in state.get("report", {}).get("groups", [])[:200]:
+        terms = _terms(needle) if needle else ()
+        meta = dict(
+            total_projects=len(groups),
+            open_tasks=0,
+            matched_projects=0,
+            explicit_due_tasks=0,
+            estimated_due_tasks=0,
+        )
+        rows = []
+        for group in groups:
+            tasks = group.get("tasks", [])
+            pending = [t for t in tasks if not t.get("done")]
+            dated = [t for t in pending if _date(t.get("due"))]
+            estimated = sum(bool(t.get("estimated")) for t in dated)
+            counts = dict(
+                open_tasks=len(pending),
+                explicit_due_tasks=len(dated) - estimated,
+                estimated_due_tasks=estimated,
+            )
+            for field, count in counts.items():
+                meta[field] += count
             name = _safe(group["name"])
             if not name:
                 continue
-            status = _safe(group.get("status"))[:120]
-            summary = _safe(group.get("summary"))[:180]
-            tasks = [
-                (t, text)
-                for t in group.get("tasks", [])[:100]
-                if (text := _safe(t["text"]))
-            ]
-            relevant = [(t, text) for t, text in tasks if needle in text.casefold()]
-            if (
-                not relevant
-                and needle not in " ".join([name, status, summary]).casefold()
-            ):
+            status = _safe(group.get("status"))
+            summary = _safe(group.get("summary"))
+            latest = _date(group.get("latest") or group.get("last_at"))
+            if not latest:
+                latest = max(
+                    (_date(s.get("at")) for s in group.get("sources", [])), default=""
+                )
+            base = dict(
+                name=name[:100],
+                latest=latest,
+                status=status[:120],
+                **counts,
+                task_count=len(tasks),
+            )
+            if not terms:
+                # Keep the rollup independent of the volume of each project's mail.
+                rows.append(dict(base, summary=summary[:60], tasks=[], evidence=[]))
+                meta["matched_projects"] += 1
                 continue
-            chosen = sorted(
-                relevant or tasks, key=lambda pair: pair[0].get("done", False)
-            )[:4]
-            wanted = {t.get("source") for t, _ in chosen}
+
+            header = " ".join([name, status, summary, latest]).casefold()
+            missing = [t for t in terms if not _contains(header, t)]
+            selected = []
+            safe_pending = []
+            for task in tasks:
+                text = _safe(task.get("text"))
+                if not text:
+                    continue
+                item = dict(
+                    text=text[:220],
+                    done=bool(task.get("done")),
+                    due=_date(task.get("due")),
+                    estimated=bool(task.get("estimated")),
+                )
+                for field in ("quote", "completion"):
+                    if quote := _safe(task.get(field)):
+                        item[field] = quote[:120]
+                if task.get("manual_date"):
+                    item["manual_date"] = True
+                if not item["done"]:
+                    safe_pending.append(item)
+                content = " ".join(
+                    [
+                        text,
+                        item["due"],
+                        item.get("quote", ""),
+                        item.get("completion", ""),
+                    ]
+                ).casefold()
+                if all(_contains(content, t) for t in missing):
+                    selected.append((task, item))
+            selected.sort(key=lambda pair: (pair[1]["done"], pair[1]["due"] or "9999"))
+            wanted = {
+                task.get(field)
+                for task, _ in selected
+                for field in ("source", "closed_by", "date_source")
+            }
             evidence = []
-            recent = group.get("sources", [])[:100]
-            for s in sorted(recent, key=lambda s: s["id"] not in wanted):
-                subject = _safe(s.get("subject") or "无主题")
+            for source in group.get("sources", []):
+                subject = _safe(source.get("subject") or "无主题")
                 if not subject:
+                    continue
+                quote = _safe(source.get("quote"))
+                progress = _safe(source.get("progress"))
+                date = _date(source.get("at"))
+                content = " ".join([subject, quote, progress, date]).casefold()
+                direct = all(_contains(content, t) for t in missing)
+                if not direct and source["id"] not in wanted:
                     continue
                 item = dict(
                     subject=subject[:120],
-                    date=_date(s.get("at")),
-                    quote=_safe(s.get("quote"))[:140],
+                    date=date,
+                    quote=quote[:140],
+                    progress=progress[:160],
                 )
-                ref = state.get("sources", {}).get(s["id"])
+                if source.get("partial"):
+                    item["partial"] = True
+                ref = state.get("sources", {}).get(source["id"])
                 if ref:
-                    source = (ref["folder"], ref["validity"], ref["uid"])
-                    key = mail_key(self.account, source)
-                    if tuple(sources.get(key, ())) == source:
+                    origin = (ref["folder"], ref["validity"], ref["uid"])
+                    key = mail_key(self.account, origin)
+                    if tuple(sources.get(key, ())) == origin:
                         item["_key"] = key
                 evidence.append(item)
-                if len(evidence) >= 3:
-                    break
-            yield dict(
-                name=name[:100],
-                status=status,
-                summary=summary,
-                evidence=evidence,
-                tasks=[
-                    dict(
-                        text=text[:140],
-                        done=bool(t.get("done")),
-                        due=_date(t.get("due")),
-                        estimated=bool(t.get("estimated")),
-                    )
-                    for t, text in chosen
-                ],
+            if missing and not (selected or evidence):
+                continue
+            meta["matched_projects"] += 1
+            base.update(
+                summary=summary[:240],
+                matched_tasks=len(selected),
+                source_count=len(evidence),
             )
+            row = dict(
+                base,
+                tasks=[],
+                evidence=[],
+                **_pending_digest(safe_pending, len(pending)),
+            )
+            # Interleave open work and recent evidence so both survive a long first page.
+            for pair, source in zip_longest(selected, evidence):
+                for field, record in (
+                    ("tasks", pair[1] if pair else None),
+                    ("evidence", source),
+                ):
+                    if record is None:
+                        continue
+                    row[field].append(record)
+                    if not _fits(row, chars=5350):
+                        row[field].pop()
+                        rows.append(row)
+                        row = dict(base, tasks=[], evidence=[])
+                        row[field].append(record)
+            rows.append(row)
+        if terms:
+            rows.sort(
+                key=lambda row: (
+                    not all(_contains(row["name"].casefold(), t) for t in terms)
+                )
+            )
+        return rows, meta
 
     def _outbox(self, needle):
         if not self.chat.mail:

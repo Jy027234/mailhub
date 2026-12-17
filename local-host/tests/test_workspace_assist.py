@@ -91,6 +91,48 @@ def desk(screening, monkeypatch):  # noqa: F811
     return chat, commands, key
 
 
+async def test_detailed_answer_keeps_sources_not_internal_ids_after_reload(desk):
+    chat, commands, key = desk
+
+    def detailed(text):
+        response = answer(text)
+        ref = response["response_basis"]["observation_ids"][0]
+        response["message"] = (
+            "## 进度\n" + "验收材料待核实。\n" * 260
+            + f"请于17号确认。[1] [{ref}]"
+        )
+        return response
+
+    commands.extend([delegate("search", query="验收", offset=0), detailed])
+    reply = await chat.send("查验收，给详细分析")
+    assert reply["frontdesk"] == "answer"
+    for tail in (reply["messages"][-1], chat.history()[-1]):
+        assert "请于17号确认。[1]" in tail["content"]
+        assert "fdread_" not in tail["content"]
+        assert tail["mail_sources"][0]["id"] == key
+
+
+async def test_person_tool_preserves_explicit_project_terms(desk, monkeypatch):
+    from local_host import response_metrics
+    from local_host.workspace_assist import _project_term
+
+    chat, commands, _ = desk
+    assert _project_term("客户甲", "EASA和FAA", ["客户甲 · EASA"]) == "EASA"
+    assert _project_term("客户甲", "EASA和FAA", ["客户甲 EASA", "客户甲 FAA"]) == "客户甲"
+    looked_up = []
+
+    def observe(port, person, projects):
+        looked_up.append((person, projects))
+        return {"coverage": "17号", "results": [{"assigned": {"paired": 0}}]}
+
+    monkeypatch.setattr(response_metrics, "response_metrics", observe)
+    commands.extend([delegate("response", person="小王", projects=["SCAT EASA", "FAA Part 145"]), answer])
+    reply = await chat.send("小王在EASA和FAA的项目里响应如何？")
+    assert reply["frontdesk"] == "answer"
+    assert looked_up == [("小王", ["EASA", "FAA"])]
+    assert not chat.mailbox.original.called and not chat.mail.outbox.list()
+
+
 async def test_search_and_status_with_evidence_then_resume(desk, monkeypatch):
     chat, commands, key = desk
 
@@ -208,7 +250,7 @@ async def test_compact_catalog_only_exposes_pre_read_goals(desk, goals):
         inspect(answer),
     ])
     response = await chat.send("查验收和发件记录" + ("，再建待办" if goals else ""))
-    reads = {"mailhub.search", "mailhub.outbox", "mailhub.project"}
+    reads = {"mailhub.search", "mailhub.outbox", "mailhub.project", "mailhub.response"}
     allowed = reads | ({"mailhub.mail_plan"} if goals else set())
     assert len(shown[0]) == 12 and reads <= shown[0]
     assert shown[1:] == [allowed, allowed]
@@ -232,7 +274,7 @@ async def test_discovery_cannot_expand_authority_after_read(desk):
                      observe, observe])
     response = await chat.send("查验收，不修改任何记录")
     assert response["frontdesk"] in {"blocked", "answer"}
-    assert set(exposed) <= {"mailhub.search", "mailhub.project", "mailhub.outbox"}
+    assert set(exposed) <= {"mailhub.search", "mailhub.project", "mailhub.outbox", "mailhub.response"}
     assert not chat.mail.outbox.list() and not chat.projects.tracker.current()[1]
 
 
