@@ -1352,7 +1352,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
           {awayFromEnd && <button type="button" className="thread-jump" onClick={jumpToLatest}>↓ 回到最新消息</button>}
           {!projectMode && (!account?.connected || gateway?.status !== "ready") ? (
             <div className="resume-screening__chat-setup-hint">
-              <span>{!account?.connected ? "连接邮箱" : "配置 AI 服务"}后即可处理邮件和简历请求。</span>
+              <span>{!account?.connected ? "先用邮箱授权码连接邮箱，设置里有获取步骤。" : "使用对话和简历筛选前，请先配置 AI 服务。"}</span>
               <button type="button" className="resume-screening__link-button" onClick={() => { setActionNotice(""); setSettingsOpen(true); }}>打开设置</button>
             </div>
           ) : hasActiveJob && workspaceView === "screening" ? (
@@ -1418,7 +1418,11 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
             {account?.connected ? <MailboxPanel key={account.email_address+":"+mailboxVersion} request={client.workspace}
               selected={mailIds} onSelection={ids=>{selectMailIds(ids);if(ids.length){fold(false);setShowHistory(false)}}}
               onUnauthorized={handleOutboxUnauthorized} open={id=>openFullMessage("mailbox",id)}/> :
-              <button type="button" className="resume-screening__button resume-screening__button--secondary" onClick={()=>setSettingsOpen(true)}>连接邮箱后浏览邮件</button>}
+              <div className="resume-screening__mail-start">
+                <h3>在这里查看收件箱</h3>
+                <p>准备好邮箱地址和客户端授权码。连接后就能浏览邮件，无需先配置 AI 服务。</p>
+                <button type="button" className="resume-screening__button resume-screening__button--primary" onClick={()=>setSettingsOpen(true)}>连接邮箱后浏览邮件</button>
+              </div>}
           </div>}
           {assistantMode&&<div hidden={!!emailView}><AssistantPanel key={String(personal.data?.scope)+assistantTab} initialTab={assistantTab} model={personal} open={id=>openFullMessage("project:discovery",id)}/></div>}
           {projects && <div key={thread?.id} hidden={!projectMode||!!emailView}>{projects}</div>}
@@ -1569,21 +1573,24 @@ function MailboxSettings({account, disabled, canCheck, submit}: {
         </label>
       </div>)}
       <p className="resume-screening__field-help">请核对两个服务器均属于你的邮箱服务商。使用 SSL/TLS 连接，SMTP 端口 587 使用 STARTTLS。修改地址或端口后需重新输入授权码。</p>
-    </div> : <p className="resume-screening__field-help">自动识别常用邮箱，其他邮箱使用{isHosted() ? "服务端" : "本机"}配置。企业邮箱可自定义服务器。</p>}
+    </div> : <p className="resume-screening__field-help">常用邮箱会自动识别。企业邮箱如需手动设置，请向管理员确认服务器和端口。</p>}
     <label>IMAP 客户端授权码
       <input type="password" autoComplete="new-password" maxLength={512} required disabled={disabled} value={code}
         onChange={event=>setCode(event.target.value)} aria-describedby="resume-screening-auth-help"/>
     </label>
-    <p id="resume-screening-auth-help" className="resume-screening__field-help">请勿填写邮箱登录密码。验证时会使用本次输入的授权码登录收件和发件服务器，提交后清空授权码。</p>
-    {canCheck && <button className="resume-screening__button resume-screening__button--secondary" type="submit" value="check"
-      disabled={disabled || !address.trim() || !code.trim()}>{pending==="check"?"正在验证…":"仅验证连接"}</button>}
+    <p id="resume-screening-auth-help" className="resume-screening__field-help">请勿填写邮箱登录密码，也不要把密码或授权码发到对话里。提交后会清空输入框。{canCheck && "可直接保存，或先验证收发权限。仅验证不会保存或发信。"}</p>
     {result && <div role="status" className="resume-screening__field-help">
       <p>{result.imap.ok ? `IMAP 可读取收件箱，当前可见 ${result.imap.visible} 封，服务器报告 ${result.imap.reported} 封。` : "IMAP 验证失败，请检查服务器、端口、授权码和收件权限。"}</p>
       {result.imap.ok && result.imap.visible < result.imap.reported && <p>收件箱历史范围不完整，请在网页版邮箱检查 IMAP 客户端收取范围。</p>}
       <p>{result.smtp.ok ? "SMTP 登录成功。" : smtpProblem(result.smtp.code)}本次未发送邮件，也未保存连接。</p>
+      {result.imap.ok && result.smtp.ok && <p>确认收取范围后，重新输入授权码，再点“保存邮箱连接”。</p>}
     </div>}
-    <button className="resume-screening__button resume-screening__button--secondary" type="submit" value="save"
-      disabled={disabled || !address.trim() || !code.trim()}>{pending==="save"?"正在连接…":"保存邮箱连接"}</button>
+    <div className="resume-screening__mail-actions">
+      {canCheck && <button className="resume-screening__button resume-screening__button--secondary" type="submit" value="check"
+        disabled={disabled || !address.trim() || !code.trim()}>{pending==="check"?"正在验证…":"仅验证连接"}</button>}
+      <button className="resume-screening__button resume-screening__button--primary" type="submit" value="save"
+        disabled={disabled || !address.trim() || !code.trim()}>{pending==="save"?"正在连接…":"保存邮箱连接"}</button>
+    </div>
   </form>;
 }
 
@@ -1618,8 +1625,22 @@ function SettingsDialog(props: {
         {props.notice ? <p className="resume-screening__notice" role="status">{props.notice}</p> : null}
 
         <section className="resume-screening__settings-section" aria-labelledby="resume-screening-mail-settings-heading">
-          <div className="resume-screening__settings-section-head"><div><h3 id="resume-screening-mail-settings-heading">邮箱连接</h3><p>用于读取收件邮件和处理你明确发送的邮件</p></div><StatusDot state={props.account.connected ? "ready" : "missing"} label={props.account.connected ? "已连接" : "未连接"} /></div>
-          {props.account.connected ? <p className="resume-screening__connected-summary">{props.account.email_address}</p> : <p className="resume-screening__setup-hint">使用邮箱服务商生成的 IMAP 客户端授权码。</p>}
+          <div className="resume-screening__settings-section-head"><div><h3 id="resume-screening-mail-settings-heading">邮箱连接</h3><p>连接后即可收件，发信需你确认</p></div><StatusDot state={props.account.connected ? "ready" : "missing"} label={props.account.connected ? "已连接" : "未连接"} /></div>
+          {props.account.connected && <p className="resume-screening__connected-summary">{props.account.email_address}</p>}
+          <details className="resume-screening__disclosure resume-screening__mail-guide">
+            <summary>如何获取授权码和设置收取范围？</summary>
+            <ol>
+              <li><strong>开启收发服务</strong>登录网页版邮箱，在“设置”里开启 IMAP（收件）和 SMTP（发件）。</li>
+              <li><strong>选择邮件范围</strong>需要历史邮件时，将“客户端收取范围”设为“全部邮件”（如有此选项）。</li>
+              <li><strong>获取授权码</strong>在“客户端设置”或“账户安全”中生成“客户端授权码”或“应用专用密码”。</li>
+              <li><strong>返回工作台</strong>{props.account.connected && "展开“更换邮箱连接”。"}填入完整邮箱地址和授权码，点“保存邮箱连接”。</li>
+            </ol>
+          </details>
+          {props.account.connected && <div className="resume-screening__mail-next">
+            {props.workspace && <p>打开“邮件”中的“全部邮件”，点选一封邮件查看原文。</p>}
+            {props.gateway.status !== "ready" && <p>使用对话前，请先在下方配置 AI 服务。</p>}
+            {props.workspace ? <p>勾选邮件后，可在对话里点“总结邮件”，也可以问“哪些事项需要我回复？请列出截止日期”。</p> : <p>从“更多”打开“简历筛选”，输入岗位和技能要求，发送后查看分组结果。</p>}
+          </div>}
           <details className="resume-screening__disclosure" open={!props.account.connected}>
             <summary>{props.account.connected ? "更换邮箱连接" : "连接邮箱"}</summary>
             <MailboxSettings account={props.account} disabled={props.busy || props.hasActiveJob}

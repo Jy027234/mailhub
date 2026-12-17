@@ -563,6 +563,42 @@ describe("ResumeScreeningWorkspace", () => {
     expect(getFullMessage).toHaveBeenCalledTimes(2);
   });
 
+  it("opens setup guidance from an empty mailbox without requesting credentials in chat", async () => {
+    const client = makeClient({
+      getStatus: async () => ({ ...readyStatus, account: {connected: false, email_address: null}, gateway: {status: "unconfigured"} }),
+      workspace: async <T,>() => ({profiles: []} as T),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    fireEvent.click(await screen.findByRole("button", { name: "邮件" }));
+    expect(screen.getByText(/无需先配置 AI 服务/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "连接邮箱后浏览邮件" }));
+    const guide = screen.getByText(/如何获取授权码/);
+    fireEvent.click(guide);
+    expect(guide.closest("details")?.open).toBe(true);
+    expect(screen.getByText(/开启 IMAP（收件）和 SMTP（发件）/)).toBeTruthy();
+    expect(screen.getByText(/客户端收取范围/)).toBeTruthy();
+    expect(screen.getByText(/应用专用密码/)).toBeTruthy();
+    expect(screen.getByText(/不要把密码或授权码发到对话里/)).toBeTruthy();
+    expect(screen.queryByRole("button", {name:"仅验证连接"})).toBeNull();
+    expect(client.connectMailbox).not.toHaveBeenCalled();
+    expect(client.sendChat).not.toHaveBeenCalled();
+  });
+
+  it("keeps reading instructions available without opening the replacement form", async () => {
+    const client = makeClient({
+      workspace: async <T,>() => ({profiles: []} as T),
+      getStatus: async () => ({ ...readyStatus, gateway: {status: "unconfigured"} }),
+    });
+    render(<ResumeScreeningWorkspace client={client} />);
+    fireEvent.click(await screen.findByRole("button", { name: "设置" }));
+    expect(screen.getByText(/全部邮件.*查看原文/)).toBeTruthy();
+    expect(screen.getByText(/使用对话前.*配置 AI 服务/)).toBeTruthy();
+    expect(screen.getByText(/总结邮件.*截止日期/)).toBeTruthy();
+    fireEvent.click(screen.getByText(/如何获取授权码/));
+    expect(screen.getByText("更换邮箱连接").closest("details")?.open).toBe(false);
+    expect(client.connectMailbox).not.toHaveBeenCalled();
+  });
+
   it("shows a setup dialog instead of persistent connection and criteria forms", async () => {
     const client = makeClient();
     render(<ResumeScreeningWorkspace client={client} />);
@@ -572,6 +608,7 @@ describe("ResumeScreeningWorkspace", () => {
     expect(screen.queryByLabelText("服务地址")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
     expect(screen.getByRole("dialog", { name: "工作台设置" })).toBeTruthy();
+    expect(screen.getByText(/从“更多”打开“简历筛选”/)).toBeTruthy();
     expect(screen.getByLabelText("邮箱地址")).toBeTruthy();
     expect(screen.getByLabelText("服务地址")).toBeTruthy();
     expect(screen.queryByLabelText("期望居住区域")).toBeNull();
@@ -594,6 +631,7 @@ describe("ResumeScreeningWorkspace", () => {
     fireEvent.click(screen.getByRole("button",{name:"仅验证连接"}));
     await screen.findByText(/当前可见 4 封，服务器报告 19 封/);
     expect(screen.getByText(/收件箱历史范围不完整/)).toBeTruthy();
+    expect(screen.getByText(/确认收取范围后，重新输入授权码/)).toBeTruthy();
     expect(screen.getByText(/SMTP 登录成功。.*未发送邮件/)).toBeTruthy();
     expect(client.checkMailbox).toHaveBeenCalledWith({email_address:readyStatus.account.email_address,
       authorization_code:"check-only",imap_host:"imap.custom.test",imap_port:1993,smtp_host:"smtp.custom.test",smtp_port:1465});
