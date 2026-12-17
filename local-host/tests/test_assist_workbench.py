@@ -157,6 +157,9 @@ async def test_faulty_gateway_cant_start_a_second_repair(desk, monkeypatch):
     assert response["assist"]["stop_reason"] == "invalid_json"
     assert len(commands) == 1 and not chat.personal.state()["items"]
     assert len(prompts) == 2 and "上一轮未通过格式核对" not in prompts[0]
+    for prompt in prompts:
+        assert "首字符 {，末字符 }" in prompt
+        assert "只有 message 字段内" in prompt and "回复用短段落纯文本" not in prompt
     assert "上一轮未通过格式核对" in prompts[1] and "非空字符串 message" in prompts[1]
     assert response["assist"]["decision_repairs"] == 1
     commands[:] = [dict(mode="answer", message="请补充线索")]
