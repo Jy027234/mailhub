@@ -3,6 +3,7 @@
 from __future__ import annotations
 import asyncio
 import logging
+import re
 from contextlib import suppress
 
 from collections import Counter
@@ -142,6 +143,198 @@ def priority_mark(state, group_id, task_id):
     )
 
 
+# These are the reversible operations supported by Personal, not routing rules.
+# Only a complete directive can authorize them. In particular "不做高优先级"
+# requests a lower rank, whereas "不要置顶" does not authorize any change.
+_RANK_LEVEL = r"优(?:先(?:级|项目)?)?"
+_RANK_SET = r"(?:设|列|调|改|放)(?:为|成)?"
+_NOT_HIGH = rf"不(?:再)?(?:做|作|当|作为|放|要|用)高{_RANK_LEVEL}"
+_RANK_ACTIONS = {
+    "pin": (
+        rf"(?:{_RANK_SET}|升为|高{_RANK_LEVEL})?置顶|(?:{_RANK_SET}|升为)高{_RANK_LEVEL}|提高优先级|顶上去|"
+        r"(?:放|排|移|提)(?:到|在|至)?(?:最[前上]面?|第一位?|顶部|顶端|顶上)"
+    ),
+    "lower": (
+        rf"降级|降优先级|(?:降低|调低|下调)(?:优先级)?|(?:{_RANK_SET}|降为)低{_RANK_LEVEL}|"
+        rf"取消高{_RANK_LEVEL}|的?优先级(?:降下来|调低|降低|下调)"
+    ),
+    "reset": r"恢复自动(?:排序|优先级)?|恢复默认排序|重置优先级",
+}
+_RANK_EXCLUSION = re.compile(
+    r"别(?!的)|不要|不必|不用|不准|不许|不得|不是|不需要|无须|无需|禁止|勿|"
+    r"保持(?:不变|原样|原状)|不变|不动|不改|不调整|不置顶|除外"
+)
+_RANK_PREFIX = re.compile(
+    r"^(?:现在|马上|直接|请|麻烦|帮我|在工作台|再|然后|并|同时|先|只有|只|要|把|将|给|对){0,7}"
+)
+
+
+def _rank_directive(clause):
+    clause = _RANK_PREFIX.sub("", clause)
+    match = re.fullmatch(rf"(.+?){_NOT_HIGH}", clause)
+    if match:
+        return match[1], "lower"
+    match = re.fullmatch(r"(提高|降低|调低|下调)(.+?)的?优先级", clause)
+    if match:
+        return match[2], "pin" if match[1] == "提高" else "lower"
+    for action, pattern in _RANK_ACTIONS.items():
+        match = re.fullmatch(
+            rf"(.+?)(?:都|全部|一起|(?<=项目)请|要)?(?:{pattern})", clause
+        )
+        if not match:
+            match = re.fullmatch(rf"(?:{pattern})(.+)", clause)
+        if match:
+            return match[1], action
+    return None
+
+
+def _rank_targets(text, projects):
+    """Exact catalog identity wins. A shortened work type must be unambiguous."""
+    title = text.removesuffix("那项").strip('“”「」《》"')
+    label = title.removesuffix("项目").removeprefix("项目").strip('“”「」《》"')
+    if not label or re.fullmatch(r"P\d+", label, re.I):
+        return set()
+    exact = {
+        ref
+        for ref, (gid, name) in projects.items()
+        if title == name or label in (gid, name, name.removesuffix("项目"))
+    }
+    if exact:
+        return exact if len(exact) == 1 else set()
+    if re.search(r"、|和|及|与", title):
+        refs = set()
+        for part in re.split(r"、|和|及|与", title):
+            match = _rank_targets(part, projects)
+            if not match:
+                return set()
+            refs.update(match)
+        return refs
+    # "申请" may refer to "试点申请", never "申请培训". "询价" and
+    # "报价" require price evidence in the project title itself.
+    if len(label) < 2:
+        return set()
+    endings = ("询价", "报价") if label in {"询价", "报价"} else (label,)
+    matches = {
+        ref
+        for ref, (_, name) in projects.items()
+        if name.removesuffix("项目").endswith(endings)
+    }
+    return matches if len(matches) == 1 else set()
+
+
+def _rank_clauses(text):
+    # Resolve a pair of positional references only inside an explicit,
+    # two-subject instruction. Never consult an earlier conversation.
+    pair = re.match(
+        r"^请?只(?:改|调整)([^，。:：和与、]+)[和与、]([^，。:：和与、]+)这两项[:：]",
+        text,
+    )
+    if pair:
+        text = text[pair.end() :]
+    for clause in re.split(r"[，,；;。！!\n]|(?<=[？?])", text):
+        clause = re.sub(
+            r"^(?:请|实际|项目|优先级|排序|只|就|调整|修改|改|一下|下|这两[个项]){1,7}[:：]",
+            "",
+            clause,
+        )
+        if pair and clause.startswith(("前者", "后者")):
+            clause = pair[1 if clause.startswith("前者") else 2] + clause[2:]
+        # "A、B置顶" shares a predicate. "A置顶、B降级" has two.
+        # Never strip a leading negation by splitting a compound prohibition.
+        if not _rank_excluded(clause):
+            parts = re.split(r"、|并且|并", clause)
+            if len(parts) > 1 and all(_rank_directive(part) for part in parts):
+                yield from parts
+                continue
+        yield clause
+
+
+def _rank_excluded(clause):
+    return _RANK_EXCLUSION.search(re.sub(_NOT_HIGH + r"$", "", clause))
+
+
+def _rank_instructions(message):
+    text = re.sub(r"[^\S\n]", "", message)
+    # Do not split quoted source material into standalone directives.
+    text = re.sub(
+        r'“[^”]*”|「[^」]*」|"[^"]*"',
+        lambda m: "…" if re.search(r"[，,；;。！!\n]", m[0]) else m[0],
+        text,
+    )
+    # A polite imperative may end in a question mark. All other questions,
+    # reported speech, previews and hypothetical examples require clarification.
+    text = re.sub(r"^(?:能|可以)帮我([^，,；;。！!？?\n]+)吗(?:[?？]|$)", r"\1。", text)
+    if re.search(
+        r"[?？]|请问|问一下|咨询|想知道|预览|模拟|(?:先|暂时)?不(?:执行|操作|保存)|"
+        r"邮件(?:里|中|说|写|要求|正文|内容|[:：])|原文|原件|正文|附件|引文|历史记录|示例|举例|例子|假设|如果|假如|"
+        r"(?:客户|对方|同事|有人|他|她)(?:说|提到|要求|写)|"
+        r"(?:只|仅)(?:需|作)?(?:记住(?!了)|偏好记录)|(?:之前|以前|上次|昨天|刚才)(?:我)?说",
+        text,
+    ):
+        return
+    for clause in _rank_clauses(text):
+        if _rank_excluded(clause):
+            if re.fullmatch(r"(?:别|不要)只(?:记|记录|记住)(?:偏好|记忆)", clause):
+                continue
+            subject = _RANK_EXCLUSION.sub("", clause)
+            directive = _rank_directive(subject)
+            if directive:
+                subject = directive[0]
+            else:
+                subject = re.sub(
+                    r"^(?:请|先|暂时|连带|把|将|动|改|修改|更改|调整|碰)+", "", subject
+                )
+                subject = re.sub(
+                    r"(?:的?(?:排序|优先级)|动|改|调整|一律|先)+$", "", subject
+                )
+                subject = subject.replace("或", "、")
+            if re.fullmatch(r"(?:其他|其它|其余|剩下|剩余|别的)的?(?:项目)?", subject):
+                continue
+            yield subject, None
+            continue
+        if re.search(
+            r"[?？]|(?:了吗|了么|吗|呢|没有)$|怎么|如何|要不要|是否|为什么|哪些|谁|想知道",
+            clause,
+        ):
+            continue
+        directive = _rank_directive(clause)
+        if directive:
+            yield directive
+
+
+def priority_intent(message) -> bool:
+    """Detect an outstanding instruction for routing diagnostics only, never grant it."""
+    instructions = list(_rank_instructions(message))
+    excluded = {subject for subject, action in instructions if action is None}
+    return "" not in excluded and any(
+        action and subject not in excluded for subject, action in instructions
+    )
+
+
+def _authorized_ranks(message, targets):
+    """Check this turn independently of the proposed refs, quote and model rationale."""
+    projects = {
+        ref: (gid, re.sub(r"\s+", "", name)) for ref, (gid, name) in targets.items()
+    }
+    instructions: dict[str, set[str]] = {}
+    excluded = set()
+    for subject, action in _rank_instructions(message):
+        refs = _rank_targets(subject, projects)
+        if action is None:
+            if not refs:
+                return set()
+            excluded.update(refs)
+        else:
+            for ref in refs:
+                instructions.setdefault(ref, set()).add(action)
+    return {
+        (ref, action)
+        for ref, actions in instructions.items()
+        if len(actions) == 1 and ref not in excluded
+        for action in actions
+    }
+
+
 class ProjectPriority:
     """Bind a model proposal to this account and this turn's project references."""
 
@@ -149,6 +342,8 @@ class ProjectPriority:
         self.key = person.key()
         self.version = state["version"]
         self.arguments: dict = {}
+        self.run_id = uuid4().hex
+        self.receipts: list[dict] = []
         self.targets = {f"P{i}": (g["id"], g["name"]) for i, g in enumerate(groups, 1)}
         self.catalog = [
             dict(
@@ -163,6 +358,9 @@ class ProjectPriority:
         ]
 
     def apply(self, person, message):
+        from agentctl.sdk.assist_actions import verify_local_change
+
+        self.receipts = []
         state = person.state()
         if self.key != person.key() or self.version != state["version"]:
             raise ScreeningError("personal_changed")
@@ -180,9 +378,16 @@ class ProjectPriority:
             or set(self.arguments) != {"changes", "quote"}
         ):
             return invalid
-        current = {g["id"]: g["name"] for g in person.groups()}
+        groups = person.groups()
+        current = {g["id"]: g["name"] for g in groups}
+        if (
+            len(current) != len(groups)
+            or len(current) != len(self.targets)
+            or current != dict(self.targets.values())
+        ):
+            return invalid
         labels = {"pin": "已置顶", "lower": "已降低优先级", "reset": "已恢复自动排序"}
-        applied: dict[str, str] = {}
+        proposed: dict[str, str] = {}
         for row in changes:
             if not isinstance(row, dict) or set(row) != {"ref", "action"}:
                 return invalid
@@ -194,24 +399,88 @@ class ProjectPriority:
                 or action not in labels
             ):
                 return invalid
-            gid, name = self.targets[ref]
-            if gid in applied or current.get(gid) != name:
+            if ref in proposed:
                 return invalid
-            applied[gid] = action
+            proposed[ref] = action
+        authorized = _authorized_ranks(message, self.targets)
+        accepted = [pair for pair in proposed.items() if pair in authorized]
+        rejected = set(proposed.items()) - authorized
+        missing = {(ref, action) for ref, action in authorized if ref not in proposed}
+        self.receipts = [
+            dict(
+                ref=ref,
+                action=action,
+                status="needs_confirmation",
+                reason="priority_not_authorized"
+                if ref in proposed
+                else "priority_not_proposed",
+            )
+            for ref, action in sorted(rejected | missing)
+        ]
+        if not accepted:
+            return invalid
+        try:
+            grant = verify_local_change(
+                actor=self.key,
+                source_version=str(self.version),
+                current_actor=person.key(),
+                current_version=str(person.state()["version"]),
+                request=message,
+                quote=quote,
+                proposed=accepted,
+                authorized=authorized,
+                parameters={ref: self.targets[ref][0] for ref, _ in accepted},
+                scope="workspace.priority",
+                grants={"workspace.priority"},
+                work_item_id=self.run_id,
+            )
+        except ValueError:
+            return invalid
         marks = dict(state.get("project_marks", {}))
-        for gid, action in applied.items():
+        statuses = {}
+        for ref, action in accepted:
+            gid = self.targets[ref][0]
+            old = marks.get(gid)
             if action == "reset":
                 marks.pop(gid, None)
             else:
                 marks[gid] = action
+            statuses[ref] = "unchanged" if old == marks.get(gid) else "completed"
         if marks != state.get("project_marks", {}):
             state["project_marks"] = marks
-            person.save(self.key, state)
+            try:
+                person.save(self.key, state)
+            except Exception:
+                self.receipts.extend(
+                    grant.receipts(
+                        statuses={ref: "unknown" for ref in statuses},
+                        receipt_ref="priority:attempt:" + self.run_id,
+                    )
+                )
+                raise
+        self.receipts.extend(
+            grant.receipts(
+                statuses=statuses,
+                receipt_ref=f"priority:{self.run_id}:{state['version']}",
+            )
+        )
         lines = []
         for action, label in labels.items():
-            names = [current[gid] for gid, value in applied.items() if value == action]
+            names = [
+                self.targets[ref][1]
+                for ref, value in accepted
+                if value == action and statuses[ref] == "completed"
+            ]
             if names:
                 lines.append(label + "：" + "、".join(names) + "。")
+        unchanged = [
+            self.targets[ref][1] for ref in statuses if statuses[ref] == "unchanged"
+        ]
+        if unchanged:
+            lines.append("无需调整：" + "、".join(unchanged) + "。")
+        if rejected or missing:
+            names = [self.targets[ref][1] for ref, _ in sorted(rejected | missing)]
+            lines.append("未调整：" + "、".join(names) + "。请确认这些项目要如何排序。")
         return "\n\n".join(
             lines
             + [

@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from collections import Counter
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
@@ -98,6 +99,8 @@ class ChatMessage(TypedDict):
     outbox_id: NotRequired[str]
     organize_id: NotRequired[str]
     project_query: NotRequired[bool]
+    run_id: NotRequired[str]
+    action_receipts: NotRequired[list[dict[str, Any]]]
     greeting: NotRequired[bool]
     tracking_scope: NotRequired[str]
     mail_scope: NotRequired[str]
@@ -229,6 +232,16 @@ class ScreeningChat:
         state.update(last_view="outbox", last_outbox_id=record["id"])
         self._save_state(state)
 
+    def assist_progress(self, event):
+        labels = {
+            "searching": "查找可用操作", "reading": "查找原件",
+            "analyzing": "分析请求与依据", "repairing": "复核请求",
+            "awaiting_confirmation": "等待确认", "cancelled": "已取消",
+        }
+        stage = labels.get(event["stage"])
+        if stage:
+            self.progress.update(stage=stage)
+
     async def _review_selected(
         self, state, selection_request, message, context, goals=None
     ):
@@ -246,6 +259,12 @@ class ScreeningChat:
             answer, draft_record, links = await self.review_task
             steps = self.progress.get("steps", [])
             project_priority = self.progress.get("project_priority", False)
+            assist = {}
+            if self.personal and self.service.model_settings("chat").ai_gateway_enabled:
+                from local_host.frontdesk import current_report
+
+                assist = current_report()
+            receipts = self.progress.get("action_receipts", [])
         except asyncio.CancelledError:
             if not self.progress.get("cancelled"):
                 raise
@@ -273,6 +292,11 @@ class ScreeningChat:
             outbox_id=draft_record["id"] if draft_record else None,
         )
         focused_reply["content"] = answer[:12000]
+        if assist:
+            focused_reply["run_id"] = assist["run_id"]
+            state["last_assist"] = assist
+        if receipts:
+            focused_reply["action_receipts"] = receipts
         if links:
             focused_reply["mail_sources"] = links
         if steps:
@@ -288,6 +312,7 @@ class ScreeningChat:
             "view": state["last_view"],
             "job": None,
             "frontdesk": "project_priority" if project_priority else "selected_mail",
+            "assist": assist,
             "outbox": draft_record,
         }
 
@@ -298,6 +323,7 @@ class ScreeningChat:
         *,
         conversation_id: str | None = None,
         selection_request: MailSelection | None = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(message, str):
             raise ScreeningChatError("chat_message_invalid")
@@ -307,7 +333,16 @@ class ScreeningChat:
         if len(message) > _MAX_MESSAGE_CHARS:
             raise ScreeningChatError("chat_message_too_long")
 
-        async with self._lock:
+        if self.personal and self.service.model_settings("chat").ai_gateway_enabled:
+            from local_host.frontdesk import planning_session
+
+            run_id = (selection_request.request_id if selection_request else run_id) or uuid4().hex
+            if selection_request:
+                selection_request.request_id = run_id
+            planning = planning_session(run_id, self.assist_progress)
+        else:
+            planning = nullcontext()
+        async with self._lock, planning:
             state = self._load_state()
             if conversation_id and state["thread_id"] != conversation_id:
                 raise ScreeningChatError("chat_thread_changed")
@@ -401,7 +436,7 @@ class ScreeningChat:
                     projects=[
                         dict(
                             name=g["name"],
-                            progress=g["status"],
+                            progress=g["status"][:180],
                             relationship=session.get("relations", {}).get(g["id"])
                             if not session["temporary"]
                             else None,
@@ -413,7 +448,7 @@ class ScreeningChat:
                                 )
                                 for t in g["tasks"]
                                 if not t["done"]
-                            ][:6],
+                            ][:2],
                         )
                         for g in groups[:20]
                     ],
@@ -467,13 +502,26 @@ class ScreeningChat:
                             dict(number=s.get("number"), subject=s.get("subject"))
                             for s in previous_sources
                         ]
-                route, answer = await decide(
-                    self.service.model_settings("chat"),
-                    message,
-                    brief,
-                    workspace=workspace,
-                    priority=priority.arguments,
-                )
+                priority.run_id = run_id or priority.run_id
+                run: dict[str, Any] = {}
+                self.progress = {"id": priority.run_id, "key": state["_key"]}
+                self.review_task = asyncio.create_task(decide(
+                    self.service.model_settings("chat"), message, brief,
+                    workspace=workspace, priority=priority.arguments,
+                    run_id=priority.run_id, report=run, progress=self.assist_progress,
+                ))
+                try:
+                    route, answer = await self.review_task
+                except asyncio.CancelledError:
+                    if not self.progress.get("cancelled"):
+                        raise
+                    return {"messages": self.history(), "frontdesk": "cancelled",
+                            "job": None, "assist": run}
+                finally:
+                    self.review_task = None
+                    self.progress = {}
+                if run:
+                    state["last_assist"] = run
                 if (
                     state["_key"] != self.conversations.key()
                     or session["version"] != self.personal.state()["version"]
@@ -481,6 +529,7 @@ class ScreeningChat:
                     raise ScreeningChatError("chat_thread_changed")
 
                 if workspace and workspace.selection and route == "review_found":
+                    workspace.selection.request_id = priority.run_id
                     return await self._review_selected(
                         state, workspace.selection, message, context, workspace.goals
                     )
@@ -495,6 +544,10 @@ class ScreeningChat:
                     for role, text in (("user", message), ("assistant", content)):
                         entry = self._new_message(role, text)
                         entry["project_query"] = True
+                        if role == "assistant":
+                            entry["run_id"] = priority.run_id
+                            if priority.receipts:
+                                entry["action_receipts"] = priority.receipts
                         if (
                             role == "assistant"
                             and workspace
@@ -510,6 +563,7 @@ class ScreeningChat:
                         "job": None,
                         "view": state["last_view"],
                         "frontdesk": route,
+                        "assist": run,
                     }
 
                 if (
@@ -565,12 +619,14 @@ class ScreeningChat:
                         workspace = ReadSession(
                             self, state, self.personal.state(), [], read_only=True
                         )
+                        lookup_report: dict[str, Any] = {}
                         _, report = await decide(
                             workspace.settings,
                             message,
                             {"today": brief["today"], "question_to_verify": lookup},
-                            workspace=workspace,
+                            workspace=workspace, report=lookup_report,
                         )
+                        run["independent_lookup"] = lookup_report
                         receipt += "\n\n" + report
                     return respond(receipt, "assistant")
                 if route in ("refresh_roles", "learn_style"):
@@ -1141,6 +1197,10 @@ class ScreeningChat:
                         record["steps"] = item["steps"]
                         if item.get("resolution"):
                             record["resolution"] = item["resolution"]
+                if isinstance(item.get("run_id"), str):
+                    record["run_id"] = item["run_id"]
+                if isinstance(item.get("action_receipts"), list):
+                    record["action_receipts"] = item["action_receipts"]
                 if item.get("project_query") is True:
                     record["project_query"] = True
                 if item.get("greeting") is True:

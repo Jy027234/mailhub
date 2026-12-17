@@ -126,6 +126,7 @@ class ChatBody(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     context: ChatContext | None = None
     conversation_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
 class ProjectInterest(BaseModel):
@@ -365,6 +366,7 @@ def build_screening_routes(
                 else None,
                 selection_request=body.context.mail if body.context else None,
                 conversation_id=body.conversation_id,
+                run_id=body.run_id,
             )
             result["conversation"] = chat.snapshot()["conversation"]
             if "view" not in result:

@@ -331,7 +331,9 @@ async def review(
         if route == "project_priority" and priority:
             if state["_key"] != chat.conversations.key():
                 raise ScreeningError("chat_thread_changed")
+            priority.run_id = choice.request_id or priority.run_id
             receipt = priority.apply(chat.personal, question)
+            chat.progress["action_receipts"] = priority.receipts
             chat.progress["project_priority"] = True
             return receipt, None, []
         if route == "memory":

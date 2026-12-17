@@ -1,15 +1,10 @@
-"""Adapter for the pinned Agentctl read loop. No product write port is registered."""
+"""In-process Agentctl reads. No product write port is registered."""
 
 from __future__ import annotations
 
 import asyncio
 
-from agentctl.aios.frontdesk_contracts import CapabilityDescriptor
-from agentctl.runtime_execution.read_assist import (
-    ReadAssistRepairBudget,
-    ReadObservation,
-    run_read_assist,
-)
+from agentctl.embed.assist import ReadObservation
 from local_host.frontdesk_reads import WorkspaceReads
 from local_host.resume_screening import ScreeningError, TENANT
 from local_host.selected_mail import MailSelection
@@ -68,10 +63,6 @@ class ReadSession:
         self.selection: MailSelection | None = None
         self.goals: list[str] = []
         self.calls = 0
-        self._descriptors = {
-            row["capability_id"]: CapabilityDescriptor.from_dict(row)
-            for row in read_catalog()
-        }
 
     def check(self):
         if (
@@ -81,10 +72,6 @@ class ReadSession:
             or self.chat.personal.state()["version"] != self.version
         ):
             raise ScreeningError("mail_selection_changed")
-
-    def prepare(self, invocation):
-        desc = self._descriptors.get(invocation.capability_id)
-        return desc if desc and desc.version == invocation.capability_version else None
 
     async def invoke(self, invocation):
         self.check()
@@ -118,41 +105,6 @@ class ReadSession:
             return ReadObservation("failed", error_code="local_read_failed")
         self.check()
         return ReadObservation("succeeded", output, data_sensitivity="D2")
-
-    async def run(self, key, coordinate):
-        repairs = ReadAssistRepairBudget()
-
-        async def next_turn(info):
-            while True:
-                self.check()
-                result = await coordinate(info)
-                self.check()
-                if result.mode == "blocked" and result.metadata.get("reason") in (
-                    "invalid_response_basis",
-                    "invalid_capability_arguments",
-                ):
-                    feedback = repairs.feedback(result.metadata["reason"])
-                    if feedback:
-                        info = {
-                            **info,
-                            "decision_feedback": feedback,
-                            "remaining_repairs": 0,
-                        }
-                        continue
-                return result
-
-        result = await run_read_assist(
-            request_id=key,
-            trace_id=key,
-            tenant_id=TENANT,
-            actor_user_id=self.actor,
-            coordinate=next_turn,
-            prepare=self.prepare,
-            invoke=self.invoke,
-            timeout_seconds=150,
-            repair_budget=repairs,
-        )
-        return result.turn
 
     def select(self, args):
         # The model names only ordinal numbers. Never accept a model-provided mailbox ID.

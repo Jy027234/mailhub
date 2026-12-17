@@ -59,6 +59,8 @@ class GatewayError(RuntimeError):
 class _ModelReply:
     content: str
     finish_reason: str | None
+    usage_input_tokens: int | None = None
+    usage_output_tokens: int | None = None
 
 
 def build_model_prompt(
@@ -188,7 +190,14 @@ async def _request_chat_model(
     if not isinstance(content, str):
         raise GatewayError("model_gateway_invalid_response")
     finish_reason = first.get("finish_reason")
+    usage = payload.get("usage")
+    def count(name):
+        value = usage.get(name) if isinstance(usage, dict) else None
+        return value if type(value) is int and value >= 0 else None
+
     return _ModelReply(
+        usage_input_tokens=count("prompt_tokens"),
+        usage_output_tokens=count("completion_tokens"),
         content=content,
         finish_reason=finish_reason if isinstance(finish_reason, str) else None,
     )
