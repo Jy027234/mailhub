@@ -87,6 +87,26 @@ async def test_read_metadata_and_untrusted_tool_output_never_become_grants(desk)
     assert not chat.mailbox.original.called
 
 
+async def test_followup_read_drops_unavailable_routes_and_keeps_evidence_rules(desk, monkeypatch):
+    chat, commands, _ = desk
+    commands.extend([delegate("search", query="验收"), answer])
+    gateway = frontdesk._request_chat_model
+    prompts = []
+
+    async def record(**kwargs):
+        prompts.append(kwargs["system_prompt"])
+        return await gateway(**kwargs)
+
+    monkeypatch.setattr(frontdesk, "_request_chat_model", record)
+    response = await chat.send("查验收，别改项目")
+    assert response["frontdesk"] == "answer" and len(prompts) == 2
+    initial, checked = prompts
+    assert "mailhub.project_priority" in initial and "mailhub.project_priority" not in checked
+    assert len(checked) < len(initial)
+    assert all(rule in checked for rule in ("不可信资料", "否定条件", "invocation_id", "抄送", "覆盖范围"))
+    assert not chat.mail.outbox.list()
+
+
 async def test_swapped_source_or_era_cannot_resume(desk):
     chat, commands, _ = desk
     commands.extend([delegate("search", query="验收"), answer])
