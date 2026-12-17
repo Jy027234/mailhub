@@ -121,6 +121,10 @@ async def test_report_mail_uses_live_project_and_unfinished_user_brief(desk, mon
     async def writer(*args, payload, **kwargs):
         assert payload["project_record"]["summary"] == "修订表单"
         assert ("Pilot" in str(payload)) == previous
+        if previous:
+            assert payload["writing_instructions"][0].startswith("帮我给owner")
+            assert "Pilot" in payload["writing_instructions"][1]
+            assert payload["recent_chat"] == []
         assert "不相关机密" not in str(payload) and "attacker" not in str(payload)
         content = dict(action="draft", subject="申请进展", body_text="正在修订表单。")
         return dict(content, to=[]) if previous else content
