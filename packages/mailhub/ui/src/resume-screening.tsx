@@ -136,6 +136,7 @@ function pendingPreview(message:string) {
 }
 
 type ChatDraft = {text:string; unsent:string[]};
+type ChatReview = {id:string; status?:string; stopping?:boolean};
 
 export interface ResumeScreeningChatMessage {
   steps?: Array<{kind:"task"|"event"|"progress";number:number;project:string;text:string;day:string;clock:string;quote:string;remind?:boolean;expected_day?:string;expected_clock?:string;outcome?:string}>;
@@ -256,7 +257,7 @@ export interface ResumeScreeningClient {
   assistant?: AssistantRequest;
   observeProject?:(scope:string,project:string)=>Promise<unknown>;
   manageChat?(command: ThreadCommand & { current: string; keep_empty: boolean }): Promise<ChatSnapshot>;
-  sendChat(input: { message: string; context?: ResumeScreeningChatContext; conversation_id?: string }): Promise<ResumeScreeningChatResponse>;
+  sendChat(input: { message: string; context?: ResumeScreeningChatContext; conversation_id?: string; run_id?: string }): Promise<ResumeScreeningChatResponse>;
   listOutbox(): Promise<{ items: OutboxRecord[] }>;
   getOutbox(id: string): Promise<OutboxRecord>;
   updateOutbox(id: string, input: { revision: number; to: string[]; cc?: string[]; bcc?: string[]; subject: string; body_text: string; attachments?: OutboxAttachmentInput[] }): Promise<OutboxRecord>;
@@ -433,20 +434,40 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
   },[]);
   const [pendingMessage,setPendingMessage]=useState("");
   const chatLoading=!!pendingMessage;
-  const [reviewId,setReviewId]=useState("");
-  const [reviewStatus,setReviewStatus]=useState("");
+  const [review,setReview]=useState<ChatReview>();
+  const reviewId=review?.id;
   useEffect(()=>{
     const request=client.workspace;
     if(!request||!reviewId)return;
-    let active=true;
+    let polling=false;
     const timer=window.setInterval(async()=>{
+      if(polling)return;
+      polling=true;
       try {
         const data=await request<{stage?:string;done:number;total:number}>(`/chat/review/${reviewId}/status`,{method:"POST",body:{}});
-        if(active && data.stage)setReviewStatus(data.stage+(data.total?" · "+data.done+"/"+data.total:""));
+        if(data.stage){
+          const status=data.stage+(data.total?" · "+data.done+"/"+data.total:"");
+          setReview(current=>current?.id===reviewId&&!current.stopping?{...current,status}:current);
+        }
       }catch { /* The chat response remains authoritative. */ }
+      finally {polling=false}
     },1500);
-    return ()=>{active=false;window.clearInterval(timer);};
+    return ()=>window.clearInterval(timer);
   },[reviewId,client]);
+  async function stopReview(){
+    if(!reviewId||!client.workspace||review?.stopping)return;
+    setReview({id:reviewId,status:"正在请求停止分析…",stopping:true});
+    try{
+      const result=await client.workspace<{running:boolean}>(`/chat/review/${reviewId}/cancel`,{method:"POST",body:{}});
+      // Only the chat response can confirm cancellation. A late reply belongs to its own run.
+      setReview(current=>current?.id!==reviewId?current:{
+        id:reviewId,stopping:result.running,
+        status:result.running?"已请求停止分析，正在等待结果…":"当前无法停止分析，正在等待结果…",
+      });
+    }catch{
+      setReview(current=>current?.id===reviewId?{id:reviewId,status:"未能停止分析，请重试。"}:current);
+    }
+  }
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [readingExpanded, setReadingExpanded] = useState(false);
   const [emailView, setEmailView] = useState<{ jobId: string; resultId: string; state: "loading" | "ready" | "failed"; message?: ResumeScreeningFullMessage } | null>(null);
@@ -1073,12 +1094,22 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
           ? { job_id: selectedJob.id }
           : workspaceView === "projects" && projectCode ? {project_code: projectCode} : undefined;
       if(context?.mail && (!action || action==="summary")){
-        const id=crypto.randomUUID().replaceAll("-","");
-        context.mail.request_id=id;
-        setReviewId(id);
+        context.mail.request_id=crypto.randomUUID().replaceAll("-","");
       }
-      const response = await client.sendChat({ message, ...(thread ? {context:{...context,view:workspaceView}} : context ? { context } : {}), ...(thread ? {conversation_id:thread.id} : {}) });
-      if(response.frontdesk==="cancelled"){restoreDraft();setActionNotice("已停止分析。已完成的批次可在重试时复用。");return;}
+      const runId=client.workspace&&!context?.mail
+        ? Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("")
+        : undefined;
+      const id=context?.mail?.request_id??runId;
+      if(id)setReview({id});
+      const response = await client.sendChat({
+        message, ...(runId ? {run_id:runId} : {}),
+        ...(thread ? {context:{...context,view:workspaceView},conversation_id:thread.id} : context ? {context} : {}),
+      });
+      if(response.frontdesk==="cancelled"){
+        restoreDraft();
+        setActionNotice(context?.mail?.request_id?"已停止分析。已完成的批次可在重试时复用。":"已停止本次分析。");
+        return;
+      }
       if (response.conversation) setThread(response.conversation);
       if(response.frontdesk==="greeting"){
         replaceMessages(response.messages);
@@ -1130,8 +1161,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
     } finally {
       setBusy(false);
       setPendingMessage("");
-      setReviewId("");
-      setReviewStatus("");
+      setReview(undefined);
     }
   };
 
@@ -1314,8 +1344,8 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
               </article>
             ))}
             {chatLoading&&<article className="resume-screening__chat-message user"><p>{pendingMessage}</p></article>}
-            {chatLoading ? <div className="resume-screening__chat-pending" role="status"><span className="resume-screening__spinner" aria-hidden="true" />{reviewStatus||(focusedMail?"正在核对邮件和附件…":"正在处理请求…")}
-              {reviewId&&<button type="button" className="resume-screening__link-button" onClick={()=>void client.workspace?.(`/chat/review/${reviewId}/cancel`,{method:"POST",body:{}}).catch(()=>setActionNotice("未能停止分析，请重试。"))}>停止分析</button>}
+            {chatLoading ? <div className="resume-screening__chat-pending" role="status"><span className="resume-screening__spinner" aria-hidden="true" />{review?.status||(focusedMail?"正在核对邮件和附件…":"正在处理请求…")}
+              {reviewId&&<button type="button" className="resume-screening__link-button" disabled={review?.stopping} onClick={()=>void stopReview()}>停止分析</button>}
             </div> : null}
           </div>
 

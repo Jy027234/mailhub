@@ -703,11 +703,72 @@ describe("ResumeScreeningWorkspace", () => {
     intervalSpy.mockRestore();
   });
 
+  it("polls the workspace run and waits for a confirmed cancellation before restoring the draft",async()=>{
+    let finish!:()=>void;
+    const waiting=new Promise<void>(resolve=>{finish=resolve});
+    const workspace=vi.fn(async()=>({running:true,stage:"查找原件",done:1,total:3}));
+    const sendChat=vi.fn<ResumeScreeningClient["sendChat"]>(async()=>{
+      await waiting;
+      return {frontdesk:"cancelled",job:null,messages:[]};
+    });
+    const client=makeClient({workspace:workspace as NonNullable<ResumeScreeningClient["workspace"]>,sendChat});
+    render(<ResumeScreeningWorkspace client={client}/>);
+    const input=await screen.findByRole("textbox",{name:"消息"}) as HTMLTextAreaElement;
+    vi.useFakeTimers({toFake:["setInterval","clearInterval"]});
+    try {
+      fireEvent.change(input,{target:{value:"查一下交期"}});
+      fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
+      const run=sendChat.mock.calls[0][0].run_id;
+      expect(run).toMatch(/^[0-9a-f]{32}$/);
+      await act(async()=>{await vi.advanceTimersByTimeAsync(1500)});
+      expect(workspace).toHaveBeenCalledWith(`/chat/review/${run}/status`,{method:"POST",body:{}});
+      expect(screen.getByText("查找原件 · 1/3")).toBeTruthy();
+      const stop=screen.getByRole("button",{name:"停止分析"}) as HTMLButtonElement;
+      await act(async()=>{fireEvent.click(stop)});
+      expect(workspace).toHaveBeenCalledWith(`/chat/review/${run}/cancel`,{method:"POST",body:{}});
+      expect(stop.disabled).toBe(true);
+      expect(screen.getByText(/已请求停止分析/)).toBeTruthy();
+      expect(input.value).toBe("");
+      await act(async()=>finish());
+      expect(screen.getByText("已停止本次分析。")).toBeTruthy();
+      expect(input.value).toBe("查一下交期");
+      expect(screen.queryByRole("button",{name:"停止分析"})).toBeNull();
+      await act(async()=>{await vi.advanceTimersByTimeAsync(3000)});
+      expect(workspace).toHaveBeenCalledTimes(2);
+    } finally {vi.useRealTimers()}
+  });
+
+  it("keeps the actual reply when analysis has already ended before cancellation",async()=>{
+    let finish!:()=>void;
+    const waiting=new Promise<void>(resolve=>{finish=resolve});
+    const client=makeClient({
+      workspace:(async()=>({running:false})) as NonNullable<ResumeScreeningClient["workspace"]>,
+      sendChat:async()=>{
+        await waiting;
+        return {frontdesk:"answer",job:null,messages:[
+          {id:"a",role:"assistant",created_at:"2026-12-17",content:"已查到两条记录。"},
+        ]};
+      },
+    });
+    render(<ResumeScreeningWorkspace client={client}/>);
+    const input=await screen.findByRole("textbox",{name:"消息"}) as HTMLTextAreaElement;
+    fireEvent.change(input,{target:{value:"有几条记录"}});
+    fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
+    fireEvent.click(screen.getByRole("button",{name:"停止分析"}));
+    expect(await screen.findByText(/当前无法停止分析/)).toBeTruthy();
+    await act(async()=>finish());
+    expect(screen.getByText("已查到两条记录。")).toBeTruthy();
+    expect(screen.queryByText(/已停止|无法停止/)).toBeNull();
+    expect(input.value).toBe("");
+  });
+
   it("echoes a greeting immediately, preserves the next draft and skips project reloads",async()=>{
     let finish!:()=>void;
     const waiting=new Promise<void>(resolve=>{finish=resolve});
     const projects=vi.fn(async()=>({account:null,projects:[],coverage:{},unassigned:[]}));
+    const workspace=vi.fn(async()=>({running:false}));
     const client=makeClient({
+      workspace:workspace as NonNullable<ResumeScreeningClient["workspace"]>,
       projects:projects as NonNullable<ResumeScreeningClient["projects"]>,
       sendChat:vi.fn(async()=>{
         await waiting;
@@ -719,6 +780,7 @@ describe("ResumeScreeningWorkspace", () => {
     });
     render(<ResumeScreeningWorkspace client={client}/>);
     const input=await screen.findByRole("textbox",{name:"消息"}) as HTMLTextAreaElement;
+    await waitFor(()=>expect(projects).toHaveBeenCalled());
     const calls=projects.mock.calls.length;
     fireEvent.change(input,{target:{value:"你好"}});
     fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
@@ -734,6 +796,7 @@ describe("ResumeScreeningWorkspace", () => {
     expect(screen.getAllByText("你好")).toHaveLength(1);
     expect(input.value).toBe("下一条");
     expect(projects).toHaveBeenCalledTimes(calls);
+    expect(workspace).not.toHaveBeenCalled();
   });
 
   it.each([["验证码 567891","cancelled"],["密件抄送 blind@example.test","error"]])("hides sensitive pending text and recovers both drafts (%s)",async(message,outcome)=>{
