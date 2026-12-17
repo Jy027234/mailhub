@@ -38,7 +38,9 @@
 
 ## 使用离线材料
 
-将完整的 `agentctl_core-0.3.0b8+frontdesk.20261217.3-py3-none-any.whl` 放入要传给 `-AgentctlReleaseDirectory` 的目录。安装脚本按仓库锁定的 SHA-256 校验，缓存至 `local-host/data/runtime/release-<版本>`。后续启动使用本机缓存。旧版目录可保留用于配套回退。缺少文件或摘要不符会停止安装。
+从 [Agent 私有发布页](https://github.com/Jy027234/Agent/releases/tag/v0.3.0b9) 下载 `agentctl_core-0.3.0b9-py3-none-any.whl`，放入传给 `-AgentctlReleaseDirectory` 的目录。安装脚本按仓库锁定的 SHA-256 校验，缓存至 `local-host/data/runtime/release-<版本>`。后续启动使用本机缓存。缺少文件或摘要不符会停止安装。
+
+升级前备份宿主、版本锁、旧版安装包和工作台数据（包括检查点与动作回执）。保留旧版目录。回退时使用验证过的宿主与 SDK 组合，避免用旧宿主续写不兼容的会话。
 
 ParseCore 可使用现有本地 Git 仓库，或由可信发布方在有源码的机器导出如下 ZIP。通过独立可信渠道提供 SHA-256。接收方不要用待验文件自行生成期望值。
 

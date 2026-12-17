@@ -129,6 +129,67 @@ async def test_search_and_status_with_evidence_then_resume(desk, monkeypatch):
     assert not chat.projects.tracker.current()[1] and not commands
 
 
+@pytest.mark.parametrize(
+    "number,quote,expected",
+    [(2, "12月19号", ["task"]), (2, "错误引文", []), (1, "17号", [])],
+)
+async def test_followup_uses_corrected_date_from_second_search_only(
+    desk, monkeypatch, number, quote, expected
+):
+    chat, commands, first = desk
+    account = chat.mailbox.account
+    ref = ("INBOX", "23", 2)
+    second = mail_key(account, ref)
+    chat.mailbox.rows.append(
+        dict(id=second, subject="更正交期", date="2026-12-17", address="demo@example.test")
+    )
+    chat.mailbox.sources[second] = ref
+    chat.service.store.cache(
+        _parsed_cache_key(cache_identity(account), *ref),
+        dict(subject="更正交期", body_text="改为12月19号确认", issues=[], attachments=[]),
+    )
+
+    def more(text):
+        assert "2026-12-16" in text and "17号" in text
+        return delegate("search", query="更正交期")
+
+    def dates(text):
+        assert "2026-12-17" in text and "12月19号" in text
+        ids = list(dict.fromkeys(re.findall(r"fdread_[a-f0-9]{64}", text)))
+        assert len(ids) == 2
+        return dict(
+            mode="answer",
+            message="验收要求17号确认。[1] 交期更正为19号。[2]",
+            response_basis=dict(kind="observations", observation_ids=ids),
+        )
+
+    commands.extend([delegate("search", query="验收"), more, dates])
+    reply = await chat.send("分别查验收和更正交期的确认日期，先不要拟回复。")
+    assert reply["frontdesk"] == "answer" and not commands
+    links = chat.history()[-1]["mail_sources"]
+    assert [(s["id"], s["number"]) for s in links] == [(first, 1), (second, 2)]
+    assert not chat.mailbox.original.called
+
+    async def model(*args, payload, **kwargs):
+        assert [row["body"] for row in payload["mail"]] == ["改为12月19号确认"]
+        step = dict(kind="task", number=1, quote=quote, project="验收", text="核实交期")
+        return dict(answer="核对交期", steps=[step])
+
+    monkeypatch.setattr(selected_mail, "call_structured_model", model)
+    commands.extend([
+        delegate("mail_plan", numbers=[number], objectives=["task"]),
+        delegate("mail_plan", objectives=["task"]),
+    ])
+    result = await chat.send("改成只按第二封建待办，不要拟回复。")
+    if number == 2:
+        chat.mailbox.original.assert_awaited_once_with(second)
+    else:
+        assert result["frontdesk"] == "clarify" and not chat.mailbox.original.called
+    steps = result["messages"][-1].get("steps", [])
+    assert [s["kind"] for s in steps] == expected
+    assert not chat.mail.outbox.list() and not chat.projects.tracker.current()[1]
+
+
 @pytest.mark.parametrize("goals", [[], ["task"]])
 async def test_compact_catalog_only_exposes_pre_read_goals(desk, goals):
     chat, commands, _ = desk

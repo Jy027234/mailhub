@@ -1,5 +1,5 @@
 {
-  "version": "0.3.0b8+frontdesk.20261217.3",
-  "wheel": "agentctl_core-0.3.0b8+frontdesk.20261217.3-py3-none-any.whl",
-  "sha256": "711d603bf4ba155ef6448978ccb6142aff6576bd2476f02e79848b26cd507ca1"
+  "version": "0.3.0b9",
+  "wheel": "agentctl_core-0.3.0b9-py3-none-any.whl",
+  "sha256": "ff698ce3f8f7339275d8c866dd3c3e9b6a5a32e199c56d83e5347f9ce1258cf4"
 }
