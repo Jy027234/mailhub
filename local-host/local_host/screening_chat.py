@@ -373,6 +373,24 @@ class ScreeningChat:
                     "job": None,
                     "view": state.get("last_view") or "outbox",
                 }
+            job_binding = None
+            if run_id and self.personal and not selection_request and self.service.store.config("account"):
+                from local_host import _assist_job
+
+                job_binding = _assist_job.identity(self, state, run_id, message)
+                known = self.service.store.job(_assist_job.job_id(job_binding))
+                if known:
+                    prior = state.get("assist_job")
+                    checkpoint = _assist_job.observe(
+                        job_binding, known,
+                        previous=prior if prior and prior.get("run_id") == run_id else None,
+                    )
+                    state["assist_job"] = checkpoint
+                    self._save_state(state)
+                    return {
+                        "messages": self.history(), "job": known, "assist_job": checkpoint,
+                        "view": "screening", "frontdesk": "screening",
+                    }
             if selection_request:
                 return await self._review_selected(
                     state, selection_request, message, context
@@ -940,7 +958,12 @@ class ScreeningChat:
                     return {"messages": self.history(), "job": active_job}
 
                 try:
-                    started_job = await self.service.start(criteria)
+                    if job_binding:
+                        if job_binding != _assist_job.identity(self, state, run_id, message):
+                            raise ScreeningChatError("chat_thread_changed")
+                        started_job = await self.service.start(criteria, assist=job_binding)
+                    else:
+                        started_job = await self.service.start(criteria)
                 except Exception as exc:
                     error_code = getattr(exc, "code", "")
                     if error_code == "screening_job_active":
@@ -976,8 +999,11 @@ class ScreeningChat:
                 if protected_requested:
                     reply += " 本次筛选没有使用年龄、性别、民族、婚育、健康或宗教等受保护属性。"
                 assistant = self._new_message("assistant", reply, job_id=job_id or None)
+                if job_binding:
+                    state["assist_job"] = _assist_job.observe(job_binding, started_job)
                 self._append_and_save(state, assistant)
-                return {"messages": self.history(), "job": started_job}
+                return {"messages": self.history(), "job": started_job,
+                        **({"assist_job": state["assist_job"]} if job_binding else {})}
 
             # Non-start model replies cannot claim that a task succeeded.
             if _SUCCESS_CLAIMS.search(model_reply) or _PROTECTED_TERMS.search(

@@ -176,6 +176,15 @@ class ScreeningStore:
             if cursor.rowcount != 1:
                 raise KeyError("mail_outbox_record_not_found")
 
+    def insert_job(self, job: dict[str, Any]) -> bool:
+        """Claim a stable request key once, even across concurrent workbench processes."""
+        with self.connect() as db:
+            cursor = db.execute(
+                "INSERT INTO screening_jobs VALUES (?,?,?) ON CONFLICT(id) DO NOTHING",
+                (job["id"], job["created_at"], self.encode(job)),
+            )
+            return cursor.rowcount == 1
+
     def save_job(self, job: dict[str, Any]) -> None:
         with self.connect() as db:
             db.execute(

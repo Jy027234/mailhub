@@ -371,11 +371,11 @@ class ScreeningService:
         self.store.update_configs(changes)
         return self.status()["account"]
 
-    async def start(self, criteria: Criteria) -> dict[str, Any]:
+    async def start(self, criteria: Criteria, *, assist=None) -> dict[str, Any]:
         async with self.start_lock:
-            return await self._start(criteria)
+            return await self._start(criteria, assist=assist)
 
-    async def _start(self, criteria: Criteria) -> dict[str, Any]:
+    async def _start(self, criteria: Criteria, *, assist=None) -> dict[str, Any]:
         if self.active_id():
             raise ScreeningError("screening_job_active")
         account = self.store.config("account")
@@ -421,7 +421,19 @@ class ScreeningService:
             "account_email": account["email_address"],
             "account_scope": mailbox_scope(account),
         }
-        self.store.save_job(job)
+        if account != self.store.config("account"):
+            raise ScreeningError("screening_account_changed")
+        if assist:
+            from local_host._assist_job import submission
+
+            job["id"], job["assist_key"] = submission(assist, criteria)
+            if not self.store.insert_job(job):
+                prior = self.store.job(job["id"])
+                if prior is None or prior.get("assist_key") != job["assist_key"]:
+                    raise ScreeningError("screening_request_changed")
+                return prior
+        else:
+            self.store.save_job(job)
         self._launch(job["id"])
         return job
 
