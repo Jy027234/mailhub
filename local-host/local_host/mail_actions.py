@@ -9,6 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mailhub.projects import BUSINESS_TZ
+from local_host._assist_recovery import resolve_steps, session_binding
 from local_host.calendar_reminders import apply_event
 from local_host.project_tracking import discovery_key, folders, manual_group
 from local_host.resume_screening import ScreeningError, cache_key
@@ -141,6 +142,10 @@ def apply_steps(
     key = discovery_key(account)
     if any(s["scope"] != key for s in message["steps"]):
         raise ScreeningError("screening_account_changed")
+    if message.get("goal_report") and message["goal_report"][
+        "session"
+    ] != session_binding(account, thread, chat.recall_after()):
+        raise ScreeningError("mail_selection_changed")
     steps = message["steps"]
     if index is not None and not 0 <= index < len(steps):
         raise ScreeningError("chat_action_invalid")
@@ -155,6 +160,7 @@ def apply_steps(
         for step in pending:
             step["outcome"] = "已忽略"
         _resolve(message, steps)
+        resolve_steps(thread, message, steps)
         chat._save_state(thread)
         return chat.snapshot()
     tracker.upgrade(account, state)
@@ -164,6 +170,21 @@ def apply_steps(
         ref = step["ref"]
         if ref["folder"] not in {f["folder_ref"] for f in account["folders"]}:
             raise ScreeningError("mail_selection_changed")
+        if message.get("goal_report"):
+            link = next(
+                (
+                    s
+                    for s in message.get("mail_sources", [])
+                    if s["number"] == step["number"]
+                ),
+                None,
+            )
+            if not link or (
+                link["origin"] == "mailbox"
+                and chat.mailbox.sources.get(link["id"])
+                != (ref["folder"], ref["validity"], ref["uid"])
+            ):
+                raise ScreeningError("mail_selection_changed")
         if step["kind"] == "event":
             changed = apply_event(state, step, key, message_id)
             if changed:
@@ -185,10 +206,18 @@ def apply_steps(
         if group is None:
             group = manual_group(key, step["project"], stamp)
             report["groups"].append(group)
-        if step["kind"] == "task" and any(
-            t["text"] == step["text"] and not t["done"] for t in group["tasks"]
-        ):
-            continue
+        if step["kind"] == "task":
+            existing = next(
+                (
+                    t
+                    for t in group["tasks"]
+                    if t["text"] == step["text"] and not t["done"]
+                ),
+                None,
+            )
+            if existing:
+                step["applied_ref"] = existing["id"]
+                continue
         # A reviewed plan must not redirect an already filed conversation.
         mid = tracker.message_key(account, state, sid, ref)
         if mid:
@@ -246,8 +275,10 @@ def apply_steps(
                     done=False,
                 )
             )
+            step["applied_ref"] = group["tasks"][-1]["id"]
         step["outcome"] = "已应用"
     _resolve(message, steps)
+    resolve_steps(thread, message, steps)
     chat.service.store.update_configs(
         {key: state, thread["_key"]: {k: v for k, v in thread.items() if k != "_key"}}
     )

@@ -101,6 +101,8 @@ class ChatMessage(TypedDict):
     project_query: NotRequired[bool]
     run_id: NotRequired[str]
     action_receipts: NotRequired[list[dict[str, Any]]]
+    goal_report: NotRequired[dict[str, Any]]
+    continuation: NotRequired[dict[str, Any]]
     greeting: NotRequired[bool]
     tracking_scope: NotRequired[str]
     mail_scope: NotRequired[str]
@@ -265,6 +267,7 @@ class ScreeningChat:
 
                 assist = current_report()
             receipts = self.progress.get("action_receipts", [])
+            goals_report = self.progress.get("goal_report")
         except asyncio.CancelledError:
             if not self.progress.get("cancelled"):
                 raise
@@ -297,6 +300,8 @@ class ScreeningChat:
             state["last_assist"] = assist
         if receipts:
             focused_reply["action_receipts"] = receipts
+        if goals_report:
+            focused_reply["goal_report"] = goals_report
         if links:
             focused_reply["mail_sources"] = links
         if steps:
@@ -418,11 +423,14 @@ class ScreeningChat:
                 history = [
                     {"role": m["role"], "text": m["content"][:900]} for m in visible
                 ]
-                previous_sources = (
-                    visible[-1].get("mail_sources", [])
-                    if visible and visible[-1]["role"] == "assistant"
-                    else []
+                from local_host.workspace_assist import source_binding
+
+                continuation = (
+                    len(visible) >= 2 and visible[-1]["role"] == "assistant"
+                    and visible[-2]["role"] == "user"
+                    and source_binding(self, visible[-2], visible[-1], session)
                 )
+                previous_sources = visible[-1].get("mail_sources", []) if continuation else []
 
                 groups = self.personal.groups()
                 priority = ProjectPriority(self.personal, session, groups)
@@ -453,6 +461,11 @@ class ScreeningChat:
                         for g in groups[:20]
                     ],
                 )
+                if continuation:
+                    brief["continuation"] = dict(
+                        original=visible[-2]["content"], pending=visible[-1]["content"][:900],
+                        run_id=visible[-1]["run_id"],
+                    )
                 if groups and session.get("brief") and not session["temporary"]:
                     from local_host.workday import enrich
 
@@ -555,6 +568,12 @@ class ScreeningChat:
                             and workspace.port.links
                         ):
                             entry["mail_sources"] = workspace.port.links
+                        if role == "assistant" and (entry.get("mail_sources") or route == "clarify"):
+                            binding = source_binding(
+                                self, state["messages"][-1], entry, self.personal.state(), save=True
+                            )
+                            if binding:
+                                entry["continuation"] = binding
                         state["messages"].append(entry)
                     self._trim_history(state)
                     self._save_state(state)
@@ -1201,6 +1220,9 @@ class ScreeningChat:
                     record["run_id"] = item["run_id"]
                 if isinstance(item.get("action_receipts"), list):
                     record["action_receipts"] = item["action_receipts"]
+                for field in ("goal_report", "continuation"):
+                    if isinstance(item.get(field), dict):
+                        record[field] = item[field]
                 if item.get("project_query") is True:
                     record["project_query"] = True
                 if item.get("greeting") is True:

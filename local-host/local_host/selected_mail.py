@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mailhub.connectors.imap_inventory import ImapInventoryError
 from mailhub.projects import AUTH_SECRET
+from local_host import _assist_recovery as recovery
 from local_host.attachment_parser import parse_mail
 from local_host.mail_actions import INSTRUCTIONS, mail_events, proposals
 from local_host.mail_chat import requests_blind_copy
@@ -237,6 +238,12 @@ def _conversation(chat, messages, scope, boundary):
                 ]
             except MailOutboxError:
                 turn["draft_status"] = "不可用"
+        if message.get("goal_report"):
+            report = message["goal_report"]
+            turn["goals"] = {
+                goal: report["receipts"].get(goal, {}).get("status", "missing")
+                for goal in report["goals"]
+            }
         if _size([turn, *result]) > 2300:
             break
         result.insert(0, turn)
@@ -284,6 +291,7 @@ async def review(
         )
     chat.progress.update(stage="理解请求", done=0, total=len(choice.ids))
     history = _conversation(chat, state["messages"], choice.scope, boundary)
+    number = recovery.selected_number(question, choice, allowed_goals)
     if not choice.action and chat.personal:
         from local_host.frontdesk import decide
         from local_host.personal import ProjectPriority
@@ -301,7 +309,8 @@ async def review(
             {
                 "selected_mail": {
                     "count": len(choice.ids),
-                    "can_draft": len(choice.ids) == 1 and not choice.dedicated,
+                    "can_draft": bool(number) and not choice.dedicated,
+                    "requested_number": number,
                 },
                 "view": "mailbox",
                 "conversation": history,
@@ -380,9 +389,95 @@ async def review(
         )
     if len(intended) > 1:
         return "回复与转发的收件范围不同，请先选择一种草稿。本次未执行操作。", None, []
+    if objectives and number == 0:
+        return "请明确要处理的邮件序号，本次没有创建草稿或计划。", None, []
+    previous = None
+    draft_request = question
+    if objectives and chat.personal:
+        previous = recovery.prior_plan(chat, state, choice, question, boundary)
+        if previous:
+            if number is not None and previous["number"] != number:
+                raise ScreeningError("mail_selection_changed")
+            number = previous["number"]
+            draft_request = next(
+                (
+                    m["content"]
+                    for m in reversed(chat.model_history(state["messages"], boundary))
+                    if m.get("mail_scope") == choice.scope
+                    and m["role"] == "user"
+                    and cache_key(m["content"]) == previous["request_digest"]
+                ),
+                "",
+            )
+            if not draft_request:
+                raise ScreeningError("mail_selection_changed")
+        elif not allowed_goals and re.search(r"重试|只补|继续上次|接着上次", question):
+            return "无法核对原来的计划和选信，请重新确认要处理的原件和操作。", None, []
+        if intended and (
+            not previous
+            or re.search(r"回复|转发|回信|回邮|reply|forward", question, re.I)
+        ):
+            if not recovery.requested_draft(question, intended[0]):
+                intended = []
+                objectives = [
+                    goal for goal in objectives if goal not in {"reply", "forward"}
+                ]
+                if not objectives:
+                    return "请确认要生成的草稿类型。本次没有写入。", None, []
+    if not objectives:
+        number = 1 if len(choice.ids) == 1 else None
     purpose = "writing" if route == "mail" else "analysis"
     settings = service.model_settings(purpose)
-    single_mail = len(choice.ids) == 1
+    single_mail = bool(number)
+    focused = (
+        choice.model_copy(update={"ids": [choice.ids[number - 1]]}) if number else None
+    )
+    raw = await single(chat, focused) if focused else None
+    if focused and not raw:
+        raise ScreeningError("mail_selection_changed")
+    report = None
+    if chat.personal and objectives:
+        recovery.check_session(chat, account, state, boundary)
+        report = recovery.make_report(
+            chat,
+            state,
+            account,
+            boundary,
+            choice,
+            number,
+            raw,
+            question,
+            objectives,
+            previous,
+        )
+        if previous:
+            existing = None
+            if report.get("draft_attempt") and chat.mail and raw:
+                kind = next(k for k in report["goals"] if k in ("forward", "reply"))
+                status = report["receipts"][kind]["status"]
+                existing = recovery.record_draft(
+                    chat.mail.outbox,
+                    report,
+                    kind,
+                    raw,
+                    "failed" if status == "failed" else "unknown",
+                )
+            objectives = [goal for goal in objectives if goal in report["retry"]]
+            intended = [k for k in intended if k in objectives]
+            if not objectives:
+                if report["reconcile"]:
+                    return (
+                        "草稿保存结果仍待核实，请先检查发件箱。本次没有重复创建。",
+                        None,
+                        [],
+                    )
+                if existing:
+                    return (
+                        "已核对原有草稿，保留当前版本，没有重复创建或发送。",
+                        existing,
+                        [],
+                    )
+                return "本次未重复处理，请核对上一条计划中的各项状态。", None, []
     can_draft = (
         single_mail
         and not choice.dedicated
@@ -391,7 +486,6 @@ async def review(
             or (route in ("mail", "mail_plan") and bool(intended))
         )
     )
-    raw = await single(chat, choice) if single_mail else None
     action = choice.action if can_draft else None
     answer, body = "", ""
     links = []
@@ -416,7 +510,7 @@ async def review(
             return row
 
         if raw:
-            rows.append(await inspect_mail(1, raw))
+            rows.append(await inspect_mail(number, raw))
         else:
             async for n, blob in originals(chat.mailbox, account, choice.ids):
                 if blob:
@@ -432,11 +526,12 @@ async def review(
             )
 
         def check():
-            if chat.recall_after() != boundary:
-                raise ScreeningError("personal_changed")
-            if account != service.store.config(
-                "account"
-            ) or settings != service.model_settings(purpose):
+            recovery.check_session(chat, account, state, boundary)
+            if settings != service.model_settings(purpose) or (
+                report
+                and report["source"]
+                != recovery.source_version(chat, choice, number, raw)
+            ):
                 raise ScreeningError("mail_selection_changed")
 
         async def ask(prompt, evidence, *, writing=False, **extra):
@@ -501,6 +596,8 @@ async def review(
                     profile.append(item)
         # Preserve as much original evidence as possible before using summaries.
         options = dict(history=history, profile=profile, can_draft=can_draft)
+        if previous:
+            options["requested_outputs"] = objectives
         allow_plan = bool(
             chat.projects
             and route == "mail_plan"
@@ -608,7 +705,7 @@ async def review(
                         if objective(candidate) in missing and len(steps) < 8:
                             steps.append(candidate)
                             missing.remove(objective(candidate))
-                except (GatewayError, ScreeningError) as exc:
+                except (GatewayError, ScreeningError, TimeoutError) as exc:
                     if (
                         isinstance(exc, ScreeningError)
                         and exc.code != "model_gateway_invalid_json"
@@ -616,6 +713,8 @@ async def review(
                         raise
                 check()
             chat.progress["steps"] = steps
+            if report:
+                recovery.step_receipts(report, steps)
 
         def has_draft(data):
             return (
@@ -641,7 +740,7 @@ async def review(
                 )
                 if has_draft(written):
                     result.update(action=written["action"], body=written["body"])
-            except (GatewayError, ScreeningError) as exc:
+            except (GatewayError, ScreeningError, TimeoutError) as exc:
                 if (
                     isinstance(exc, ScreeningError)
                     and exc.code != "model_gateway_invalid_json"
@@ -658,7 +757,11 @@ async def review(
         read = (
             sum(bool(a["text"]) for r in rows for a in r["attachments"]) - images_read
         )
-        info = f"核对 {len(rows)}/{len(choice.ids)} 封"
+        info = (
+            f"核对第 {number} 封"
+            if number and len(choice.ids) > 1
+            else f"核对 {len(rows)}/{len(choice.ids)} 封"
+        )
         if files > inline:
             info += f" · 附件提取到文字 {read}/{files - inline} 个"
         elif inline:
@@ -667,7 +770,7 @@ async def review(
             info += f" · 内嵌图提取到文字 {images_read}/{inline} 张"
         if any(r["partial"] for r in rows):
             info += " · 部分内容未提取或已截取"
-        if len(rows) < len(choice.ids):
+        if not number and len(rows) < len(choice.ids):
             info += " · 已跳过不可读或受保护的邮件"
         answer = info + "\n" + result["answer"].strip()
         if intended and (not can_draft or not has_draft(result)):
@@ -720,13 +823,22 @@ async def review(
         raise ScreeningError("mail_outbox_source_invalid")
     if account != service.store.config("account"):
         raise ScreeningError("screening_account_changed")
-    record = await chat.mail.outbox.from_original(
+    recovery.check_session(chat, account, state, boundary)
+    record = await recovery.save_draft(
+        chat.mail.outbox,
+        report,
         raw=raw,
         sender=address,
         action=action,
-        to=chat.mail._recipient_addresses(question) if action == "forward" else [],
+        to=chat.mail._recipient_addresses(draft_request) if action == "forward" else [],
         body_text=body,
     )
+    if not record:
+        if report["reconcile"]:
+            notice = "草稿保存结果未知。请先核对发件箱，勿重复创建。"
+        else:
+            notice = "草稿保存失败，可单独重试草稿。"
+        return answer + "\n" + notice + "本次没有发送。", None, links
     notice = (
         "已创建回复草稿。" if action == "reply" else "已创建转发草稿，包含原件和附件。"
     )

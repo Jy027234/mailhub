@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
+from time import time
+
+from agentctl.sdk.assist_plan import bind_continuation, current_continuation
 
 from agentctl.embed.assist import ReadObservation
 from local_host.frontdesk_reads import WorkspaceReads
@@ -46,6 +50,30 @@ def read_catalog():
         )
         for name, desc in READ_TOOLS.items()
     ]
+
+
+def source_binding(chat, request, reply, session, *, save=False):
+    """Only the host may carry sources across turns. No raw message text in the binding."""
+    links = reply.get("mail_sources", [])
+    if session["temporary"] or not (request and reply.get("run_id")):
+        return None
+    fields = dict(
+        run_id=reply["run_id"], actor=chat.personal.key(), scope=chat.conversations.key(),
+        version=str(session["version"]) + ":" + session.get("recall_after", ""),
+        question=request["content"], pending=[reply["content"]],
+        sources=[f"{s['origin']}:{s['number']}:{s['id']}" for s in links],
+    )
+    if save:
+        return bind_continuation(**fields, expires_at=time() + 1800)
+    return current_continuation(reply.get("continuation", {}), **fields)
+
+
+def ordinal_matches(text, numbers):
+    ordinals = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8}
+    refs = re.findall(r"第\s*([一二两三四五六七八]|\d+)\s*封", text)
+    if not refs:
+        return True
+    return [ordinals.get(v) or int(v) for v in refs] == numbers
 
 
 class ReadSession:
@@ -104,9 +132,11 @@ class ReadSession:
         except (LookupError, OSError, ValueError):
             return ReadObservation("failed", error_code="local_read_failed")
         self.check()
-        return ReadObservation("succeeded", output, data_sensitivity="D2")
+        return ReadObservation("succeeded", output, data_sensitivity="D2",
+                               coverage="partial" if output.get("results") else "no_match")
 
-    def select(self, args):
+    def select(self, args, text):
+        self.check()
         # The model names only ordinal numbers. Never accept a model-provided mailbox ID.
         links = self.port.links if self.calls else self.previous
         numbers = args.get("numbers")
@@ -117,7 +147,7 @@ class ReadSession:
         ):
             return False
         by_number = {s["number"]: s["id"] for s in links if s["origin"] == "mailbox"}
-        if len(numbers) != len(set(numbers)) or not all(
+        if not ordinal_matches(text, numbers) or len(numbers) != len(set(numbers)) or not all(
             n in by_number for n in numbers
         ):
             return False
