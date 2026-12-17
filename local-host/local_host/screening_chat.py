@@ -20,7 +20,7 @@ from local_host.conversations import (
     describe,
     hidden_count,
 )
-from local_host.mail_chat import WorkspaceMailChat, contains_blind_address
+from local_host.mail_chat import WorkspaceMailChat, contains_blind_address, pending_writing
 from local_host.mail_outbox import draft_request
 from local_host.mailbox_view import MailboxIndex
 from local_host.selected_mail import MailSelection, review as review_selection
@@ -454,6 +454,8 @@ class ScreeningChat:
                     "frontdesk": "greeting",
                 }
             route = None
+            workspace = None
+            pending = []
             if (context or {}).get("scope") and (
                 not self.personal
                 or not self.service.model_settings("chat").ai_gateway_enabled
@@ -494,6 +496,7 @@ class ScreeningChat:
                     profile=self.personal.context(),
                     projects=[
                         dict(
+                            draft_ref=f"D{i}",
                             name=g["name"],
                             progress=g["status"][:180],
                             relationship=session.get("relations", {}).get(g["id"])
@@ -509,7 +512,7 @@ class ScreeningChat:
                                 if not t["done"]
                             ][:2],
                         )
-                        for g in groups[:20]
+                        for i, g in enumerate(groups[:20], 1)
                     ],
                 )
                 if continuation:
@@ -544,7 +547,6 @@ class ScreeningChat:
                         summary=org["summary"],
                         items=[(m["group"], m["summary"]) for m in org["items"][:18]],
                     )
-                workspace = None
                 if not selected and visible and visible[-1].get("mail_scope"):
                     from local_host.selected_mail import _conversation
 
@@ -561,6 +563,11 @@ class ScreeningChat:
                     from local_host.workspace_assist import ReadSession
 
                     workspace = ReadSession(self, state, session, previous_sources)
+                    pending = pending_writing(state["messages"][hidden_count(state):][-12:])
+                    if pending and all(item in visible for item in pending):
+                        brief["pending_draft_request"] = pending[0]["content"][:900]
+                    else:
+                        pending = []
                     if previous_sources:
                         brief["previous_sources"] = [
                             dict(number=s.get("number"), subject=s.get("subject"))
@@ -659,6 +666,11 @@ class ScreeningChat:
                     )
                     record = None
                     if draft and self.mail and route in ("followup", "mail"):
+                        # A progress letter addressed by the user is not a reply
+                        # to the author of whatever evidence the model cited.
+                        if "@" in message:
+                            draft["to"] = self.mail._recipient_addresses(message)
+                            draft["review_in_workspace"] = True
                         record = await self.mail.outbox.draft(**draft)
                         state["last_outbox_id"] = record["id"]
                         answer += "\n草稿已保存，请核对收件人和正文。没有发送。"
@@ -831,20 +843,24 @@ class ScreeningChat:
                     }
 
             job, job_summary = self._current_job(state, context)
-            # Never feed project report history into recruiting or outgoing mail prompts.
+            # Never feed unscoped project history into recruiting or outgoing mail prompts.
             other_messages = [
                 m
                 for m in self.model_history(state["messages"], self.recall_after())
                 if not m.get("project_query")
             ]
             if self.mail and route in (None, "mail"):
-                response = await self.mail.handle(
-                    message,
-                    cast(list[dict[str, Any]], other_messages),
-                    context=context,
-                    last_outbox_id=state.get("last_outbox_id"),
-                    current_job=job,
-                )
+                response = None
+                if route == "mail" and workspace:
+                    response = await self.mail.compose_report(message, pending, workspace)
+                if response is None:
+                    response = await self.mail.handle(
+                        message,
+                        cast(list[dict[str, Any]], other_messages),
+                        context=context,
+                        last_outbox_id=state.get("last_outbox_id"),
+                        current_job=job,
+                    )
                 if response is None and route == "mail":
                     response = await self.mail._compose(
                         message,

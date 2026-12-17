@@ -59,7 +59,7 @@ TOOLS = {
     "followup": "当存在选中的个人项目或邮件 selected_project 时，核对该项目的具体往来、追问进展、检查是否回复、按条件起草跟进邮件。只能查证和生成草稿。",
     "organize": "查找、筛选、分析、汇总、分类邮箱中的邮件，支持接续修改范围和条件。对已有整理结果追问可直接用上下文回答。",
     "projects": "导航到项目汇总、专用邮箱、日历、项目周报或待办页面。项目进展分析、决策和风险查证使用 mailhub.project。",
-    "mail": '处理写信、草稿、修改、发信、转发、查看发件记录的请求。已选信时，明确要求起草回复填 arguments.objectives=["reply"]，转发填 ["forward"]，两者不确定时先澄清。仅交给邮件工作台核对原始请求和权限，不直接发送。',
+    "mail": '撰写新邮件、根据项目进展写汇报或接续生成草稿，工作台会自动取项目依据并打开草稿。也处理修改、发信、转发、查看发件记录。已选信时，明确要求起草回复填 arguments.objectives=["reply"]，转发填 ["forward"]，两者不确定时先澄清。仅交给邮件工作台核对原始请求和权限，不直接发送。',
     "screening": "招聘简历筛选、查看候选人、调整筛选条件和进度。",
     "project_priority": "按用户本轮明确要求修改项目展示、排序或提醒优先级，包括置顶、取消高优先级、恢复自动排序。一次提交所有相关项目。只查看优先项用 reminders。",
     "memory": "记录本人身份、分工、写作习惯、偏好，处理记忆核实、交接或遗忘。要求实际调整项目优先级时用 project_priority。",
@@ -237,6 +237,17 @@ async def decide(
         workspace.project_names = [g["name"] for g in context.get("projects", []) if isinstance(g, dict) and g.get("name")]
         grants.append("workspace.read")
         instruction = READ_PROMPT
+        if not workspace.read_only:
+            for item in records:
+                if item["capability_id"] == "mailhub.mail":
+                    item["compact_input_summary"] = {
+                        "project": "写项目汇报时填 projects 中对应的 draft_ref，其他省略",
+                        "continue_draft": "续写 pending_draft_request 时填 true，新信省略",
+                    }
+            instruction += """
+写新邮件、写进展汇报或接续起草时，直接委托 mailhub.mail。该入口会查项目明细并写可编辑草稿，不要先调用只读工具或只回答摘要。起草新信时 arguments 仅允许 project 和 continue_draft 两个可选字段，不填收件人、正文、要求或发送参数，工作台直接使用用户原话。
+汇报单个项目时用最符合申请类型、编号和用户补充说明的项目，arguments.project 照抄 draft_ref。名称差异、称呼、内外部联系人不影响起草，可在正文注明待核实，无需先问。
+pending_draft_request 是尚未成稿的原始写信请求。用户补充口径后要求成稿、确认按前文写、自己点击发送或要求直接发时，委托 mailhub.mail 并填 continue_draft=true，仍带上对应 project。工作台会先出草稿，无需再问是否先写。单独查询、取消、仅讨论或禁止起草时不能委托写信。"""
         if context.get("previous_sources") and not workspace.read_only:
             for item in records:
                 if item["capability_id"] == "mailhub.mail_plan":
@@ -353,7 +364,7 @@ arguments 列出本轮动作、目标引用和原话依据，排除用户否定�
             product_id="mailhub", allow_discovery=True, max_candidates=12,
             # Keep short follow-ups grounded even if the only keyword is an ordinal.
             priority_ids=("mailhub.search", "mailhub.project", "mailhub.outbox", "mailhub.response",
-                          "mailhub.mail_plan", "mailhub.project_priority", "mailhub.memory"),
+                          "mailhub.mail_plan", "mailhub.project_priority", "mailhub.memory", "mailhub.mail"),
         ),
         timeout_seconds=150 if read else 75, read=read,
         read_ids=read_ids, after_read_ids=remaining_ids if read else None,
@@ -426,6 +437,13 @@ arguments 列出本轮动作、目标引用和原话依据，排除用户否定�
             )
         route = result.proposed_invocations[0]["capability_id"].split(".")[-1]
         if workspace:
+            if route == "mail" and not workspace.calls:
+                args = result.proposed_invocations[0].get("validated_arguments") or {}
+                workspace.continue_draft = args.get("continue_draft") is True
+                workspace.draft_project = next((
+                    row["name"] for row in context.get("projects", [])
+                    if row.get("draft_ref") and row["draft_ref"] == args.get("project")
+                ), "")
             if route == "memory" and not workspace.calls:
                 lookup = result.proposed_invocations[0]["validated_arguments"].get(
                     "lookup"

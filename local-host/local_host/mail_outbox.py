@@ -248,6 +248,7 @@ def _public(record: dict[str, Any]) -> dict[str, Any]:
         ],
         "requires_review": bool(
             record["kind"] != "compose"
+            or record.get("_review_in_workspace")
             or record.get("workbuddy_request")
             or record.get("_to_changed")
             or record.get("cc")
@@ -434,12 +435,13 @@ class MailOutbox:
         return prior[0]
 
     async def draft(
-        self, to: builtins.list[str], subject: str, body_text: str
+        self, to: builtins.list[str], subject: str, body_text: str, *,
+        review_in_workspace: bool = False,
     ) -> dict[str, Any]:
         account = self._current_account()
         recipients = _recipients(to, allow_empty=True)
         subject, body_text = _content(subject, body_text)
-        return self._compose(account, recipients, subject, body_text)
+        return self._compose(account, recipients, subject, body_text, review_in_workspace=review_in_workspace)
 
     async def device_draft(
         self,
@@ -501,6 +503,7 @@ class MailOutbox:
         subject: str,
         body_text: str,
         workbuddy_request: str | None = None,
+        review_in_workspace: bool = False,
     ) -> dict[str, Any]:
         sender = account["email_address"]
         item = self._new_item(subject, None, sender)
@@ -516,6 +519,8 @@ class MailOutbox:
         )
         if workbuddy_request:
             record["workbuddy_request"] = workbuddy_request
+        if review_in_workspace:
+            record["_review_in_workspace"] = True
         self._prepare_if_complete(record, item)
         return self._insert_draft(record)
 

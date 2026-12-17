@@ -133,6 +133,8 @@ class ReadSession:
         self.previous = previous
         self.read_only = read_only
         self.lookup = ""
+        self.continue_draft = False
+        self.draft_project = ""
         self.question = ""
         self.project_names: list[str] = []
         self.selection: MailSelection | None = None
@@ -148,6 +150,13 @@ class ReadSession:
             or self.chat.personal.state()["version"] != self.version
         ):
             raise ScreeningError("mail_selection_changed")
+
+    async def project_for_draft(self):
+        """Only pass the selected project's public evidence to the writer."""
+        self.check()
+        page = await asyncio.to_thread(self.port.read, "project", self.draft_project)
+        self.check()
+        return next((r for r in page["results"] if r["name"] == self.draft_project), None)
 
     async def invoke(self, invocation):
         self.check()

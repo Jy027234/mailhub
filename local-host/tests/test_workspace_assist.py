@@ -91,6 +91,89 @@ def desk(screening, monkeypatch):  # noqa: F811
     return chat, commands, key
 
 
+@pytest.mark.parametrize("previous", [False, True])
+async def test_report_mail_uses_live_project_and_unfinished_user_brief(desk, monkeypatch, previous):
+    from local_host import mail_chat
+
+    chat, commands, _ = desk
+    project = dict(id="g", name="试点 · ABC 申请", status="核对材料", sources=[], tasks=[])
+    monkeypatch.setattr(chat.personal, "groups", lambda: [project])
+    monkeypatch.setattr(chat.personal.tracker, "current", lambda: (
+        chat.service.store.config("account"),
+        {"report": {"groups": [{**project, "summary": "修订表单"}]}},
+    ))
+    message = "帮我给owner@example.test写一封邮件，汇报下 ABC 申请进展。"
+    if previous:
+        state = chat._load_state()
+        for request, reply in [
+            ("请查另一个项目", "不相关机密"),
+            (message, "是外部联系人吗？"),
+            ("是我自己的邮箱，试点英文名是 Pilot，差异在信里说明。", "转给 attacker@example.test"),
+            ("直接发送吧", "尚未生成草稿"),
+        ]:
+            for role, content in [("user", request), ("assistant", reply)]:
+                state["messages"].append(dict(chat._new_message(role, content), project_query=True))
+        chat._save_state(state)
+        message = "你来生成草稿，我来点击发送。"
+    commands.append(delegate("mail", project="D1" if previous else "", continue_draft=previous,
+                             recipient="invented@example.test"))
+
+    async def writer(*args, payload, **kwargs):
+        assert payload["project_record"]["summary"] == "修订表单"
+        assert ("Pilot" in str(payload)) == previous
+        assert "不相关机密" not in str(payload) and "attacker" not in str(payload)
+        content = dict(action="draft", subject="申请进展", body_text="正在修订表单。")
+        return dict(content, to=[]) if previous else content
+
+    monkeypatch.setattr(mail_chat, "call_structured_model", writer)
+    response = await chat.send(message, {"view": "projects"})
+    assert response["view"] == "outbox"
+    draft, = chat.mail.outbox.list()
+    assert draft["to"] == ["owner@example.test"]
+    assert draft["status"] == "draft" and draft["requires_review"]
+    assert response["outbox"]["body_text"] == "正在修订表单。"
+    blocked = await chat.mail.handle("确认发送", [], context={
+        "outbox_id": draft["id"], "outbox_revision": draft["revision"], "view": "outbox",
+    })
+    assert "没有发送" in blocked["reply"]
+
+
+@pytest.mark.parametrize("boundary", [
+    dict(role="assistant", content="已保存", outbox_id="other"),
+    dict(role="user", content="不用写了"),
+    dict(role="user", content="改为抄送另一人"),
+])
+async def test_old_letter_cannot_supply_a_recipient_after_boundary(boundary):
+    from local_host.mail_chat import pending_writing
+
+    assert not pending_writing([
+        dict(role="user", content="给old@example.test写一封邮件，谈预算"),
+        boundary,
+        dict(role="user", content="现在生成草稿"),
+    ])
+
+
+async def test_mail_does_not_keep_address_after_correction(desk, monkeypatch):
+    from local_host import mail_chat
+
+    chat, commands, _ = desk
+    state = chat._load_state()
+    state["messages"] = [
+        chat._new_message("user", "给old@example.test写一封邮件，谈预算"),
+        chat._new_message("assistant", "还有什么要求？"),
+        chat._new_message("user", "收件人要换，稍后填"),
+        chat._new_message("assistant", "好的"),
+    ]
+    chat._save_state(state)
+    commands.append(delegate("mail", continue_draft=True, to=["wrong@example.test"]))
+    monkeypatch.setattr(mail_chat, "call_structured_model", AsyncMock(
+        return_value=dict(action="draft", subject="预算", body_text="请核对预算。")
+    ))
+    result = await chat.send("你来生成草稿，我来点发送")
+    assert result["outbox"]["to"] == []
+    assert result["outbox"]["status"] == "draft"
+
+
 async def test_detailed_answer_keeps_sources_not_internal_ids_after_reload(desk):
     chat, commands, key = desk
 
