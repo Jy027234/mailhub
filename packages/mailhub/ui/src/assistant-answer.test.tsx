@@ -4,6 +4,35 @@ import { AssistantAnswer } from "./assistant-answer.js";
 
 afterEach(cleanup);
 
+it("renders a safe analysis table with sparse mail numbers and strips historical SDK receipts", () => {
+  const id = "fdread_" + "7b".repeat(32);
+  const text = [
+    "## 项目分析 [" + id + "]",
+    "|环节|依据|", "|:---|---:|",
+    "|**审核**|测试\\|样本 [2、8] [1] <img src=x onerror=bad()>|",
+    "1、核实【8】及 " + id,
+    "2. 确认 **证据 [2, 8]**",
+  ].join("\n");
+  const sources = [8, 2].map(number => ({origin: "mailbox", number, id: String(number), subject: "邮件" + number}));
+  const opened: string[] = [];
+  const props = {text, sources, openSource: (source: {id: string}) => opened.push(source.id)};
+  const {container, rerender} = render(<AssistantAnswer {...props} />);
+  expect(container.innerHTML).not.toContain(id);
+  expect(screen.getByRole("heading", {name: "项目分析"})).toBeTruthy();
+  expect(screen.getAllByRole("columnheader")).toHaveLength(2);
+  expect(screen.getByRole("table").textContent).toContain("测试|样本");
+  expect(screen.getByText("审核").tagName).toBe("STRONG");
+  expect(container.querySelector("img")).toBeNull();
+  expect(screen.getByRole("table").textContent).toContain("[1]");
+  for (const button of screen.getAllByRole("button")) fireEvent.click(button);
+  expect(opened).toEqual(["2", "8", "8", "2", "8"]);
+  rerender(<AssistantAnswer {...props} busy />);
+  fireEvent.click(screen.getAllByRole("button")[0]);
+  expect(opened).toHaveLength(5);
+  rerender(<AssistantAnswer {...props} sources={[...sources, ...sources]} />);
+  expect(screen.queryByRole("button")).toBeNull();
+});
+
 it("breaks up a historical Chinese answer and keeps scope and mail numbers verifiable", () => {
   const scope = "已核对本机项目归档中的 12/19 封邮件节选，未覆盖全部邮箱。";
   const note = "（邮件5，收件，主题“RE: Follow-up / Resent — Demo Project Alpha — External Quality Review”）";

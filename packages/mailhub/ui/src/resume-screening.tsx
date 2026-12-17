@@ -6,7 +6,7 @@ import { XIcon } from "@phosphor-icons/react/dist/csr/X";
 import { PaperclipIcon } from "@phosphor-icons/react/dist/csr/Paperclip";
 import { ArrowUpRightIcon } from "@phosphor-icons/react/dist/csr/ArrowUpRight";
 import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
-import { AssistantAnswer } from "./assistant-answer.js";
+import { AssistantAnswer, cleanAnswer, type MailSource } from "./assistant-answer.js";
 import {WorkspaceSearch,type Search,type Hit} from "./workspace-search.js";
 import {Desk,type Focus} from "./workday.js";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -142,7 +142,7 @@ type ChatReview = {id:string; status?:string; stopping?:boolean};
 export interface ResumeScreeningChatMessage {
   steps?: Array<{kind:"task"|"event"|"progress";number:number;project:string;text:string;day:string;clock:string;quote:string;remind?:boolean;expected_day?:string;expected_clock?:string;outcome?:string}>;
   resolution?:string;
-  mail_sources?: Array<{origin:string;id:string;subject:string;number?:number}>;
+  mail_sources?: MailSource[];
   id: string;
   role: "user" | "assistant";
   content: string;
@@ -658,6 +658,11 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
     window.history.pushState({ resumeEmail: true }, "", `${window.location.pathname}?${params.toString()}`);
     if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
     void loadFullMessage(jobId, resultId);
+  };
+
+  const openChatSource = (source: MailSource) => {
+    if (source.origin === "mailbox" && workspaceView !== "mailbox") switchView("mailbox");
+    openFullMessage(source.origin, source.id);
   };
 
   const clearFullMessage = () => {
@@ -1311,7 +1316,8 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
               <article className={"resume-screening__chat-message " + message.role} key={message.id}>
                 <span className="resume-screening__chat-role">{message.role === "user" ? "你" : "MailHub"}</span>
                 {message.role==="assistant"
-                  ? <AssistantAnswer text={message.organize_id && message.organize_id===organizationNotice?.id ? organizationNotice.text : message.content}/>
+                  ? <AssistantAnswer text={message.organize_id && message.organize_id===organizationNotice?.id ? organizationNotice.text : message.content}
+                      sources={message.mail_sources} openSource={openChatSource} busy={busy}/>
                   : <p>{message.content}</p>}
                 <time dateTime={message.created_at}>{formatDate(message.created_at)}</time>
                 {message.job_id ? <button type="button" className="resume-screening__link-button" disabled={busy} onClick={() => void selectJob(message.job_id!)}>查看这轮结果</button> : null}
@@ -1319,10 +1325,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
                   disabled={busy} onClick={()=>{clearFullMessage();setWorkspaceView("organize");setOrganizationId(message.organize_id!);}}>查看这轮整理</button>}
                 {!!message.mail_sources?.length && <details className="message-sources"><summary><PaperclipIcon size={18}/>查看 {message.mail_sources.length} 封原件<CaretDownIcon size={15}/></summary>
                 {message.mail_sources.map((source,index)=><button type="button" className="resume-screening__link-button mail-source-link" key={source.id}
-                  disabled={busy} onClick={()=>{
-                    if(source.origin==="mailbox" && workspaceView!=="mailbox")switchView("mailbox");
-                    openFullMessage(source.origin,source.id);
-                  }}>查看原件 {source.number??index+1} · {source.subject} <ArrowUpRightIcon size={16}/></button>)}
+                  disabled={busy} onClick={()=>openChatSource(source)}>查看原件 {source.number??index+1} · {cleanAnswer(source.subject)} <ArrowUpRightIcon size={16}/></button>)}
                 </details>}
                 {message.outbox_id ? <button type="button" className="resume-screening__link-button" disabled={busy} onClick={() => void selectOutbox(message.outbox_id!)}>查看邮件</button> : null}
                 {!!message.steps?.length && <div className="mail-plan">

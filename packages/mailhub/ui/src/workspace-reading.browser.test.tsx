@@ -24,7 +24,9 @@ it("keeps long project mail readable across resizable desktop and phone widths",
   }};
   const messages=[
     {id:"1",role:"user",content:"这个授权函是干什么用的？"},
-    {id:"2",role:"assistant",content:"该授权函用于授权顾问参与项目的合规工作，协助准备与审核材料。\n**授权顾问协助，申请仍由甲方直接提交。**\n- **谁来签**　由申请方责任经理签署。\n- **谁来交**　顾问协助准备，甲方向审核组提交。\n待核实：是否已签署并发出，尚缺回执。"}
+    {id:"2",role:"assistant",content:"该授权函用于授权顾问参与项目的合规工作，协助准备与审核材料。\n**授权顾问协助，申请仍由甲方直接提交。**\n- **谁来签**　由申请方责任经理签署。\n- **谁来交**　顾问协助准备，甲方向审核组提交。\n待核实：是否已签署并发出，尚缺回执。"},
+    {id:"3",role:"assistant",content:"## 交付进度\n|事项|进展|负责人|期限|依据|\n|---|---|---|---|---|\n|材质报告|等待内部审核|甲方|本周|[8]|",
+      mail_sources:[{origin:"project:discovery",number:8,id:"s1",subject:"材料核查"}]}
   ].map(m=>({...m,created_at:day+"T12:00:00+08:00"}));
   const client={
     getStatus:async()=>({account:{email_address:"demo@example.test",connected:true},gateway:{status:"ready",model:"demo"},folders:[]}),
@@ -63,6 +65,10 @@ it("keeps long project mail readable across resizable desktop and phone widths",
   for(const width of [1100,800,390,320]){
     await page.viewport(width,844);
     fits();
+    const table=screen.getByRole("region",{name:"分析表格"});
+    expect(table.clientWidth).toBeGreaterThan(0);
+    expect(table.closest("article")!.scrollWidth).toBeLessThanOrEqual(table.closest("article")!.clientWidth);
+    if(width===320) expect(table.scrollWidth).toBeGreaterThan(table.clientWidth);
     const agenda=document.querySelector(".project-calendar aside")!;
     expect(agenda.clientWidth).toBeGreaterThanOrEqual(Math.min(270,width-60));
     expect(agenda.scrollWidth).toBeLessThanOrEqual(agenda.clientWidth);

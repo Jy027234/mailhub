@@ -24,6 +24,48 @@
   line-height: 1.55;
 }
 
+.assistant-answer > h3:not(:first-child) {
+  border-top: 1px solid var(--rs-border);
+  padding-top: 14px;
+}
+
+.assistant-answer__table {
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid var(--rs-border);
+  border-radius: 10px;
+  font-size: .92em;
+  line-height: 1.55;
+}
+
+.assistant-answer__table table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: start;
+  font-variant-numeric: tabular-nums;
+}
+
+.assistant-answer__table :is(th, td) {
+  min-width: 6em;
+  padding: 9px 12px;
+  text-align: start;
+  vertical-align: top;
+}
+
+.assistant-answer__table th {
+  color: var(--rs-ink);
+  background: var(--rs-soft);
+  font-weight: 650;
+}
+
+.assistant-answer__table td {
+  border-top: 1px solid var(--rs-border);
+}
+
+.assistant-answer__table tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--rs-soft) 45%, transparent);
+}
+
 .assistant-answer strong,
 .assistant-answer > h3 {
   font-weight: 700;
@@ -82,7 +124,7 @@
 
 .assistant-answer__check svg,
 .assistant-answer__check > span > strong:first-child {
-  color: #a7460a;
+  color: color-mix(in srgb, var(--rs-warm) 36%, var(--rs-ink));
 }
 
 .assistant-answer .assistant-answer__reference {
@@ -99,6 +141,29 @@
 .assistant-answer__reference:hover,
 .assistant-answer__reference[aria-expanded=true] {
   text-decoration: underline;
+}
+
+.assistant-answer .assistant-answer__source {
+  display: inline-block;
+  margin-inline: 2px;
+  padding-inline: 5px;
+  min-width: 28px;
+  min-height: 26px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--rs-accent-text) 9%, var(--mh-surface));
+  font-size: .88em;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.assistant-answer :is(.assistant-answer__table, .assistant-answer__reference):focus-visible {
+  outline: 2px solid var(--rs-accent-text);
+  outline-offset: -2px;
+}
+
+.assistant-answer .assistant-answer__source:disabled {
+  cursor: wait;
+  opacity: .65;
 }
 
 .assistant-answer__note,
@@ -144,4 +209,5 @@
 @container (max-width: 455px) {
   .assistant-answer { font-size: 17px; gap: 12px; }
   .assistant-answer__check { padding: 8px 9px; }
+  .assistant-answer__table :is(th, td) { min-width: 5em; padding: 8px; }
 }

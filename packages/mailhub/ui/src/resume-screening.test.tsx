@@ -117,6 +117,20 @@ function makeClient(overrides: Partial<ResumeScreeningClient> = {}): ResumeScree
 }
 
 describe("ResumeScreeningWorkspace", () => {
+  it("opens the matching original from a citation in saved chat while its sources are collapsed", async () => {
+    const client = makeClient({getChat: async () => ({messages: [{
+      id: "answer", role: "assistant", created_at: "2026-12-17", content: "已核对 [8]，其余待查 [1]。",
+      mail_sources: [{number: 8, origin: "job-1", id: "result-1", subject: "验收邮件"}],
+    }]})});
+    render(<ResumeScreeningWorkspace client={client} />);
+    const citation = await screen.findByText("[8]");
+    expect(citation.getAttribute("aria-label")).toBe("查看原件 8 · 验收邮件");
+    expect(screen.getByText("查看 1 封原件").closest("details")?.open).toBe(false);
+    fireEvent.click(citation);
+    await screen.findByRole("heading", {name: fullMessage.subject});
+    expect(client.getFullMessage).toHaveBeenCalledWith("job-1", "result-1");
+  });
+
   it("focuses an open message over the checked set, preserving both the reader and the selection", async () => {
     const page = {
       folders:[{ref:"in", name:"收件箱", count:2, reported:2, status:"ready"}],
