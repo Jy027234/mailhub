@@ -221,6 +221,37 @@ async def test_priority_delegation_updates_workday_and_reminders(
     assert person.state()["project_marks"] == {"beta": "lower"}
 
 
+@pytest.mark.parametrize("selected", [False, True])
+async def test_priority_replay_after_later_edit_never_restores_old_mark(screening, monkeypatch, selected):
+    from local_host.selected_mail import MailSelection
+
+    person = desk_for(screening)
+    chat = ScreeningChat(person.service, personal=person)
+    choice = MailSelection(origin="mailbox", ids=["a" * 64]) if selected else None
+    first, second = "把项目甲置顶", "把项目甲降低优先级"
+    calls = []
+
+    async def decide(settings, text, context, **kwargs):
+        calls.append(text)
+        kwargs["priority"].update(
+            quote=text, changes=[dict(ref="P1", action="pin" if text == first else "lower")]
+        )
+        return "project_priority", ""
+
+    monkeypatch.setattr(frontdesk, "decide", decide)
+    await chat.send(first, selection_request=choice, run_id="a" * 32)
+    assert person.state()["project_marks"] == {"alpha": "pin"}
+    await chat.send(second, selection_request=choice, run_id="b" * 32)
+    assert person.state()["project_marks"] == {"alpha": "lower"}
+    restored = ScreeningChat(person.service, personal=person)
+    prior = await restored.send(first, selection_request=choice, run_id="a" * 32)
+    assert prior["replayed"] and prior["action_receipts"][0]["status"] == "completed"
+    assert person.state()["project_marks"] == {"alpha": "lower"}
+    with pytest.raises(ScreeningError, match="mail_selection_changed"):
+        await restored.send(second, selection_request=choice, run_id="a" * 32)
+    assert calls == [first, second]
+
+
 async def test_priority_rejects_stale_unknown_or_conflicting_targets(screening):
     d = desk_for(screening)
     request = personal.ProjectPriority(d, d.state(), d.groups())

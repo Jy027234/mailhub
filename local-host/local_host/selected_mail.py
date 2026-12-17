@@ -341,7 +341,9 @@ async def review(
             if state["_key"] != chat.conversations.key():
                 raise ScreeningError("chat_thread_changed")
             priority.run_id = choice.request_id or priority.run_id
-            receipt = priority.apply(chat.personal, question)
+            receipt = priority.apply(
+                chat.personal, question, request=chat.progress.get("priority_request")
+            )
             chat.progress["action_receipts"] = priority.receipts
             chat.progress["project_priority"] = True
             return receipt, None, []
@@ -411,6 +413,21 @@ async def review(
             )
             if not draft_request:
                 raise ScreeningError("mail_selection_changed")
+            if intended and (
+                intended[0] not in previous["goals"]
+                or (
+                    question != draft_request
+                    and (
+                        state["messages"][-1].get("goal_report") != previous
+                        or not recovery.unchanged_draft_retry(question, intended[0])
+                    )
+                )
+            ):
+                return (
+                    "请重新指定原件、回复或转发方式及收件人。本次没有沿用旧要求或创建草稿。",
+                    None,
+                    [],
+                )
         elif not allowed_goals and re.search(r"重试|只补|继续上次|接着上次", question):
             return "无法核对原来的计划和选信，请重新确认要处理的原件和操作。", None, []
         if intended and (

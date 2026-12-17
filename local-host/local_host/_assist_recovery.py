@@ -62,6 +62,21 @@ def requested_draft(question, action):
     )
 
 
+def unchanged_draft_retry(question, action):
+    """Only a plain retry may inherit an earlier recipient and draft type."""
+    verb = r"回复|回信|回邮|reply" if action == "reply" else r"转发|forward"
+    return bool(
+        re.fullmatch(
+            r"(?:请|麻烦)?(?:帮我)?只?(?:继续|重试|再试|补齐|补上|补办|接着|只补)"
+            r"(?:一下|一次)?(?:刚才|上次|之前|原来)?(?:剩下|未完成|失败)?的?"
+            r"(?:按?第(?:[一二三四五六七八九十]|[0-9]{1,3})封)?"
+            rf"(?:起草|生成|写|拟)?(?:{verb})?(?:邮件|草稿|部分|那项)?[。！!]*",
+            re.sub(r"\s+", "", question),
+            re.I,
+        )
+    )
+
+
 def prior_plan(chat, state, choice, question, boundary):
     history = chat.model_history(state["messages"], boundary)
     plans = [m for m in reversed(history) if m.get("goal_report")]

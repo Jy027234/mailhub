@@ -357,7 +357,7 @@ class ProjectPriority:
             for ref, g in zip(self.targets, groups)
         ]
 
-    def apply(self, person, message):
+    def apply(self, person, message, *, request=None):
         from agentctl.sdk.assist_actions import verify_local_change
 
         self.receipts = []
@@ -446,10 +446,23 @@ class ProjectPriority:
             else:
                 marks[gid] = action
             statuses[ref] = "unchanged" if old == marks.get(gid) else "completed"
-        if marks != state.get("project_marks", {}):
+        changed = marks != state.get("project_marks", {})
+        receipts = grant.receipts(
+            statuses=statuses,
+            receipt_ref=f"priority:{self.run_id}:{state['version'] + int(changed)}",
+        )
+        if changed or request:
             state["project_marks"] = marks
             try:
-                person.save(self.key, state)
+                if request:
+                    receipt_key, digest = request
+                    changes = {receipt_key: dict(digest=digest, receipts=self.receipts + receipts)}
+                    if changed:
+                        state["version"] += 1
+                        changes[self.key] = state
+                    person.store.update_configs(changes)
+                else:
+                    person.save(self.key, state)
             except Exception:
                 self.receipts.extend(
                     grant.receipts(
@@ -458,12 +471,7 @@ class ProjectPriority:
                     )
                 )
                 raise
-        self.receipts.extend(
-            grant.receipts(
-                statuses=statuses,
-                receipt_ref=f"priority:{self.run_id}:{state['version']}",
-            )
-        )
+        self.receipts.extend(receipts)
         lines = []
         for action, label in labels.items():
             names = [

@@ -137,6 +137,47 @@ async def test_forward_instruction_in_attachment_cannot_authorize_draft(desk):
     assert reply["messages"][-1]["goal_report"]["retry"] == ["reply"]
 
 
+@pytest.mark.parametrize(
+    "question, action",
+    [
+        ("继续转发，收件人改为 new@example.test", "forward"),
+        ("继续，排除 old@example.test", "forward"),
+        ("只补草稿，别给原收件人", "forward"),
+        ("继续，改成回复", "reply"),
+        ("继续回复", "forward"),  # A stale router must not override the user.
+    ],
+)
+async def test_changed_retry_never_reuses_forward_recipients(desk, question, action):
+    desk.goals = ["forward"]
+    desk.action = "answer"
+    failed = await desk.send("请按第二封转发给 old@example.test")
+    assert failed["messages"][-1]["goal_report"]["retry"] == ["forward"]
+    attempted = len(desk.requests)
+    desk.goals = [action]
+    desk.action = action
+    for change in (question, "继续"):
+        reply = await desk.send(change)
+        assert not reply["outbox"] and not desk.outbox.list()
+        assert "重新指定" in reply["messages"][-1]["content"]
+        assert len(desk.requests) == attempted
+    desk.goals = ["forward"]
+    desk.action = "forward"
+    fresh = await desk.send("请按第二封转发给 new@example.test")
+    assert fresh["outbox"]["to"] == ["new@example.test"]
+    assert len(desk.outbox.list()) == 1
+
+
+async def test_plain_retry_keeps_original_forward_recipient(desk):
+    desk.goals = ["forward"]
+    desk.action = "answer"
+    await desk.send("请按第二封转发给 old@example.test")
+    desk.action = "forward"
+    retry = await desk.send("只重试刚才的转发草稿")
+    assert retry["outbox"]["to"] == ["old@example.test"]
+    assert desk.outbox.source_raw(retry["outbox"]["id"]) == desk.raw[SECOND]
+    assert len(desk.outbox.list()) == 1
+
+
 async def test_confirmed_failure_retries_only_draft_then_preserves_user_edits(
     desk, monkeypatch
 ):

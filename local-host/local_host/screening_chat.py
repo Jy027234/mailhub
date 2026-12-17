@@ -26,7 +26,7 @@ from local_host.mailbox_view import MailboxIndex
 from local_host.selected_mail import MailSelection, review as review_selection
 from local_host.organizer import Organizer, wants_organization
 from local_host.personal import Change, Personal, ProjectPriority, now, personal_key
-from local_host.resume_screening import ScreeningService
+from local_host.resume_screening import ScreeningError, ScreeningService, cache_key
 from local_host.project_inbox import ACCOUNT, ProjectInbox
 from mailhub.projects import AUTH_SECRET, BUSINESS_TZ, Period
 from mailhub.resumes.screening import Criteria
@@ -380,6 +380,25 @@ class ScreeningChat:
                     "job": None,
                     "view": state.get("last_view") or "outbox",
                 }
+            if run_id and self.personal and self.service.store.config("account"):
+                # Client retries must not override a later edit, even if the
+                # process stopped before the reply reached conversation history.
+                receipt = "priority-request:" + cache_key(self.personal.key(), run_id)
+                digest = cache_key(
+                    state["_key"], state["thread_id"], self.recall_after(), message,
+                    context or {}, selection_request.model_dump(exclude={"request_id"})
+                    if selection_request else None,
+                )
+                recorded = self.service.store.config(receipt)
+                if recorded:
+                    if recorded["digest"] != digest:
+                        raise ScreeningError("mail_selection_changed")
+                    return {
+                        "messages": self.history(), "job": None, "view": "projects",
+                        "frontdesk": "project_priority", "replayed": True,
+                        "action_receipts": recorded["receipts"],
+                    }
+                self.progress["priority_request"] = (receipt, digest)
             if request:
                 existing = self.mail.outbox.request_draft()
                 if existing:
@@ -648,7 +667,9 @@ class ScreeningChat:
                     )
                     return result
                 if route == "project_priority":
-                    return respond(priority.apply(self.personal, message), "projects")
+                    return respond(priority.apply(
+                        self.personal, message, request=self.progress.get("priority_request")
+                    ), "projects")
                 if route == "followup":
                     return respond("请先选择要核对的项目、待办或原件。")
                 if route == "memory":
