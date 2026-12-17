@@ -819,6 +819,12 @@ async def review(
             body = result["body"].strip()
     if not action:
         return answer, None, links
+    if report and not chat.mail:
+        return (
+            answer + "\n当前工作台无法保存草稿，其他建议仍可核对。本次没有发送。",
+            None,
+            links,
+        )
     if not can_draft or not raw or not chat.mail:
         raise ScreeningError("mail_outbox_source_invalid")
     if account != service.store.config("account"):

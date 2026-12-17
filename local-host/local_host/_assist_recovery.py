@@ -19,7 +19,9 @@ def selected_number(question, choice, from_search):
     numbers = re.findall(r"第\s*([一二三四五六七八九十]|[0-9]{1,3})\s*封", question)
     if not numbers:
         return 1 if len(choice.ids) == 1 else None
-    if len(set(numbers)) != 1 or re.search(r"(?:不要|别|不是|除了?)第", question):
+    if len(set(numbers)) != 1 or re.search(
+        r"(?:不要|别|不是|除了?)(?:按|用|对|选|处理|针对|照|把|将)?\s*第", question
+    ):
         return 0
     number = (
         int(numbers[0])
@@ -36,10 +38,9 @@ def session_binding(account, thread, boundary):
 
 
 def check_session(chat, account, state, boundary):
-    if (
-        account != chat.service.store.config("account")
-        or chat.recall_after() != boundary
-    ):
+    if chat.recall_after() != boundary:
+        raise ScreeningError("personal_changed")
+    if account != chat.service.store.config("account"):
         raise ScreeningError("mail_selection_changed")
     if (
         state["_key"] != chat.conversations.key()
@@ -53,7 +54,8 @@ def requested_draft(question, action):
     text = re.sub(r'“[^”]*”|「[^」]*」|"[^"]*"', "", question)
     verb = r"回复|回信|回邮|回一封|reply" if action == "reply" else r"转发|forward"
     return bool(re.search(verb, text, re.I)) and not re.search(
-        rf"(?:不要|别|无需|不用|禁止|不必|不许|不需要|怎么|如何|是否)[^，。]{{0,12}}(?:{verb})"
+        rf"(?:不要|别|无需|不用|禁止|不必|不许|不需要|怎么|如何|是否|有没有|已经|查一下有没有)[^，。]{{0,12}}(?:{verb})"
+        rf"|(?:{verb})(?:过|了)?(?:吗|么|没有|没|了没)"
         r"|(?:邮件|原文|附件)(?:里|中|说|要求|写着|[:：])|只是咨询|只读|只总结",
         text,
         re.I,

@@ -277,3 +277,20 @@ async def test_writer_timeout_preserves_reviewable_task(desk, monkeypatch):
     assert not desk.outbox.list()
     assert receipts(reply)["task"]["status"] == "needs_confirmation"
     assert reply["messages"][-1]["goal_report"]["retry"] == ["reply"]
+
+
+async def test_missing_outbox_does_not_lose_other_steps(desk):
+    desk.chat.mail = None
+    reply = await desk.send()
+    assert receipts(reply)["task"]["status"] == "needs_confirmation"
+    assert reply["messages"][-1]["goal_report"]["missing"] == ["reply"]
+    assert "无法保存草稿" in reply["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize(
+    "question", ["第二封回复了吗？", "第二封的附件要求“请回复”", "别按第二封回复"]
+)
+async def test_query_and_quoted_verb_cannot_authorize_draft(desk, question):
+    desk.goals = ["reply"]
+    reply = await desk.send(question)
+    assert not reply["outbox"] and not desk.outbox.list() and not desk.requests
