@@ -7,7 +7,7 @@ import sqlite3
 from datetime import UTC, datetime
 from hashlib import sha256
 
-from local_host.mail_outbox import MailOutboxError
+from local_host.mail_outbox import MailOutboxError, draft_request_id
 from local_host.resume_screening import ScreeningError, cache_key
 from local_host.screening_store import cache_identity
 
@@ -64,7 +64,11 @@ def requested_draft(question, action):
 
 def prior_plan(chat, state, choice, question, boundary):
     history = chat.model_history(state["messages"], boundary)
-    previous = next((m for m in reversed(history) if m.get("goal_report")), {})
+    plans = [m for m in reversed(history) if m.get("goal_report")]
+    previous = next(
+        (m for m in plans if m["goal_report"]["run_id"] == choice.request_id),
+        plans[0] if plans else {},
+    )
     report = previous.get("goal_report")
     followup = re.search(r"继续|重试|再试|补齐|补上|补办|接着|只补", question)
     if not report or not (
@@ -94,6 +98,69 @@ def source_version(chat, choice, number, raw):
         [chat.mailbox.sources.get(key) for key in choice.ids]
         if choice.origin == "mailbox"
         else None,
+    )
+
+
+async def replay_draft(chat, state, message, run_id, record, checkpoint):
+    """Return the live outbox revision without re-entering planning or writing."""
+    if checkpoint:
+        from local_host.selected_mail import MailSelection, single
+
+        account = chat.service.store.config("account")
+        boundary = chat.recall_after()
+        report = checkpoint["report"]
+        choice = MailSelection.model_validate(checkpoint["selection"])
+        number = report["number"]
+        key = choice.ids[number - 1]
+        raw = await single(chat, choice.model_copy(update={"ids": [key]}))
+        check_session(chat, account, state, boundary)
+        if (
+            report["session"] != session_binding(account, state, boundary)
+            or report["source"] != source_version(chat, choice, number, raw)
+            or chat.mail.outbox.source_raw(record["id"]) != raw
+        ):
+            raise ScreeningError("mail_selection_changed")
+        record = chat.mail.outbox.get(record["id"])
+        last = state["messages"][-1]["id"] if state["messages"] else None
+        # Repair only the interrupted append. Never resurrect an old plan
+        # after the user has moved on, dismissed it or applied any steps.
+        if last == checkpoint["previous"]:
+            report["draft_attempt"] = {"id": record["id"]}
+            report["receipts"][record["kind"]] = dict(
+                status="completed", receipt_ref=record["id"]
+            )
+            refresh(report)
+            user = chat._new_message("user", message)
+            reply = chat._new_message(
+                "assistant",
+                "已核对原有邮件记录，本次未重复创建草稿或发送。",
+                outbox_id=record["id"],
+            )
+            reply.update(
+                run_id=run_id,
+                goal_report=report,
+                steps=checkpoint["steps"],
+                mail_sources=[
+                    dict(
+                        origin=choice.origin,
+                        number=number,
+                        id=key,
+                        subject=record["subject"],
+                    )
+                ],
+            )
+            for entry in (user, reply):
+                entry.update(mail_scope=choice.scope, project_query=True)
+                state["messages"].append(entry)
+            state.update(last_outbox_id=record["id"], last_view="outbox")
+            chat._save_state(state)
+    return dict(
+        messages=chat.history(),
+        job=None,
+        view="outbox",
+        outbox=record,
+        frontdesk="selected_mail" if checkpoint else "mail",
+        replayed=True,
     )
 
 
@@ -170,8 +237,13 @@ def resolve_steps(thread, message, steps):
 def _observe_draft(outbox, report, action, raw):
     """Require a unique new record from this attempt, verified against the original."""
     attempt = report["draft_attempt"]
-    if attempt.get("id"):
-        record = outbox.get(attempt["id"])
+    if attempt.get("id") or attempt.get("expected_id"):
+        try:
+            record = outbox.get(attempt.get("id") or attempt["expected_id"])
+        except MailOutboxError as exc:
+            if exc.code == "mail_outbox_record_not_found":
+                return None
+            raise
         if (
             record["kind"] == action
             and outbox.source_raw(record["id"]) == raw
@@ -185,6 +257,7 @@ def _observe_draft(outbox, report, action, raw):
         ):
             return record
         return None
+    # Only pre-binding attempts need the legacy bounded window lookup.
     matches = [
         row
         for row in outbox.list()
@@ -224,6 +297,7 @@ async def save_draft(outbox, report, **kwargs):
     start = datetime.now(UTC).isoformat()
     report["draft_attempt"] = dict(
         ref=cache_key(report["run_id"], report["source"], action, start),
+        expected_id=draft_request_id(),
         start=start,
         content=cache_key(kwargs["body_text"], kwargs["to"]),
     )
@@ -242,5 +316,5 @@ async def save_draft(outbox, report, **kwargs):
         return record_draft(
             outbox, report, action, raw, "failed" if failure else "unknown"
         )
-    report["draft_attempt"] = {"id": result["id"]}
+    report["draft_attempt"]["id"] = result["id"]
     return record_draft(outbox, report, action, raw)

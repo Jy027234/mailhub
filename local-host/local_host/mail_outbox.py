@@ -11,7 +11,10 @@ import hashlib
 import mimetypes
 import re
 import smtplib
+import sqlite3
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from email import policy
 from email.headerregistry import Address
@@ -19,10 +22,15 @@ from email.message import EmailMessage, Message
 from email.parser import BytesParser
 from email.utils import format_datetime, getaddresses
 from typing import Any
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from local_host.project_tracking import SENT_NAMES
-from local_host.resume_screening import ScreeningError, ScreeningService, open_smtp
+from local_host.resume_screening import (
+    ScreeningError,
+    ScreeningService,
+    cache_key,
+    open_smtp,
+)
 from local_host.screening_mail import raw_mail
 from local_host.screening_store import mailbox_scope, valid_mailbox
 from mailhub.mime import MAX_MESSAGE_BYTES
@@ -267,6 +275,45 @@ def _public(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_draft_request: ContextVar[dict[str, Any] | None] = ContextVar(
+    "workspace_draft_request", default=None
+)
+
+
+def draft_request_id():
+    request = _draft_request.get()
+    return request["id"] if request else None
+
+
+@contextmanager
+def draft_request(chat, state, run_id, message, context, choice):
+    """One chat draft per scoped request. Non-chat outbox callers keep random IDs."""
+    account = chat.service.store.config("account")
+    if not run_id or not chat.mail or not valid_mailbox(account or {}):
+        yield None
+        return
+    scope = mailbox_scope(account)
+    key = cache_key("workspace-draft", scope, state["_key"], state["thread_id"], run_id)
+    digest = cache_key(
+        message,
+        context or {},
+        chat.recall_after(),
+        choice.model_dump(exclude={"request_id"}) if choice else None,
+    )
+    request = dict(
+        id=str(uuid5(NAMESPACE_URL, key)),
+        digest=digest,
+        scope=scope,
+        progress=chat.progress,
+        previous=state["messages"][-1]["id"] if state["messages"] else None,
+    )
+    token = _draft_request.set(request)
+    try:
+        yield request
+    finally:
+        _draft_request.reset(token)
+
+
 class MailOutbox:
     """Persist drafts and delivery outcomes without exposing wire data."""
 
@@ -334,6 +381,52 @@ class MailOutbox:
     def get(self, record_id: str) -> dict[str, Any]:
         return _public(self._owned(record_id))
 
+    def request_draft(self):
+        request = _draft_request.get()
+        if not request:
+            return None
+        record = self.service.store.outbox_get(request["id"])
+        if record is None:
+            return None
+        if (
+            not self._account_for_record(record)
+            or record.get("_request_digest") != request["digest"]
+        ):
+            raise ScreeningError("mail_selection_changed")
+        return _public(record), record.get("_review_checkpoint")
+
+    def _insert_draft(self, record):
+        request = _draft_request.get()
+        if not request:
+            self.service.store.outbox_insert(record)
+            return _public(record)
+        progress = request["progress"]
+        if progress.get("cancelled"):
+            raise asyncio.CancelledError
+        if record["account_scope"] != request["scope"]:
+            raise MailOutboxError("mail_outbox_account_changed")
+        record.update(id=request["id"], _request_digest=request["digest"])
+        if progress.get("goal_report"):
+            # The reviewable proposals and the draft must survive the same commit.
+            record["_review_checkpoint"] = dict(
+                previous=request["previous"],
+                steps=progress.get("steps", []),
+                report=progress["goal_report"],
+                selection=progress["selection"],
+            )
+        try:
+            self.service.store.outbox_insert(record)
+        except (OSError, RuntimeError, sqlite3.Error):
+            prior = self.request_draft()
+            if prior is None:
+                raise
+            return prior[0]
+        # INSERT OR IGNORE may have returned the other window's committed draft.
+        prior = self.request_draft()
+        if prior is None:
+            raise MailOutboxError("mail_outbox_record_not_found")
+        return prior[0]
+
     async def draft(
         self, to: builtins.list[str], subject: str, body_text: str
     ) -> dict[str, Any]:
@@ -353,8 +446,7 @@ class MailOutbox:
             items=[item],
         )
         self._prepare_if_complete(record, item)
-        self.service.store.outbox_insert(record)
-        return _public(record)
+        return self._insert_draft(record)
 
     async def from_original(
         self,
@@ -440,8 +532,7 @@ class MailOutbox:
             items=[item],
         )
         self._prepare_if_complete(record, item, None if reply else raw)
-        self.service.store.outbox_insert(record)
-        return _public(record)
+        return self._insert_draft(record)
 
     async def forward(
         self,

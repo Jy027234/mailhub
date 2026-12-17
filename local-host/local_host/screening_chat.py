@@ -21,6 +21,7 @@ from local_host.conversations import (
     hidden_count,
 )
 from local_host.mail_chat import WorkspaceMailChat, contains_blind_address
+from local_host.mail_outbox import draft_request
 from local_host.mailbox_view import MailboxIndex
 from local_host.selected_mail import MailSelection, review as review_selection
 from local_host.organizer import Organizer, wants_organization
@@ -247,38 +248,23 @@ class ScreeningChat:
     async def _review_selected(
         self, state, selection_request, message, context, goals=None
     ):
-        self.progress = dict(id=selection_request.request_id, key=state["_key"])
-        self.review_task = asyncio.create_task(
-            review_selection(
-                self,
-                selection_request,
-                message,
-                state,
-                **({"allowed_goals": goals} if goals else {}),
-            )
+        self.progress.update(
+            id=selection_request.request_id,
+            selection=selection_request.model_dump(exclude={"request_id"}),
         )
-        try:
-            answer, draft_record, links = await self.review_task
-            steps = self.progress.get("steps", [])
-            project_priority = self.progress.get("project_priority", False)
-            assist = {}
-            if self.personal and self.service.model_settings("chat").ai_gateway_enabled:
-                from local_host.frontdesk import current_report
+        answer, draft_record, links = await review_selection(
+            self, selection_request, message, state,
+            **({"allowed_goals": goals} if goals else {}),
+        )
+        steps = self.progress.get("steps", [])
+        project_priority = self.progress.get("project_priority", False)
+        assist = {}
+        if self.personal and self.service.model_settings("chat").ai_gateway_enabled:
+            from local_host.frontdesk import current_report
 
-                assist = current_report()
-            receipts = self.progress.get("action_receipts", [])
-            goals_report = self.progress.get("goal_report")
-        except asyncio.CancelledError:
-            if not self.progress.get("cancelled"):
-                raise
-            return {
-                "messages": self.history(),
-                "frontdesk": "cancelled",
-                "job": None,
-            }
-        finally:
-            self.review_task = None
-            self.progress = {}
+            assist = current_report()
+        receipts = self.progress.get("action_receipts", [])
+        goals_report = self.progress.get("goal_report")
         state["last_view"] = (
             "projects"
             if project_priority
@@ -338,12 +324,13 @@ class ScreeningChat:
         if len(message) > _MAX_MESSAGE_CHARS:
             raise ScreeningChatError("chat_message_too_long")
 
+        if selection_request:
+            run_id = selection_request.request_id or run_id or uuid4().hex
+            selection_request = selection_request.model_copy(update={"request_id": run_id})
         if self.personal and self.service.model_settings("chat").ai_gateway_enabled:
             from local_host.frontdesk import planning_session
 
-            run_id = (selection_request.request_id if selection_request else run_id) or uuid4().hex
-            if selection_request:
-                selection_request.request_id = run_id
+            run_id = run_id or uuid4().hex
             planning = planning_session(run_id, self.assist_progress)
         else:
             planning = nullcontext()
@@ -351,6 +338,26 @@ class ScreeningChat:
             state = self._load_state()
             if conversation_id and state["thread_id"] != conversation_id:
                 raise ScreeningChatError("chat_thread_changed")
+            self.progress = {"id": run_id, "key": state["_key"]}
+            self.review_task = asyncio.create_task(
+                self._run_request(state, message, context, selection_request, run_id)
+            )
+            try:
+                return await self.review_task
+            except asyncio.CancelledError:
+                if not self.progress.get("cancelled"):
+                    raise
+                report = self.progress.get("assist", {})
+                return {
+                    "messages": self.history(), "frontdesk": "cancelled", "job": None,
+                    "assist": {**report, "stop_reason": "cancelled"},
+                }
+            finally:
+                self.review_task = None
+                self.progress = {}
+
+    async def _run_request(self, state, message, context, selection_request, run_id):
+        with draft_request(self, state, run_id, message, context, selection_request) as request:
             blind = contains_blind_address(message)
             if blind or _SECRET_VALUE.search(message):
                 # Sensitive values must not enter chat storage or model history.
@@ -373,6 +380,12 @@ class ScreeningChat:
                     "job": None,
                     "view": state.get("last_view") or "outbox",
                 }
+            if request:
+                existing = self.mail.outbox.request_draft()
+                if existing:
+                    from local_host._assist_recovery import replay_draft
+
+                    return await replay_draft(self, state, message, run_id, *existing)
             job_binding = None
             if run_id and self.personal and not selection_request and self.service.store.config("account"):
                 from local_host import _assist_job
@@ -535,22 +548,14 @@ class ScreeningChat:
                         ]
                 priority.run_id = run_id or priority.run_id
                 run: dict[str, Any] = {}
-                self.progress = {"id": priority.run_id, "key": state["_key"]}
-                self.review_task = asyncio.create_task(decide(
+                self.progress["assist"] = run
+                route, answer = await decide(
                     self.service.model_settings("chat"), message, brief,
                     workspace=workspace, priority=priority.arguments,
                     run_id=priority.run_id, report=run, progress=self.assist_progress,
-                ))
-                try:
-                    route, answer = await self.review_task
-                except asyncio.CancelledError:
-                    if not self.progress.get("cancelled"):
-                        raise
-                    return {"messages": self.history(), "frontdesk": "cancelled",
-                            "job": None, "assist": run}
-                finally:
-                    self.review_task = None
-                    self.progress = {}
+                )
+                if self.progress.get("cancelled"):
+                    raise asyncio.CancelledError
                 if run:
                     state["last_assist"] = run
                 if (
@@ -621,6 +626,8 @@ class ScreeningChat:
                     answer, draft, evidence = await review(
                         self.personal, context, message, history
                     )
+                    if self.progress.get("cancelled"):
+                        raise asyncio.CancelledError
                     if (
                         state["_key"] != self.conversations.key()
                         or session["version"] != self.personal.state()["version"]
