@@ -1,6 +1,6 @@
 # MailHub 本机工作台与参考宿主
 
-[安装、升级与离线部署](INSTALL.md) · [工作台操作与数据边界](../docs/workspace-upgrade.md)
+[安装、升级与离线部署](INSTALL.md) · [工作台操作与数据边界](../docs/workspace-upgrade.md) · [用 WorkBuddy 和微信查询线上工作台](../apps/workbuddy/README.md)
 
 个人邮箱可自动发现和跟踪项目。企业项目也可配置独立的只读专用邮箱。在右侧打开「项目跟踪」即可配置收件、项目归属、确认和周报。参见[项目邮箱试点指南](../docs/project-inbox.md)和[Agentctl 接入说明](../docs/agentctl-projects.md)。
 
