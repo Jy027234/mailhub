@@ -19,7 +19,95 @@ from mailhub_mcp import (
     TASKS,
     Bridge,
     DeviceStore,
+    form_error,
+    authorize,
 )
+
+
+def test_login_input():
+    assert form_error("管理员", "example", "")
+    assert form_error("demo@example.test", "example", "abcdef")
+    assert not form_error("demo@example.test", "example", "")
+    assert not form_error("+8613800000000", "example", "123456")
+
+
+@pytest.mark.parametrize(
+    "status,hint",
+    [(401, "登录被拒"), (422, "格式"), (428, "6 位"), (429, "稍后"), (503, "服务")],
+)
+def test_login_failure_guidance(status, hint):
+    def response(req):
+        assert req.url.path == "/v1/auth/login"
+        return httpx.Response(status, json={"detail": "confidential"})
+
+    data = {"identifier": "demo@example.test", "password": "secret"}
+    bridge = Bridge(
+        ORIGIN,
+        prompt=lambda _: data,
+        store=Memory(),
+        transport=httpx.MockTransport(response),
+    )
+    result = asyncio.run(bridge.call(CONNECT, {}))
+    assert not result["connected"] and result["status"] == status
+    assert hint in result["message"] and "confidential" not in str(result)
+    assert not data and not bridge.store.token
+
+
+def test_standalone_cancel_does_not_access_saved_login_or_network(monkeypatch):
+    pytest.importorskip("tkinter")
+
+    def cancel(origin, *, standalone, saved_login):
+        assert standalone and origin == ORIGIN and saved_login
+        return {}
+
+    monkeypatch.setattr("mailhub_mcp.login_dialog", cancel)
+    bridge = Bridge(
+        ORIGIN, store=Memory(), transport=httpx.MockTransport(lambda _: pytest.fail())
+    )
+    asyncio.run(authorize(bridge, lambda: pytest.fail()))
+    assert not bridge.store.token
+
+
+def test_interactive_setup_reuses_existing_device_and_limits_new_grant(monkeypatch):
+    pytest.importorskip("tkinter")
+    store = Memory()
+    prompts, messages = [], []
+    device = {"scopes": ["mail.read", "projects.read"]}
+
+    def route(req):
+        if req.url.path == "/v1/auth/login":
+            assert json.loads(req.content) == {
+                "identifier": "a@example.test",
+                "password": "example",
+            }
+            return httpx.Response(
+                200,
+                json={"enabled": True, "session_key": "session"},
+                headers={"Set-Cookie": "__Host-mailhub=test; Secure; HttpOnly; Path=/"},
+            )
+        if req.url.path == BASE + "devices":
+            assert json.loads(req.content)["scopes"] == device["scopes"]
+            return httpx.Response(200, json={"token": "test", "device": device})
+        if req.url.path == "/v1/auth/logout":
+            return httpx.Response(204)
+        assert req.url.path == BASE + "device/status"
+        return httpx.Response(200, json={"device": device})
+
+    def prompt(origin, *, standalone, saved_login):
+        assert standalone and origin == ORIGIN
+        prompts.append(origin)
+        user, password = saved_login()
+        return dict(identifier=user, password=password)
+
+    monkeypatch.setattr("mailhub_mcp.login_dialog", prompt)
+    monkeypatch.setattr(
+        "tkinter.messagebox.showinfo", lambda _, msg: messages.append(msg)
+    )
+    monkeypatch.setattr("tkinter.messagebox.showerror", lambda *_: pytest.fail())
+    for _ in range(2):
+        bridge = Bridge(ORIGIN, store=store, transport=httpx.MockTransport(route))
+        asyncio.run(authorize(bridge, lambda: ("a@example.test", "example")))
+    assert store.token == "test" and len(messages) == 2 and prompts == [ORIGIN]
 
 
 def test_official_stdio_only_offers_scoped_tools():

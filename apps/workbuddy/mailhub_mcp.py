@@ -129,7 +129,33 @@ def load_sdk():
         raise RuntimeError("请安装 mcp==2.2.0")
 
 
-def login_dialog(origin):
+def login_problem(status, has_code):
+    # Only expose fixed guidance to the model. Do not echo server responses.
+    if status == 401:
+        return (
+            "登录被拒，请核对工作台账号、密码和验证器当前的 6 位动态码。"
+            if has_code
+            else "登录被拒，请核对 MailHub 工作台登录邮箱或手机号及密码。不要使用邮箱授权码。"
+        )
+    return {
+        403: "当前账号或工作台地址无权登录，请先在网页确认组织权限。",
+        422: "登录信息格式有误。请填写工作台登录邮箱或手机号，未启用动态验证时留空验证码。",
+        428: "此账号已启用动态验证，请在电脑授权窗口填写验证器当前的 6 位动态码。",
+        429: "登录尝试次数过多，请稍后再试，勿连续重试。",
+    }.get(status, "工作台登录服务暂不可用，请先确认网页可正常登录。")
+
+
+def form_error(identifier, password, code):
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+|\+?[0-9][0-9 ()-]+", identifier):
+        return "请填写工作台登录邮箱或手机号，不能填显示名称。"
+    if not password:
+        return "请填写工作台密码。"
+    if code and not re.fullmatch(r"[0-9]{6}", code):
+        return "动态验证码应为 6 位数字，未启用请留空。"
+    return ""
+
+
+def login_dialog(origin, *, standalone=False, saved_login=None):
     """Only the local user may grant access. No MCP-supplied fields or URL."""
     import tkinter as tk
     from math import ceil
@@ -139,6 +165,8 @@ def login_dialog(origin):
     window = tk.Tk()
     window.title("MailHub · 连接 WorkBuddy")
     window.resizable(False, False)
+    window.attributes("-topmost", True)
+    window.after(1600, lambda: window.attributes("-topmost", False))
     body = ttk.Frame(window, padding=22)
     body.grid()
     ttk.Label(
@@ -167,16 +195,24 @@ def login_dialog(origin):
         command=lambda: not send.get() or draft.set(True),
     ).grid(sticky="w")
     entries = []
-    for title, hidden in (
-        ("工作台账号", False),
+    use_saved = standalone and saved_login is not None
+    if use_saved:
+        ttk.Label(
+            body, text="使用本机已保存的工作台账号和密码。点击授权后才会登录。"
+        ).grid(sticky="w", pady=(12, 0))
+    fields = [
+        ("工作台登录邮箱或手机号", False),
         ("工作台密码", True),
-        ("动态验证码（如已启用）", True),
-    ):
+        ("动态验证码（未启用请留空）", True),
+    ]
+    for title, hidden in fields[-1:] if use_saved else fields:
         ttk.Label(body, text=title).grid(sticky="w", pady=(12, 3))
         field = ttk.Entry(body, show="*" if hidden else "", width=48)
         field.grid(sticky="ew")
         entries.append(field)
     result = {}
+    error = ttk.Label(body, foreground="#aa3020")
+    error.grid(sticky="w")
     timeout = ttk.Label(body)
     timeout.grid(sticky="w", pady=(12, 0))
     deadline = monotonic() + 90
@@ -192,8 +228,18 @@ def login_dialog(origin):
         window.after(1000, countdown)
 
     def accept():
-        user, password, totp = (field.get() for field in entries)
-        if not user.strip() or not password:
+        if use_saved:
+            try:
+                user, password = saved_login()
+            except Exception:
+                error.configure(text="本机账号配置无法读取，请核对配置文件。")
+                return
+        else:
+            user, password = entries[0].get(), entries[1].get()
+        totp = entries[-1].get().strip()
+        problem = form_error(user.strip(), password, totp)
+        if problem:
+            error.configure(text=problem)
             return
         scopes = list(READ)
         if draft.get():
@@ -211,7 +257,8 @@ def login_dialog(origin):
     ttk.Button(actions, text="登录并授权此设备", command=accept).pack(side="left")
     entries[0].focus_set()
     window.bind("<Escape>", lambda _: window.destroy())
-    countdown()
+    if not standalone:
+        countdown()
     window.mainloop()
     return result
 
@@ -298,14 +345,17 @@ class Bridge:
         self.lock = asyncio.Lock()
 
     async def connect(self):
-        import httpx
-
         data = await asyncio.to_thread(self.prompt, self.origin)
         if not data:
             return {
                 "connected": False,
                 "message": "登录窗口已关闭或超时。未读取数据。请等用户回到电脑前并明确要求重试，再调用 mailhub_connect。不要在聊天中索取密码。",
             }
+        return await self.grant(data)
+
+    async def grant(self, data):
+        import httpx
+
         client = httpx.AsyncClient(
             base_url=self.origin,
             trust_env=False,
@@ -326,7 +376,10 @@ class Bridge:
             if login.status_code != 200:
                 return {
                     "connected": False,
-                    "message": "登录失败，请检查工作台账号、密码和动态验证码。",
+                    "message": login_problem(
+                        login.status_code, bool(data.get("totp_code"))
+                    ),
+                    "status": login.status_code,
                 }
             profile = login.json()
             if (
@@ -346,7 +399,15 @@ class Bridge:
             if not issued.is_success:
                 return {
                     "connected": False,
-                    "message": "设备授权失败，请检查工作台权限及服务版本。",
+                    "message": {
+                        403: "当前组织或账号不允许所选权限，请在工作台设置中核对设备授权。",
+                        409: "请先在工作台连接邮箱，再重新发起设备授权。",
+                        422: "设备名或授权范围无效，请检查本机名称和权限选择。",
+                    }.get(
+                        issued.status_code,
+                        "设备授权服务暂不可用，请在工作台设置核对设备列表。",
+                    ),
+                    "status": issued.status_code,
                 }
             grant = issued.json()
             device = grant["device"]
@@ -528,10 +589,49 @@ def build(bridge):
     )
 
 
+async def authorize(bridge, saved_login=None):
+    """Local interactive setup, independent of a caller's MCP tool timeout."""
+    from tkinter import messagebox
+
+    try:
+        if bridge.store.load():
+            result = await bridge.call(STATUS, {})
+            if result.get("connected"):
+                messagebox.showinfo(
+                    "MailHub", "此设备已连接，可直接在 WorkBuddy 查询。"
+                )
+                return
+            if bridge.store.load():
+                messagebox.showerror(
+                    "MailHub", "已有设备授权受限，请在工作台设置检查权限。"
+                )
+                return
+        data = login_dialog(bridge.origin, standalone=True, saved_login=saved_login)
+        if not data:
+            return
+        result = await bridge.grant(data)
+        if result.get("connected"):
+            messagebox.showinfo(
+                "MailHub", "设备已授权。回到 WorkBuddy 直接查询即可，无需再次连接。"
+            )
+        else:
+            messagebox.showerror(
+                "MailHub", result.get("message", "请检查工作台设置中的设备授权。")
+            )
+    except Exception:
+        messagebox.showerror(
+            "MailHub", "无法确认连接状态。请检查网络和工作台设置中的设备授权。"
+        )
+
+
 async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--origin", required=True)
-    bridge = Bridge(parser.parse_args().origin)
+    parser.add_argument("--authorize", action="store_true", help="打开独立设备授权窗口")
+    args = parser.parse_args()
+    bridge = Bridge(args.origin)
+    if args.authorize:
+        return await authorize(bridge)
     load_sdk()
     from agentctl.server.mcp_official import run_official_stdio
 
