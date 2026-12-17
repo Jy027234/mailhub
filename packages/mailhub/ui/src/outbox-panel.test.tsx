@@ -36,6 +36,18 @@ function makeProps(record: OutboxRecord, workspace?: WorkspaceRequest) {
 }
 
 describe("outbox draft review", () => {
+  it.each([["draft", "WorkBuddy 草稿"], ["request_send", "WorkBuddy 申请发送"]])("reviews WorkBuddy %s before sending", async (workbuddy_request, label) => {
+    const record = { ...draft, requires_review: true, workbuddy_request };
+    const props = makeProps(record);
+    render(<OutboxPanel {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "邮件记录" }));
+    expect(within(screen.getByRole("navigation")).getByText(label)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "发送邮件" }));
+    expect(props.client.sendOutbox).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "确认发送" }));
+    expect(props.client.sendOutbox).toHaveBeenCalledWith(draft.id, { revision: 1 });
+  });
+
   it.each(["compose", "reply"] as const)("keeps local files in the %s draft until saved, then reviews exactly that revision", async kind => {
     const props = makeProps({ ...draft, kind, attachments: [{ id: "kept", name: "原有.pdf", size: 4 }] });
     const guard = vi.fn();

@@ -248,10 +248,16 @@ def _public(record: dict[str, Any]) -> dict[str, Any]:
         ],
         "requires_review": bool(
             record["kind"] != "compose"
+            or record.get("workbuddy_request")
             or record.get("_to_changed")
             or record.get("cc")
             or record.get("bcc")
             or record.get("_attachments")
+        ),
+        **(
+            {"workbuddy_request": record["workbuddy_request"]}
+            if "workbuddy_request" in record
+            else {}
         ),
         "has_source": len(record["items"]) == 1
         and bool(record["items"][0].get("_source_raw")),
@@ -431,9 +437,72 @@ class MailOutbox:
         self, to: builtins.list[str], subject: str, body_text: str
     ) -> dict[str, Any]:
         account = self._current_account()
-        sender = account["email_address"]
         recipients = _recipients(to, allow_empty=True)
         subject, body_text = _content(subject, body_text)
+        return self._compose(account, recipients, subject, body_text)
+
+    async def device_draft(
+        self,
+        device_id: str,
+        request_id: str,
+        to: builtins.list[str],
+        subject: str,
+        body_text: str,
+        request_send: bool,
+    ) -> dict[str, Any]:
+        """Keep the caller's authorization check and local insert in one event-loop turn."""
+        if (
+            not isinstance(device_id, str)
+            or not device_id.strip()
+            or not isinstance(request_id, str)
+            or not request_id.strip()
+            or not isinstance(request_send, bool)
+        ):
+            raise MailOutboxError("mail_outbox_request_invalid")
+        account = self._current_account()
+        scope = mailbox_scope(account)
+        recipients = _recipients(to, allow_empty=False)
+        subject, body_text = _content(subject, body_text)
+        if not subject.strip():
+            raise MailOutboxError("mail_outbox_subject_invalid")
+        if not body_text.strip():
+            raise MailOutboxError("mail_outbox_body_invalid")
+        try:
+            key = cache_key("workbuddy-draft", scope, device_id, request_id)
+            digest = cache_key(to, subject, body_text, request_send)
+        except UnicodeEncodeError:
+            raise MailOutboxError("mail_outbox_request_invalid") from None
+        token = _draft_request.set(
+            dict(
+                id=str(uuid5(NAMESPACE_URL, key)),
+                digest=digest,
+                scope=scope,
+                progress={},
+            )
+        )
+        try:
+            prior = self.request_draft()
+            if prior:
+                return prior[0]
+            return self._compose(
+                account,
+                recipients,
+                subject,
+                body_text,
+                "request_send" if request_send else "draft",
+            )
+        finally:
+            _draft_request.reset(token)
+
+    def _compose(
+        self,
+        account: dict[str, Any],
+        recipients: builtins.list[str],
+        subject: str,
+        body_text: str,
+        workbuddy_request: str | None = None,
+    ) -> dict[str, Any]:
+        sender = account["email_address"]
         item = self._new_item(subject, None, sender)
         record = self._new_record(
             kind="compose",
@@ -445,6 +514,8 @@ class MailOutbox:
             source_result_ids=[],
             items=[item],
         )
+        if workbuddy_request:
+            record["workbuddy_request"] = workbuddy_request
         self._prepare_if_complete(record, item)
         return self._insert_draft(record)
 

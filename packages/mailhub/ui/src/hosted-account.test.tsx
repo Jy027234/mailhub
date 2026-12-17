@@ -20,6 +20,7 @@ const requests = vi.fn(async (path: string, init: RequestInit) => {
     case "/v1/auth/switch": return Response.json(second);
     case "/v1/offline": return Response.json({enabled: init.method === "POST", available: true, expires_at: null});
     case "/api/workspace/chat": return Response.json({messages: []});
+    case "/api/workspace/workbuddy/devices": return Response.json({devices: [], available:true, can_send:false});
     case "/api/workspace/gateway/profiles": return Response.json({profiles:[]});
     case "/api/workspace/connect/check": return Response.json({imap:{ok:true, visible:2, reported:2}, smtp:{ok:true}});
     case "/api/workspace/projects?code=&period=week": return Response.json({
@@ -137,6 +138,7 @@ describe("Platform Core workspace", () => {
     fill("IMAP 客户端授权码","mailbox-code");
     fireEvent.click(screen.getByRole("button",{name:"仅验证连接"}));
     await screen.findByText(/SMTP 登录成功/);
+    await screen.findByText(/尚未连接设备/);
     const check = requests.mock.calls.find(([path])=>path==="/api/workspace/connect/check")![1];
     expect(key(check)).toBe(first.session_key);
     expect(JSON.parse(String(check.body))).toEqual({email_address:"a@example.test",authorization_code:"mailbox-code"});

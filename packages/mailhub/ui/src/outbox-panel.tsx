@@ -13,6 +13,12 @@ const MAX_FILE_BYTES = 10 * MIB;
 const MAX_TOTAL_BYTES = 16 * MIB;
 export type OutboxGuard = "dirty" | "working" | "uncertain" | null;
 
+function workBuddyLabel(record: OutboxRecord) {
+  if (record.status !== "draft" || !("workbuddy_request" in record)) return null;
+  if (record.workbuddy_request === "request_send") return "WorkBuddy 申请发送";
+  return record.workbuddy_request === "draft" ? "WorkBuddy 草稿" : null;
+}
+
 export function OutboxPanel(props: {
   records: OutboxRecord[];
   record: OutboxRecord | null;
@@ -290,6 +296,7 @@ export function OutboxPanel(props: {
               <li key={item.id}>
                 <button type="button" className={"outbox-panel__history-item" + (record?.id === item.id ? " is-selected" : "")} aria-current={record?.id === item.id ? "true" : undefined} disabled={locked || changed} onClick={() => { props.onSelect(item.id); setHistoryOpen(false); }}>
                   <span className="outbox-panel__history-subject">{recordTitle(item)}</span>
+                  {workBuddyLabel(item) && <small>{workBuddyLabel(item)}</small>}
                   <span className={"outbox-panel__status outbox-panel__status--" + (record?.id === item.id && uncertain && item.status === "draft" ? "unknown" : item.status)}>{statusLabel(record?.id === item.id && uncertain && item.status === "draft" ? "unknown" : item.status)}</span>
                   <time dateTime={item.updated_at}>{formatDate(item.updated_at)}</time>
                 </button>
@@ -313,7 +320,7 @@ export function OutboxPanel(props: {
                     <h3>{recordTitle(record)}</h3>
                     <span className={"outbox-panel__status outbox-panel__status--" + displayStatus}>{statusLabel(displayStatus)}</span>
                   </div>
-                  <p>{record.kind === "forward" ? "转发邮件" : record.kind === "reply" ? "回复邮件" : "撰写邮件"} · 更新于 {formatDate(record.updated_at)}</p>
+                  <p>{workBuddyLabel(record) ?? (record.kind === "forward" ? "转发邮件" : record.kind === "reply" ? "回复邮件" : "撰写邮件")} · 更新于 {formatDate(record.updated_at)}</p>
                 </div>
                 {record.status === "sent" && record.items.length === 1 && record.items[0].status === "sent" ? <MessageDownload className="resume-screening__button resume-screening__button--secondary" href={rawUrl(record.id, record.items[0].id)} download="mailhub-sent-message.eml">下载已发邮件 (.eml)</MessageDownload> : null}
               </div>

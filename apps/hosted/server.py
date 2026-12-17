@@ -22,6 +22,7 @@ from local_host.screening_routes import COOKIE, sign_token
 from browser_auth import BrowserSessions, core_error
 from egress import validate_request, install_network_policy
 from runtimes import Workspaces, browser_request, owner_of, permits
+from workbuddy import workbuddy_router
 
 
 class Consent(BaseModel):
@@ -135,7 +136,7 @@ def build_app(browser, workspaces, web):
         )
         return profile
 
-    async def principal(request):
+    async def principal(request, *, with_permissions=False):
         if request.headers.getlist("x-mailhub-client") != ["workspace"]:
             raise HTTPException(403, "invalid_client")
         if request.method != "GET" and request.headers.getlist("origin") != [browser.origin]:
@@ -146,7 +147,8 @@ def build_app(browser, workspaces, web):
             raise HTTPException(403, "mail_execute_required")
         if browser.current(request) is not session:
             raise HTTPException(409, "session_changed")
-        return owner_of(user, browser.tenants)
+        owner = owner_of(user, browser.tenants)
+        return (owner, permits(user, "mail.execute")) if with_permissions else owner
 
     @app.get("/v1/offline")
     async def offline(request: Request):
@@ -166,6 +168,8 @@ def build_app(browser, workspaces, web):
             raise HTTPException(409, "session_changed")
         workspaces.consent(owner, choice.enabled)
         return dict(enabled=choice.enabled, available=True, expires_at=None)
+
+    app.include_router(workbuddy_router(workspaces, principal))
 
     @app.api_route(
         "/api/workspace/{suffix:path}", methods=["GET", "POST", "PATCH", "DELETE", "PUT"]

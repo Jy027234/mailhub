@@ -1,0 +1,40 @@
+.mh-workbuddy {
+  overflow-wrap: anywhere;
+}
+.mh-workbuddy .resume-screening__settings-section-head > button {
+  flex-shrink: 0;
+}
+.mh-workbuddy article {
+  border: 1px solid var(--mh-divider);
+  border-radius: 9px;
+  padding: 12px;
+  margin-top: 10px;
+}
+.mh-workbuddy p {
+  margin: 4px 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--rs-muted);
+}
+.mh-workbuddy [role="alert"] {
+  color: var(--rs-danger, #ac3e36);
+}
+.mh-workbuddy__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 18px;
+}
+.mh-workbuddy__actions label {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  min-height: 40px;
+  font-size: 14px;
+}
+.mh-workbuddy__actions input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--rs-accent);
+}

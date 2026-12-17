@@ -19,7 +19,7 @@ import httpx
 from local_host.config import HostSettings
 from local_host.mail_chat import WorkspaceMailChat
 from local_host.mail_outbox import MailOutbox, MailOutboxError
-from local_host.resume_screening import ScreeningService
+from local_host.resume_screening import ScreeningError, ScreeningService
 from local_host.screening_mail import _raw_cache_key
 from local_host.screening_store import cache_identity, mailbox_scope
 from local_host.stores import LocalStores
@@ -220,6 +220,61 @@ def workspace(
     outbox = MailOutbox(service)
     outbox.initialize()
     return service, outbox, smtp, imap
+
+
+@pytest.mark.parametrize("request_send", [False, True])
+async def test_device_draft_replays_without_overwriting_edits_or_sending(
+    workspace, request_send
+):
+    service, outbox, smtp, _ = workspace
+    args = dict(
+        device_id="device-a",
+        request_id="request-1",
+        to=["to@example.test"],
+        subject="待核对",
+        body_text="测试正文",
+        request_send=request_send,
+    )
+    draft = await outbox.device_draft(**args)
+    assert draft["status"] == "draft" and draft["requires_review"]
+    assert draft["workbuddy_request"] == ("request_send" if request_send else "draft")
+    assert "device_id" not in draft and "request_id" not in draft
+    edited = outbox.update(draft["id"], 1, draft["to"], "人工修改", "保留")
+    reopened = MailOutbox(service)
+    reopened.initialize()
+    assert await reopened.device_draft(**args) == edited
+    for change in (
+        {"request_send": not request_send},
+        {"to": ["other@example.test"]},
+        {"subject": "改口"},
+        {"body_text": "改口"},
+    ):
+        with pytest.raises(ScreeningError, match="mail_selection_changed"):
+            await reopened.device_draft(**(args | change))
+    assert reopened.list() == [edited]
+    other = await reopened.device_draft(**(args | {"device_id": "device-b"}))
+    account = service.store.config("account")
+    service.store.set_config("account", account | {"email_address": "b@example.test"})
+    switched = await reopened.device_draft(**args)
+    assert len({draft["id"], other["id"], switched["id"]}) == 3
+    assert reopened.list() == [switched]
+    assert not smtp.recipients and not smtp.wires
+
+
+async def test_device_draft_rejects_incomplete_mail_and_leaves_compose_unchanged(
+    workspace,
+):
+    _, outbox, _, _ = workspace
+    for to, subject, body in [
+        ([], "主题", "正文"),
+        ([SENDER], " ", "正文"),
+        ([SENDER], "主题", ""),
+    ]:
+        with pytest.raises(MailOutboxError):
+            await outbox.device_draft("device-a", "request-1", to, subject, body, True)
+    assert not outbox.list()
+    regular = await outbox.draft([], "", "")
+    assert not regular["requires_review"] and "workbuddy_request" not in regular
 
 
 def _save_job(service: ScreeningService, result_ids: list[str]) -> None:

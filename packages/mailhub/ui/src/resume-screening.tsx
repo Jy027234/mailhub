@@ -20,6 +20,7 @@ import { GatewayProfiles } from "./gateway-profiles.js";
 import { MailboxPanel } from "./mailbox-panel.js";
 import { OutboxPanel, type OutboxGuard } from "./outbox-panel.js";
 import { WorkspaceAppearanceProvider, WorkspaceAppearanceSettings } from "./workspace-appearance.js";
+import { WorkBuddySettings } from "./workbuddy-settings.js";
 import { AccountButton, HostedGate, hostedFetch, isHosted, MessageDownload, useHostedSession, type HostedSession } from "./hosted-account.js";
 
 export type ResumeScreeningJobStatus =
@@ -1672,6 +1673,7 @@ function SettingsDialog(props: {
           </details>
           </>}
         </section>
+        <WorkBuddySettings />
         <WorkspaceAppearanceSettings />
         <p className="resume-screening__settings-privacy">简历筛选只读取邮件；邮件草稿仅在你明确发送后寄出。</p>
       </section>

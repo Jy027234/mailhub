@@ -80,7 +80,7 @@ class Workspaces:
                 db.execute("DELETE FROM consent WHERE tenant=? AND subject=?", owner)
         self.wake.set()
 
-    async def delegated(self, owner):
+    async def delegated(self, owner, *, require_response=False):
         tenant, subject = owner
         if tenant not in self.browser.tenants or tenant not in self.connections:
             return False
@@ -93,7 +93,9 @@ class Workspaces:
                 headers={"Authorization": "Bearer " + entry["service_token"]},
                 json={"subject_user_id": subject, "subject_tenant_id": tenant},
             )
-        except CoreSDKError:
+        except CoreSDKError as exc:
+            if require_response and exc.status_code != 403:
+                raise HTTPException(503, "platform_core_unavailable") from None
             return False
         return result == {
             "user_id": subject,
