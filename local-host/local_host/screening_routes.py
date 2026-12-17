@@ -129,6 +129,14 @@ class ChatBody(BaseModel):
     run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
+class PlanCheckBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    operation: Literal["start", "status", "answer", "steer", "pause", "resume", "cancel"]
+    text: str = Field(default="", max_length=2000)
+    revision: int | None = Field(default=None, ge=1, strict=True)
+
+
 class ProjectInterest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     scope: str = Field(max_length=64)
@@ -374,6 +382,19 @@ def build_screening_routes(
                     "screening" if result.get("job") else chat.snapshot()["view"]
                 )
             return result
+        except Exception as exc:
+            raise failure(exc) from None
+
+    @router.post("/chat/plan/{message_id}/verify", dependencies=[Depends(session)])
+    async def verify_plan(message_id: str, body: PlanCheckBody) -> dict[str, Any]:
+        if not chat.personal:
+            raise failure(ScreeningError("chat_action_invalid"))
+        from local_host.plan_check import check_plan
+
+        try:
+            return await check_plan(chat, message_id, **body.model_dump())
+        except (LookupError, PermissionError, ValueError):
+            raise HTTPException(409, detail={"code": "plan_check_conflict"}) from None
         except Exception as exc:
             raise failure(exc) from None
 
