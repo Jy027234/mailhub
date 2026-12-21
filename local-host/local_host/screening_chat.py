@@ -5,23 +5,31 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from time import time
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from pydantic import ValidationError
 
-from local_host.ai import call_structured_model
+from local_host.ai import call_structured_model, native_available, native_enabled
 from local_host.conversations import (
     ConversationAction,
     Conversations,
     describe,
     hidden_count,
 )
-from local_host.mail_chat import WorkspaceMailChat, contains_blind_address, pending_writing
-from local_host.mail_outbox import draft_request
+from local_host.mail_chat import (
+    WorkspaceMailChat,
+    contains_blind_address,
+    excludes_draft,
+    pending_writing,
+    requests_letter,
+)
+from local_host.mail_outbox import draft_request, draft_request_id
+from local_host._assist_recovery import draft_receipt
 from local_host.mailbox_view import MailboxIndex
 from local_host.selected_mail import MailSelection, review as review_selection
 from local_host.organizer import Organizer, wants_organization
@@ -102,6 +110,7 @@ class ChatMessage(TypedDict):
     organize_id: NotRequired[str]
     project_query: NotRequired[bool]
     run_id: NotRequired[str]
+    read_resume: NotRequired[dict[str, Any]]
     action_receipts: NotRequired[list[dict[str, Any]]]
     goal_report: NotRequired[dict[str, Any]]
     continuation: NotRequired[dict[str, Any]]
@@ -152,8 +161,47 @@ class ScreeningChat:
         return self.snapshot()
 
     def history(self) -> list[ChatMessage]:
-        state = self._load_state()
-        return [m.copy() for m in state["messages"][hidden_count(state) :]]
+        return self._visible_messages(self._load_state())
+
+    @staticmethod
+    def _visible_messages(state) -> list[ChatMessage]:
+        messages = [m.copy() for m in state["messages"][hidden_count(state) :]]
+        log = state.get("native_log", {})
+        resume = log.get("read_resume")
+        if (
+            resume
+            and len(messages) >= 2
+            and messages[-1].get("run_id") == log.get("request")
+            and messages[-1]["id"] == resume["reply_id"]
+            and resume["expires_at"] > time()
+            and native_enabled(state)
+        ):
+            messages[-1]["read_resume"] = {
+                k: resume[k] for k in ("revision", "expires_at")
+            }
+        return messages
+
+    async def resume_read(
+        self, *, control, conversation_id, run_id, request_id, revision
+    ):
+        if (
+            control != "resume"
+            # Loading a conversation can create it. A stale resume must be read-only.
+            or not native_enabled(self.service.store.config(self.conversations.key()))
+            or not self.personal
+            or not self.service.model_settings("chat").ai_gateway_enabled
+        ):
+            raise ScreeningChatError("chat_thread_changed")
+        from local_host.native_frontdesk import resume_project
+
+        self.require_idle()
+        async with self._lock:
+            try:
+                return await resume_project(
+                    self, conversation_id, run_id, request_id, revision
+                )
+            except (PermissionError, ValueError, ScreeningError):
+                raise ScreeningChatError("chat_thread_changed") from None
 
     def recall_after(self) -> str:
         # The privacy boundary also applies when the host runs without Agentctl.
@@ -213,9 +261,16 @@ class ScreeningChat:
             }:
                 view = "outbox" if records else "screening"
         return {
-            "messages": state["messages"][hidden_count(state) :],
+            "messages": self._visible_messages(state),
             "conversation": {
                 **describe(state),
+                **(
+                    {"trial_available": True}
+                    if self.personal
+                    and native_available()
+                    and self.service.model_settings("chat").ai_gateway_enabled
+                    else {}
+                ),
                 "view": view or "screening",
                 "isolated": state.get("isolated", False),
             },
@@ -238,9 +293,12 @@ class ScreeningChat:
 
     def assist_progress(self, event):
         labels = {
-            "searching": "查找可用操作", "reading": "查找原件",
-            "analyzing": "分析请求与依据", "repairing": "复核请求",
-            "awaiting_confirmation": "等待确认", "cancelled": "已取消",
+            "searching": "查找可用操作",
+            "reading": "查找原件",
+            "analyzing": "分析请求与依据",
+            "repairing": "复核请求",
+            "awaiting_confirmation": "等待确认",
+            "cancelled": "已取消",
         }
         stage = labels.get(event["stage"])
         if stage:
@@ -254,7 +312,10 @@ class ScreeningChat:
             selection=selection_request.model_dump(exclude={"request_id"}),
         )
         answer, draft_record, links = await review_selection(
-            self, selection_request, message, state,
+            self,
+            selection_request,
+            message,
+            state,
             **({"allowed_goals": goals} if goals else {}),
         )
         steps = self.progress.get("steps", [])
@@ -327,7 +388,10 @@ class ScreeningChat:
 
         if selection_request:
             run_id = selection_request.request_id or run_id or uuid4().hex
-            selection_request = selection_request.model_copy(update={"request_id": run_id})
+            selection_request = selection_request.model_copy(
+                update={"request_id": run_id}
+            )
+        planning: AbstractAsyncContextManager[Any]
         if self.personal and self.service.model_settings("chat").ai_gateway_enabled:
             from local_host.frontdesk import planning_session
 
@@ -350,7 +414,9 @@ class ScreeningChat:
                     raise
                 report = self.progress.get("assist", {})
                 return {
-                    "messages": self.history(), "frontdesk": "cancelled", "job": None,
+                    "messages": self.history(),
+                    "frontdesk": "cancelled",
+                    "job": None,
                     "assist": {**report, "stop_reason": "cancelled"},
                 }
             finally:
@@ -358,7 +424,9 @@ class ScreeningChat:
                 self.progress = {}
 
     async def _run_request(self, state, message, context, selection_request, run_id):
-        with draft_request(self, state, run_id, message, context, selection_request) as request:
+        with draft_request(
+            self, state, run_id, message, context, selection_request
+        ) as request:
             blind = contains_blind_address(message)
             if blind or _SECRET_VALUE.search(message):
                 # Sensitive values must not enter chat storage or model history.
@@ -386,17 +454,25 @@ class ScreeningChat:
                 # process stopped before the reply reached conversation history.
                 receipt = "priority-request:" + cache_key(self.personal.key(), run_id)
                 digest = cache_key(
-                    state["_key"], state["thread_id"], self.recall_after(), message,
-                    context or {}, selection_request.model_dump(exclude={"request_id"})
-                    if selection_request else None,
+                    state["_key"],
+                    state["thread_id"],
+                    self.recall_after(),
+                    message,
+                    context or {},
+                    selection_request.model_dump(exclude={"request_id"})
+                    if selection_request
+                    else None,
                 )
                 recorded = self.service.store.config(receipt)
                 if recorded:
                     if recorded["digest"] != digest:
                         raise ScreeningError("mail_selection_changed")
                     return {
-                        "messages": self.history(), "job": None, "view": "projects",
-                        "frontdesk": "project_priority", "replayed": True,
+                        "messages": self.history(),
+                        "job": None,
+                        "view": "projects",
+                        "frontdesk": "project_priority",
+                        "replayed": True,
                         "action_receipts": recorded["receipts"],
                     }
                 self.progress["priority_request"] = (receipt, digest)
@@ -407,7 +483,12 @@ class ScreeningChat:
 
                     return await replay_draft(self, state, message, run_id, *existing)
             job_binding = None
-            if run_id and self.personal and not selection_request and self.service.store.config("account"):
+            if (
+                run_id
+                and self.personal
+                and not selection_request
+                and self.service.store.config("account")
+            ):
                 from local_host import _assist_job
 
                 job_binding = _assist_job.identity(self, state, run_id, message)
@@ -415,14 +496,20 @@ class ScreeningChat:
                 if known:
                     prior = state.get("assist_job")
                     checkpoint = _assist_job.observe(
-                        job_binding, known,
-                        previous=prior if prior and prior.get("run_id") == run_id else None,
+                        job_binding,
+                        known,
+                        previous=prior
+                        if prior and prior.get("run_id") == run_id
+                        else None,
                     )
                     state["assist_job"] = checkpoint
                     self._save_state(state)
                     return {
-                        "messages": self.history(), "job": known, "assist_job": checkpoint,
-                        "view": "screening", "frontdesk": "screening",
+                        "messages": self.history(),
+                        "job": known,
+                        "assist_job": checkpoint,
+                        "view": "screening",
+                        "frontdesk": "screening",
                     }
             if selection_request:
                 return await self._review_selected(
@@ -479,11 +566,14 @@ class ScreeningChat:
                 from local_host.workspace_assist import source_binding
 
                 continuation = (
-                    len(visible) >= 2 and visible[-1]["role"] == "assistant"
+                    len(visible) >= 2
+                    and visible[-1]["role"] == "assistant"
                     and visible[-2]["role"] == "user"
                     and source_binding(self, visible[-2], visible[-1], session)
                 )
-                previous_sources = visible[-1].get("mail_sources", []) if continuation else []
+                previous_sources = (
+                    visible[-1].get("mail_sources", []) if continuation else []
+                )
 
                 groups = self.personal.groups()
                 priority = ProjectPriority(self.personal, session, groups)
@@ -517,7 +607,8 @@ class ScreeningChat:
                 )
                 if continuation:
                     brief["continuation"] = dict(
-                        original=visible[-2]["content"], pending=visible[-1]["content"][:900],
+                        original=visible[-2]["content"],
+                        pending=visible[-1]["content"][:900],
                         run_id=visible[-1]["run_id"],
                     )
                 if groups and session.get("brief") and not session["temporary"]:
@@ -563,11 +654,46 @@ class ScreeningChat:
                     from local_host.workspace_assist import ReadSession
 
                     workspace = ReadSession(self, state, session, previous_sources)
-                    pending = pending_writing(state["messages"][hidden_count(state):][-12:])
+                    if (
+                        continuation
+                        and not previous_sources
+                        and not session["temporary"]
+                        and not visible[-1].get("action_receipts")
+                        and not visible[-1].get("outbox_id")
+                        and not excludes_draft(visible[-2]["content"])
+                    ):
+                        # A signed open question can supply prior user context
+                        # only after a fresh semantic continuation decision.
+                        workspace.clarified_request = visible[-2]
+                    pending = pending_writing(
+                        state["messages"][hidden_count(state) :][-12:]
+                    )
                     if pending and all(item in visible for item in pending):
                         brief["pending_draft_request"] = pending[0]["content"][:900]
                     else:
                         pending = []
+                    from local_host.writing_task import prepare
+
+                    prepare(workspace, message, pending, session["temporary"])
+                    pending = workspace.pending
+                    if workspace.prior_task:
+                        # Resolve a known unfinished task by ID even if the user
+                        # never used conventional compose wording.
+                        start = next(
+                            (
+                                i
+                                for i, item in enumerate(visible)
+                                if item.get("run_id") == workspace.prior_task["id"]
+                                and item["role"] == "assistant"
+                            ),
+                            None,
+                        )
+                        if start and visible[start - 1]["role"] == "user":
+                            brief["pending_draft_request"] = visible[start - 1][
+                                "content"
+                            ][:900]
+                    elif not pending:
+                        brief.pop("pending_draft_request", None)
                     if previous_sources:
                         brief["previous_sources"] = [
                             dict(number=s.get("number"), subject=s.get("subject"))
@@ -577,14 +703,23 @@ class ScreeningChat:
                 run: dict[str, Any] = {}
                 self.progress["assist"] = run
                 route, answer = await decide(
-                    self.service.model_settings("chat"), message, brief,
-                    workspace=workspace, priority=priority.arguments,
-                    run_id=priority.run_id, report=run, progress=self.assist_progress,
+                    self.service.model_settings("chat"),
+                    message,
+                    brief,
+                    workspace=workspace,
+                    priority=priority.arguments,
+                    run_id=priority.run_id,
+                    report=run,
+                    progress=self.assist_progress,
                 )
                 if self.progress.get("cancelled"):
                     raise asyncio.CancelledError
                 if run:
                     state["last_assist"] = run
+                if route == "memory_result" and workspace:
+                    # Native memory execution has already checked the committed version.
+                    workspace.check()
+                    session = self.personal.state()
                 if (
                     state["_key"] != self.conversations.key()
                     or session["version"] != self.personal.state()["version"]
@@ -597,7 +732,7 @@ class ScreeningChat:
                         state, workspace.selection, message, context, workspace.goals
                     )
 
-                def respond(content, view=None):
+                def respond(content, view=None, draft=None):
                     state["last_view"] = (
                         view
                         or (context or {}).get("view")
@@ -609,18 +744,39 @@ class ScreeningChat:
                         entry["project_query"] = True
                         if role == "assistant":
                             entry["run_id"] = priority.run_id
+                            resume = getattr(workspace, "read_pause", None)
+                            if resume and route == "blocked" and not priority.receipts:
+                                state["native_log"]["read_resume"] = dict(
+                                    resume, reply_id=entry["id"]
+                                )
                             if priority.receipts:
                                 entry["action_receipts"] = priority.receipts
+                            if draft and draft["id"] == draft_request_id():
+                                entry["outbox_id"] = draft["id"]
+                                entry["action_receipts"] = [draft_receipt(draft)]
+                                state["last_outbox_id"] = draft["id"]
                         if (
                             role == "assistant"
                             and workspace
-                            and route in ("answer", "clarify", "memory")
+                            and (
+                                route in ("answer", "clarify", "memory")
+                                or (
+                                    route == "draft_task"
+                                    and run.get("engine") == "native"
+                                )
+                            )
                             and workspace.port.links
                         ):
                             entry["mail_sources"] = workspace.port.links
-                        if role == "assistant" and (entry.get("mail_sources") or route == "clarify"):
+                        if role == "assistant" and (
+                            entry.get("mail_sources") or route == "clarify"
+                        ):
                             binding = source_binding(
-                                self, state["messages"][-1], entry, self.personal.state(), save=True
+                                self,
+                                state["messages"][-1],
+                                entry,
+                                self.personal.state(),
+                                save=True,
                             )
                             if binding:
                                 entry["continuation"] = binding
@@ -635,6 +791,11 @@ class ScreeningChat:
                         "assist": run,
                     }
 
+                if route == "draft_task":
+                    record = workspace.draft_response.get("outbox")
+                    result = respond(answer, "outbox" if record else None, record)
+                    result["outbox"] = record
+                    return result
                 if (
                     route == "blocked"
                     and self.projects
@@ -665,7 +826,16 @@ class ScreeningChat:
                         self.personal.key()[9:25], chosen["id"], "ask"
                     )
                     record = None
-                    if draft and self.mail and route in ("followup", "mail"):
+                    if (
+                        draft
+                        and self.mail
+                        and route in ("followup", "mail")
+                        and not excludes_draft(message)
+                        and (
+                            requests_letter(message)
+                            or re.search(r"回复|回信|催信|跟进信", message)
+                        )
+                    ):
                         # A progress letter addressed by the user is not a reply
                         # to the author of whatever evidence the model cited.
                         if "@" in message:
@@ -674,17 +844,24 @@ class ScreeningChat:
                         record = await self.mail.outbox.draft(**draft)
                         state["last_outbox_id"] = record["id"]
                         answer += "\n草稿已保存，请核对收件人和正文。没有发送。"
-                    result = respond(answer, "outbox" if record else None)
+                    result = respond(answer, "outbox" if record else None, record)
                     result.update(
                         outbox=record, evidence=evidence, frontdesk="followup"
                     )
                     return result
                 if route == "project_priority":
-                    return respond(priority.apply(
-                        self.personal, message, request=self.progress.get("priority_request")
-                    ), "projects")
+                    return respond(
+                        priority.apply(
+                            self.personal,
+                            message,
+                            request=self.progress.get("priority_request"),
+                        ),
+                        "projects",
+                    )
                 if route == "followup":
                     return respond("请先选择要核对的项目、待办或原件。")
+                if route == "memory_result":
+                    return respond(answer, "assistant")
                 if route == "memory":
                     receipt = await self.personal.remember(message, history)
                     if workspace and workspace.lookup:
@@ -702,7 +879,8 @@ class ScreeningChat:
                             workspace.settings,
                             message,
                             {"today": brief["today"], "question_to_verify": lookup},
-                            workspace=workspace, report=lookup_report,
+                            workspace=workspace,
+                            report=lookup_report,
                         )
                         run["independent_lookup"] = lookup_report
                         receipt += "\n\n" + report
@@ -764,6 +942,8 @@ class ScreeningChat:
                     return respond(
                         "当前是只读整理。请切换到邮件页后提出写信或发送要求。"
                     )
+                if route == "mail" and excludes_draft(message):
+                    return respond("本轮未创建草稿，也未发送邮件。")
             if self.organizer and (
                 route == "organize"
                 or (route is None and wants_organization(message, context))
@@ -852,7 +1032,9 @@ class ScreeningChat:
             if self.mail and route in (None, "mail"):
                 response = None
                 if route == "mail" and workspace:
-                    response = await self.mail.compose_report(message, pending, workspace)
+                    response = await self.mail.compose_report(
+                        message, pending, workspace
+                    )
                 if response is None:
                     response = await self.mail.handle(
                         message,
@@ -862,10 +1044,8 @@ class ScreeningChat:
                         current_job=job,
                     )
                 if response is None and route == "mail":
-                    response = await self.mail._compose(
-                        message,
-                        cast(list[dict[str, Any]], other_messages),
-                        recipients=[],
+                    response = self.mail._response(
+                        "请说明要撰写、修改还是查看哪封邮件。本次未创建或发送。", None
                     )
                 if response is not None:
                     record = response.get("outbox")
@@ -880,6 +1060,14 @@ class ScreeningChat:
                     assistant = self._new_message(
                         "assistant", response["reply"], outbox_id=outbox_id
                     )
+                    if (
+                        record
+                        and outbox_id == draft_request_id()
+                        and record.get("status") == "draft"
+                    ):
+                        assistant.update(
+                            run_id=run_id, action_receipts=[draft_receipt(record)]
+                        )
                     self._append_and_save(state, assistant)
                     return {
                         "messages": self.history(),
@@ -1004,9 +1192,13 @@ class ScreeningChat:
 
                 try:
                     if job_binding:
-                        if job_binding != _assist_job.identity(self, state, run_id, message):
+                        if job_binding != _assist_job.identity(
+                            self, state, run_id, message
+                        ):
                             raise ScreeningChatError("chat_thread_changed")
-                        started_job = await self.service.start(criteria, assist=job_binding)
+                        started_job = await self.service.start(
+                            criteria, assist=job_binding
+                        )
                     else:
                         started_job = await self.service.start(criteria)
                 except Exception as exc:
@@ -1047,8 +1239,11 @@ class ScreeningChat:
                 if job_binding:
                     state["assist_job"] = _assist_job.observe(job_binding, started_job)
                 self._append_and_save(state, assistant)
-                return {"messages": self.history(), "job": started_job,
-                        **({"assist_job": state["assist_job"]} if job_binding else {})}
+                return {
+                    "messages": self.history(),
+                    "job": started_job,
+                    **({"assist_job": state["assist_job"]} if job_binding else {}),
+                }
 
             # Non-start model replies cannot claim that a task succeeded.
             if _SUCCESS_CLAIMS.search(model_reply) or _PROTECTED_TERMS.search(
@@ -1269,7 +1464,9 @@ class ScreeningChat:
                     "id": str(item.get("id") or uuid4()),
                     "role": item["role"],
                     "content": content[
-                        : _MAX_ANSWER_CHARS if item["role"] == "assistant" else _MAX_MESSAGE_CHARS
+                        : _MAX_ANSWER_CHARS
+                        if item["role"] == "assistant"
+                        else _MAX_MESSAGE_CHARS
                     ],
                     "created_at": created_at,
                 }
@@ -1317,7 +1514,10 @@ class ScreeningChat:
 
     def _save_state(self, state: dict[str, Any]) -> None:
         self._trim_history(state)
-        if state["_key"] != self.conversations.key():
+        if (
+            state["_key"] != self.conversations.key()
+            or state["thread_id"] != self.conversations.current()["thread_id"]
+        ):
             raise ScreeningChatError("chat_thread_changed")
         self.service.store.set_config(
             state["_key"], {k: v for k, v in state.items() if k != "_key"}
@@ -1342,7 +1542,9 @@ class ScreeningChat:
         item: ChatMessage = {
             "id": str(uuid4()),
             "role": role,
-            "content": content[:_MAX_ANSWER_CHARS if role == "assistant" else _MAX_MESSAGE_CHARS],
+            "content": content[
+                : _MAX_ANSWER_CHARS if role == "assistant" else _MAX_MESSAGE_CHARS
+            ],
             "created_at": datetime.now(UTC).isoformat(),
         }
         if job_id:

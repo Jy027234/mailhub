@@ -16,7 +16,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import HTTPException
-from zhiziagent_core_sdk import CoreSDKError
+from zhiziagent_core_sdk import CoreSDKError, TokenContext
+from model_delegation import OPERATION, WorkspaceModel, validate_model
 from local_host.app import create_host_app
 from local_host.broker import build_broker
 from local_host.config import HostSettings, integration_settings
@@ -50,6 +51,7 @@ class Workspaces:
     def __init__(self, browser, folder: Path, secret: bytes, model: dict, connections: dict):
         if len(secret) < 32:
             raise ValueError("insufficient storage key")
+        validate_model(model, connections)
         self.browser = browser
         self.folder = folder
         self.secret = secret
@@ -112,6 +114,33 @@ class Workspaces:
         folder = self.folder / self.derive(owner, "storage")
         folder.mkdir(mode=0o700, exist_ok=True)
         model = self.model if self.model.get("tenant_id") == owner[0] else {}
+        delegate = None
+        if self.model.get("mode") == "agentctl":
+            model = self.model
+            tenant, subject = owner
+            entry = self.connections[tenant]
+
+            async def authorized():
+                if await self.online(owner):
+                    return True
+                return owner in self.grants() and await self.delegated(owner)
+
+            delegate = WorkspaceModel(
+                core_url=self.browser.core.base_url,
+                agent_url=model["base_url"],
+                model=model["model"],
+                context=TokenContext(
+                    connection_id=entry["connection_id"],
+                    tenant_id=tenant,
+                    product_id="mailhub",
+                    service_token=entry["service_token"],
+                    subject_user_id=subject,
+                    subject_tenant_id=tenant,
+                    scopes=(OPERATION,),
+                    product_operation=OPERATION,
+                ),
+                authorized=authorized,
+            )
         settings = HostSettings(
             service_token=self.derive(owner, "internal"),
             encryption_secret=self.derive(owner, "encryption"),
@@ -125,6 +154,7 @@ class Workspaces:
             ai_gateway_url=model.get("base_url"),
             ai_gateway_model=model.get("model", ""),
             ai_gateway_api_key=model.get("api_key", ""),
+            model_delegate=delegate,
         )
         settings.validate()
         return settings
@@ -193,22 +223,27 @@ class Workspaces:
                 continue
         return False
 
-    async def cycle(self):
+    async def cycle(self, stopping: asyncio.Event | None = None):
         granted = self.grants()
         for owner in granted.union(self.running):
+            if stopping is not None and stopping.is_set():
+                return
             online = await self.online(owner)
             allowed = owner in granted and not online and await self.delegated(owner)
             async with self.lock:
+                if stopping is not None and stopping.is_set():
+                    return
                 if (online and self.has_session(owner)) or (allowed and owner in self.grants()):
                     await self.start(owner)
                 elif owner in self.running and not self.running[owner].active:
                     await self.running.pop(owner).context.__aexit__(None, None, None)
 
-    async def run(self):
-        while True:
+    async def run(self, stopping: asyncio.Event | None = None):
+        stopping = stopping or asyncio.Event()
+        while not stopping.is_set():
             self.wake.clear()
             try:
-                await self.cycle()
+                await self.cycle(stopping)
             except Exception as exc:
                 log.warning("Workspace cycle failed (%s)", type(exc).__name__)
             try:

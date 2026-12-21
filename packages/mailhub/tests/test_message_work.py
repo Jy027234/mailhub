@@ -101,6 +101,7 @@ async def test_partial_parse_keeps_available_proposals_and_surfaces_manual_revie
         assert bool(run.analyzed_message_ids) is (attempt == 0)
 
 
+@pytest.mark.usefixtures("advancing_queue_clock")
 async def test_retry_is_per_delivery_and_does_not_block_neighbors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -205,6 +206,7 @@ class FlakyPublisher:
                 raise TimeoutError()
 
 
+@pytest.mark.usefixtures("advancing_queue_clock")
 async def test_observed_failure_replays_once_after_cursor_advance_and_restart() -> None:
     repository = InMemoryMailRepository()
     connector = SandboxConnector()
@@ -232,6 +234,7 @@ async def test_observed_failure_replays_once_after_cursor_advance_and_restart() 
     assert BODY not in str(events.attempts)
 
 
+@pytest.mark.usefixtures("advancing_queue_clock")
 async def test_full_sync_pages_cannot_starve_failed_observations() -> None:
     repository = InMemoryMailRepository()
     connector = SandboxConnector()
@@ -247,6 +250,28 @@ async def test_full_sync_pages_cannot_starve_failed_observations() -> None:
         )
     failed, retried, next_event = events.attempts
     assert failed == retried and failed != next_event
+
+
+async def test_observed_work_waits_for_a_strictly_later_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tick = datetime(2026, 1, 2, tzinfo=UTC)
+    monkeypatch.setattr("mailhub.storage.utc_now", lambda: tick)
+    monkeypatch.setattr("mailhub.service.utc_now", lambda: tick)
+    repository = InMemoryMailRepository()
+    connector = SandboxConnector()
+    events = FlakyPublisher()
+    service = MailService(
+        repository, connectors={ProviderName.SANDBOX: connector}, event_publisher=events
+    )
+    account = await mailbox(service)
+    await connector.seed(delivery(1))
+    # Same-tick enqueue and retry must not be reclaimed within the cutoff.
+    for expected in (0, 1, 2):
+        await service.sync_connection(tenant_id="tenant", subject_id="owner", connection_id=account)
+        assert len(events.attempts) == expected
+        tick += timedelta(microseconds=1)
+    assert events.attempts[0] == events.attempts[1]
 
 
 async def test_claim_checks_scope_and_expired_worker_cannot_overwrite_new_lease() -> None:

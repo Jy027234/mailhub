@@ -122,6 +122,8 @@ class ScreeningService:
         return next((key for key, task in self.tasks.items() if not task.done()), None)
 
     def model_settings(self, purpose: str = "") -> HostSettings:
+        if self.settings.model_delegate is not None:
+            return self.settings
         saved = self.store.config("gateway")
         if purpose:
             bindings = self.store.config("gateway_assignments") or {}

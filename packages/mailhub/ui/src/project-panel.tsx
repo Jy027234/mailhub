@@ -18,10 +18,14 @@ interface Item {
   topic: string; summary: string; owner: string; due: string | null; risk: string | null;
   due_check: boolean; closed: boolean; source: string; plan_source: string | null; risk_source: string | null;
 }
+interface ReplyDraft {
+  draft_id: string; change_id: string; task_id: string; revision: number; subject: string; body: string;
+}
 interface Dashboard {
   discovery?: Discovery;
   tracking?: Tracking;
-  account: {email_address: string; imap_host: string; auto_sync: boolean; connected: boolean} | null;
+  account: {email_address: string; imap_host: string; auto_sync: boolean; connected: boolean; scope?: string} | null;
+  reply_drafts?: ReplyDraft[];
   projects: ProjectSpec[];
   selected: string | null;
   coverage: {running?: boolean; error?: string; last_sync?: string; total?: number; visible?: number;
@@ -68,6 +72,36 @@ const issues: Record<string, string> = {
   imap_uidvalidity_changed: "服务器重新分配了邮件编号。请重新核对收件箱，已经确认的项目记录会保留。",
   project_sync_failed: "收件未完成，请检查邮箱授权和网络后重新同步。",
 };
+
+function ProjectReply({draft, current, busy, save}: {
+  draft: ReplyDraft; current: boolean; busy: boolean;
+  save: (value: Pick<ReplyDraft, "subject" | "body" | "revision">) => Promise<boolean>;
+}) {
+  const [edits, setEdits] = useState<ReplyDraft | null>(null);
+  const value = edits ?? draft;
+  const conflict = value.revision !== draft.revision;
+  return <details className="project-panel__reply">
+    <summary>{draft.subject} · {current ? "待核对" : "事项已更新"}</summary>
+    <p className="project-panel__meta">任务 {draft.task_id}</p>
+    {!current && <p className="project-panel__warning">原事项已有更新，请核对最新项目记录。这份草稿仅供查阅。</p>}
+    {conflict && <p role="alert">草稿已有新版本，请保留需要的文字后重新载入。</p>}
+    <label>主题<input maxLength={200} value={value.subject} readOnly={!current || busy}
+      onChange={e => setEdits({...value, subject:e.target.value})}/></label>
+    <label>正文<textarea maxLength={8000} rows={5} value={value.body} readOnly={!current || busy}
+      onChange={e => setEdits({...value, body:e.target.value})}/></label>
+    <div className="project-panel__actions">
+      {current && <button type="button" className={secondary}
+        disabled={!edits || conflict || busy || !value.subject.trim() || !value.body.trim()}
+        onClick={async () => {
+          const {subject, body, revision} = value;
+          if (await save({subject, body, revision})) setEdits(null);
+        }}>保存草稿</button>}
+      {edits && <button type="button" className={link} disabled={busy} onClick={() => setEdits(null)}>
+        {conflict ? "载入新版本" : "撤销修改"}
+      </button>}
+    </div>
+  </details>;
+}
 
 export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onGateway, onUnauthorized, model, refreshKey, focusReport, requestedTab,onTab}: Props) {
   const [choice, setChoice] = useState<TrackerTab | undefined>(requestedTab);
@@ -123,11 +157,12 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
       if (path === "/configure") setEditing(false);
       await refresh(next);
       if (path.endsWith("/review")) setNotice((body as {approve: boolean}).approve ? "已确认，跟踪清单和报告已更新。" : "已驳回，报告不会引用这项建议。");
+      if (path.includes("/reply-drafts/")) setNotice("已保存项目回复草稿，未发送。");
       return true;
     } catch (err) {
       if (path === "/discovery/assignment") await refresh();
+      if (path.endsWith("/review") || path.includes("/reply-drafts/")) await refresh();
       handleError(err);
-      if (path.endsWith("/review")) await refresh();
       return false;
     } finally {
       setBusy(false);
@@ -257,6 +292,18 @@ export function ProjectPanel({api, code, period, onCode, onPeriod, onSource, onG
             <summary>本期依据 · {report.changes.length}</summary>
             {report.changes.map(e=><div className="project-panel__row" key={e.id}><span>{e.summary}</span>{source(e.source)}</div>)}
           </details>}
+          {!!data.reply_drafts?.length && account.scope && <>
+            <h3>验收回复草稿</h3>
+            <p className="project-panel__meta">专用邮箱只接收邮件。请核对原件和验收范围，保存草稿不会发送邮件。</p>
+            {data.reply_drafts.map(draft => {
+              const entry = report.history.find(e => e.id === draft.change_id);
+              return <article key={draft.draft_id} className="project-panel__entry">
+                <ProjectReply draft={draft} busy={busy} current={report.items.some(i => i.revision === draft.change_id)}
+                  save={value => change("/"+selected+"/reply-drafts/"+draft.change_id, {...value,scope:account.scope})}/>
+                {entry && source(entry.source, "核对原件")}
+              </article>;
+            })}
+          </>}
           <h3 ref={pendingHeading}>待你确认</h3>
           {!report.pending.length && <p className="project-panel__meta">{running ? "正在分析新邮件…" : lastSync ? "目前没有待确认的变化。" : "同步邮件后，新的项目建议会显示在这里。"}</p>}
           {report.pending.map(e=>{

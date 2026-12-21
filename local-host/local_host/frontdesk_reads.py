@@ -156,6 +156,10 @@ class WorkspaceReads:
         self.account = deepcopy(self.store.config("account") or {})
         self.links: list[dict[str, Any]] = []
         self._matches: dict[tuple[str, ...], set[str]] = {}
+        self.draft_project = ""
+        self._draft_pages = None
+        # Only the native, expandable view opts into larger detail pages.
+        self.project_page_chars = 5500
 
     def _current(self):
         return (
@@ -174,7 +178,7 @@ class WorkspaceReads:
             return dict(coverage="请使用简短的检索词", results=[])
         if type(offset) is not int or offset < 0:
             return dict(coverage="请使用非负整数 offset", results=[])
-        meta = {}
+        meta: dict[str, Any] = {}
         if kind == "search":
             terms = tuple(sorted(_terms(needle)))
             rows, scope = self._search(terms)
@@ -190,15 +194,23 @@ class WorkspaceReads:
                 )
         elif kind == "project":
             rows, meta = self._projects(needle)
-            scope = "当前邮箱个人跟踪项目，按项目名查详情，超长详情按段分页"
+            terms = _terms(needle) if needle else ()
+            scope = (
+                "项目明细，matched 计分段，matched_projects 计项目"
+                if terms
+                else "当前邮箱项目总览，统计覆盖全部跟踪项目，不含原件"
+            )
         elif kind == "outbox":
             scope = "当前邮箱最近至多100条本地发件记录，仅按主题或状态筛选"
             rows = list(self._outbox(needle))
         else:
             return dict(coverage="不支持的查询", results=[])
 
-        results = []
-        budget = {"chars": 5500} if kind == "project" else {"size": 5900}
+        results: list[dict[str, Any]] = []
+        if kind == "project":
+            budget = {"chars": self.project_page_chars if terms else 5500}
+        else:
+            budget = {"size": 5900}
         for row in rows[offset : offset + 8]:
             before = len(self.links)
             for source in row.get("evidence", [row]):
@@ -213,6 +225,14 @@ class WorkspaceReads:
             self._matches.clear()
             return dict(coverage="邮箱已切换", results=[])
         cursor = offset + len(results)
+        if kind == "search" or (kind == "project" and terms):
+            numbers = {
+                s["number"]
+                for row in results
+                for s in row.get("evidence", [row])
+                if "number" in s
+            }
+            scope += f"，本页 {len(results)} 条，可定位原件 {len(numbers)} 封（number）"
         if cursor < len(rows):
             meta.update(next_offset=cursor)
         if not rows:
@@ -228,6 +248,28 @@ class WorkspaceReads:
             results=results,
             **meta,
         )
+
+    def coverage_mark(self, search):
+        # Only allocated source numbers survive pagination. Do not count the same
+        # source twice, even if another search returned a different excerpt.
+        return len(self.links), set().union(*self._matches.values()) if search else None
+
+    def coverage_since(self, mark, page):
+        boundary, previous = mark
+        sources = [s for row in page["results"] for s in row.get("evidence", [row])]
+        numbered = {s["number"] for s in sources if "number" in s}
+        counts = dict(
+            new_sources=sum(n > boundary for n in numbered),
+            seen_sources=sum(n <= boundary for n in numbered),
+            total_sources=len(self.links),
+            unnumbered=sum("number" not in s for s in sources),
+        )
+        if previous is not None:
+            current = set().union(*self._matches.values())
+            counts.update(
+                new_matches=len(current - previous), total_matches=len(current)
+            )
+        return counts
 
     def _number(self, key, subject):
         for link in self.links:
@@ -246,6 +288,40 @@ class WorkspaceReads:
         # ensure()/listing() can start IMAP tasks. Read only the existing snapshot.
         saved = self.store.config(snapshot_key(self.account)) or {}
         return saved.get("rows", []), saved.get("sources", {}), {}
+
+    def project_version(self):
+        """Bind projected facts and resolvable sources, even for an in-place tracker edit."""
+        if not self.chat.personal:
+            return None
+        account, state = self.chat.personal.tracker.current()
+        if account != self.account or not self._current():
+            raise PermissionError("workspace_changed")
+        return self._project_version(state, self._index()[1])
+
+    @staticmethod
+    def _project_version(state, sources):
+        from local_host.resume_screening import cache_key
+
+        return cache_key(
+            state.get("report", {}).get("groups", []), state.get("sources", {}), sources
+        )
+
+    def validate_links(self, links):
+        """Restore only the host's own ordinal mapping for this exact turn."""
+        sources = self._index()[1]
+        for n, link in enumerate(links, 1):
+            ref = sources.get(link["id"])
+            if (
+                not ref
+                or link["number"] != n
+                or link["origin"] != "mailbox"
+                or mail_key(self.account, ref) != link["id"]
+            ):
+                raise PermissionError("source_changed")
+
+    def restore_links(self, links):
+        self.validate_links(links)
+        self.links[:] = links
 
     def _search(self, terms):
         rows, sources, documents = self._index()
@@ -313,7 +389,7 @@ class WorkspaceReads:
             estimated_due_tasks=0,
         )
         rows = []
-        for group in groups:
+        for index, group in enumerate(groups):
             tasks = group.get("tasks", [])
             pending = [t for t in tasks if not t.get("done")]
             dated = [t for t in pending if _date(t.get("due"))]
@@ -350,6 +426,16 @@ class WorkspaceReads:
 
             header = " ".join([name, status, summary, latest]).casefold()
             missing = [t for t in terms if not _contains(header, t)]
+            # Re-evaluate the current query and scope even after a draft write.
+            # Only the full projection of the chosen project can be shared.
+            reuse = self.draft_project == name and not missing
+            if reuse:
+                version = (index, self._project_version(state, sources))
+                if self._draft_pages and self._draft_pages[0] == version:
+                    meta["matched_projects"] += 1
+                    rows.extend(deepcopy(self._draft_pages[1]))
+                    continue
+                start = len(rows)
             selected = []
             safe_pending = []
             for task in tasks:
@@ -420,6 +506,8 @@ class WorkspaceReads:
                 matched_tasks=len(selected),
                 source_count=len(evidence),
             )
+            if self.project_page_chars > 5500:
+                base["filtered"] = bool(missing)
             row = dict(
                 base,
                 tasks=[],
@@ -435,12 +523,15 @@ class WorkspaceReads:
                     if record is None:
                         continue
                     row[field].append(record)
-                    if not _fits(row, chars=5350):
+                    if not _fits(row, chars=self.project_page_chars - 150):
                         row[field].pop()
                         rows.append(row)
                         row = dict(base, tasks=[], evidence=[])
                         row[field].append(record)
             rows.append(row)
+            if reuse:
+                # read() assigns this query's source numbers after pagination.
+                self._draft_pages = version, deepcopy(rows[start:])
         if terms:
             rows.sort(
                 key=lambda row: (

@@ -129,10 +129,21 @@ class ChatBody(BaseModel):
     run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
+class ResumeReadBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    control: Literal["resume"]
+    conversation_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    run_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    revision: int = Field(ge=1)
+
+
 class PlanCheckBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    operation: Literal["start", "status", "answer", "steer", "pause", "resume", "cancel"]
+    operation: Literal[
+        "start", "status", "answer", "steer", "pause", "resume", "cancel"
+    ]
     text: str = Field(default="", max_length=2000)
     revision: int | None = Field(default=None, ge=1, strict=True)
 
@@ -363,7 +374,12 @@ def build_screening_routes(
             raise failure(exc) from None
 
     @router.post("/chat", dependencies=[Depends(session)])
-    async def converse(body: ChatBody) -> dict[str, Any]:
+    async def converse(body: ChatBody | ResumeReadBody) -> dict[str, Any]:
+        if isinstance(body, ResumeReadBody):
+            try:
+                return await chat.resume_read(**body.model_dump())
+            except Exception as exc:
+                raise failure(exc) from None
         if not body.message.strip():
             raise HTTPException(422, detail={"code": "request_invalid"})
         try:
@@ -409,7 +425,7 @@ def build_screening_routes(
 
     @router.post("/chat/review/{request_id}/{action}", dependencies=[Depends(session)])
     async def review_status(
-        request_id: str, action: Literal["status", "cancel"]
+        request_id: str, action: Literal["status", "cancel"], after: int | None = None
     ) -> dict[str, Any]:
         progress = chat.progress
         task = chat.review_task
@@ -421,11 +437,44 @@ def build_screening_routes(
         ):
             return {"running": False}
         if action == "cancel":
+            if progress.get("committing") or progress.get("draft_id"):
+                return {"running": False}
             progress["cancelled"] = True
             task.cancel()
+        elif watch := progress.get("live"):
+            await watch.wait(after)
+            if (
+                task.done()
+                or chat.progress is not progress
+                or progress.get("cancelled")
+            ):
+                return {"running": False}
+            try:
+                watch.check()
+            except ScreeningError:
+                return {"running": False}
         return {
             "running": True,
+            **(
+                {"revision": progress["live"].revision}
+                if action == "status" and progress.get("live")
+                else {}
+            ),
             **{k: progress.get(k) for k in ("stage", "done", "total")},
+            **(
+                {
+                    k: progress[k]
+                    for k in ("activity", "generated", "draft_preview", "committing")
+                    if k in progress
+                }
+                if action == "status"
+                else {}
+            ),
+            **(
+                {"draft_id": progress["draft_id"]}
+                if progress.get("draft_id") and action == "status"
+                else {}
+            ),
         }
 
     if personal:

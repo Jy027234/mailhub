@@ -222,7 +222,9 @@ async def test_priority_delegation_updates_workday_and_reminders(
 
 
 @pytest.mark.parametrize("selected", [False, True])
-async def test_priority_replay_after_later_edit_never_restores_old_mark(screening, monkeypatch, selected):
+async def test_priority_replay_after_later_edit_never_restores_old_mark(
+    screening, monkeypatch, selected
+):
     from local_host.selected_mail import MailSelection
 
     person = desk_for(screening)
@@ -234,7 +236,8 @@ async def test_priority_replay_after_later_edit_never_restores_old_mark(screenin
     async def decide(settings, text, context, **kwargs):
         calls.append(text)
         kwargs["priority"].update(
-            quote=text, changes=[dict(ref="P1", action="pin" if text == first else "lower")]
+            quote=text,
+            changes=[dict(ref="P1", action="pin" if text == first else "lower")],
         )
         return "project_priority", ""
 

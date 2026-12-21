@@ -271,6 +271,7 @@ class ProjectInbox:
         return {
             "account": {
                 **{k: account[k] for k in ("email_address", "imap_host", "auto_sync")},
+                "scope": scope,
                 "connected": True,
             },
             "projects": [s.model_dump() for s in specs.values()],

@@ -97,9 +97,13 @@ class Document:
 
 def query_terms(query: str) -> tuple[str, ...]:
     """Split independent conditions, preserving punctuation inside identifiers."""
-    text = re.sub(r"(?<=[a-z0-9])(?=[一-鿿])|(?<=[一-鿿])(?=[a-z0-9])", " ", query.casefold())
+    text = re.sub(
+        r"(?<=[a-z0-9])(?=[一-鿿])|(?<=[一-鿿])(?=[a-z0-9])", " ", query.casefold()
+    )
     words = re.split(r"[\s·、，,；;（）()]+", text)
-    terms = [word.removesuffix("项目") if len(words) > 1 else word for word in words if word]
+    terms = [
+        word.removesuffix("项目") if len(words) > 1 else word for word in words if word
+    ]
     return tuple(dict.fromkeys(filter(None, terms))) or (query.casefold(),)
 
 

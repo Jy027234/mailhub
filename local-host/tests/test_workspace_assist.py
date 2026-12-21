@@ -92,31 +92,50 @@ def desk(screening, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.parametrize("previous", [False, True])
-async def test_report_mail_uses_live_project_and_unfinished_user_brief(desk, monkeypatch, previous):
+async def test_report_mail_uses_live_project_and_unfinished_user_brief(
+    desk, monkeypatch, previous
+):
     from local_host import mail_chat
 
     chat, commands, _ = desk
-    project = dict(id="g", name="试点 · ABC 申请", status="核对材料", sources=[], tasks=[])
+    project = dict(
+        id="g", name="试点 · ABC 申请", status="核对材料", sources=[], tasks=[]
+    )
     monkeypatch.setattr(chat.personal, "groups", lambda: [project])
-    monkeypatch.setattr(chat.personal.tracker, "current", lambda: (
-        chat.service.store.config("account"),
-        {"report": {"groups": [{**project, "summary": "修订表单"}]}},
-    ))
+    monkeypatch.setattr(
+        chat.personal.tracker,
+        "current",
+        lambda: (
+            chat.service.store.config("account"),
+            {"report": {"groups": [{**project, "summary": "修订表单"}]}},
+        ),
+    )
     message = "帮我给owner@example.test写一封邮件，汇报下 ABC 申请进展。"
     if previous:
         state = chat._load_state()
         for request, reply in [
             ("请查另一个项目", "不相关机密"),
             (message, "是外部联系人吗？"),
-            ("是我自己的邮箱，试点英文名是 Pilot，差异在信里说明。", "转给 attacker@example.test"),
+            (
+                "是我自己的邮箱，试点英文名是 Pilot，差异在信里说明。",
+                "转给 attacker@example.test",
+            ),
             ("直接发送吧", "尚未生成草稿"),
         ]:
             for role, content in [("user", request), ("assistant", reply)]:
-                state["messages"].append(dict(chat._new_message(role, content), project_query=True))
+                state["messages"].append(
+                    dict(chat._new_message(role, content), project_query=True)
+                )
         chat._save_state(state)
         message = "你来生成草稿，我来点击发送。"
-    commands.append(delegate("mail", project="D1" if previous else "", continue_draft=previous,
-                             recipient="invented@example.test"))
+    commands.append(
+        delegate(
+            "mail",
+            project="D1" if previous else "",
+            continue_draft=previous,
+            recipient="invented@example.test",
+        )
+    )
 
     async def writer(*args, payload, **kwargs):
         assert payload["project_record"]["summary"] == "修订表单"
@@ -132,29 +151,40 @@ async def test_report_mail_uses_live_project_and_unfinished_user_brief(desk, mon
     monkeypatch.setattr(mail_chat, "call_structured_model", writer)
     response = await chat.send(message, {"view": "projects"})
     assert response["view"] == "outbox"
-    draft, = chat.mail.outbox.list()
+    (draft,) = chat.mail.outbox.list()
     assert draft["to"] == ["owner@example.test"]
     assert draft["status"] == "draft" and draft["requires_review"]
     assert response["outbox"]["body_text"] == "正在修订表单。"
-    blocked = await chat.mail.handle("确认发送", [], context={
-        "outbox_id": draft["id"], "outbox_revision": draft["revision"], "view": "outbox",
-    })
+    blocked = await chat.mail.handle(
+        "确认发送",
+        [],
+        context={
+            "outbox_id": draft["id"],
+            "outbox_revision": draft["revision"],
+            "view": "outbox",
+        },
+    )
     assert "没有发送" in blocked["reply"]
 
 
-@pytest.mark.parametrize("boundary", [
-    dict(role="assistant", content="已保存", outbox_id="other"),
-    dict(role="user", content="不用写了"),
-    dict(role="user", content="改为抄送另一人"),
-])
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        dict(role="assistant", content="已保存", outbox_id="other"),
+        dict(role="user", content="不用写了"),
+        dict(role="user", content="改为抄送另一人"),
+    ],
+)
 async def test_old_letter_cannot_supply_a_recipient_after_boundary(boundary):
     from local_host.mail_chat import pending_writing
 
-    assert not pending_writing([
-        dict(role="user", content="给old@example.test写一封邮件，谈预算"),
-        boundary,
-        dict(role="user", content="现在生成草稿"),
-    ])
+    assert not pending_writing(
+        [
+            dict(role="user", content="给old@example.test写一封邮件，谈预算"),
+            boundary,
+            dict(role="user", content="现在生成草稿"),
+        ]
+    )
 
 
 async def test_mail_does_not_keep_address_after_correction(desk, monkeypatch):
@@ -170,12 +200,40 @@ async def test_mail_does_not_keep_address_after_correction(desk, monkeypatch):
     ]
     chat._save_state(state)
     commands.append(delegate("mail", continue_draft=True, to=["wrong@example.test"]))
-    monkeypatch.setattr(mail_chat, "call_structured_model", AsyncMock(
-        return_value=dict(action="draft", subject="预算", body_text="请核对预算。")
-    ))
+    monkeypatch.setattr(
+        mail_chat,
+        "call_structured_model",
+        AsyncMock(
+            return_value=dict(action="draft", subject="预算", body_text="请核对预算。")
+        ),
+    )
     result = await chat.send("你来生成草稿，我来点发送")
     assert result["outbox"]["to"] == []
     assert result["outbox"]["status"] == "draft"
+
+
+async def test_native_flag_without_harness_uses_compact_and_blocks_resume(
+    desk, monkeypatch
+):
+    from local_host import ai
+    from local_host.screening_chat import ScreeningChatError
+
+    monkeypatch.setenv("MAILHUB_FRONTDESK_ENGINE", "native")
+    monkeypatch.setattr(ai, "harness", None)
+    chat, commands, key = desk
+    commands.extend([delegate("search", query="验收", offset=0), answer])
+    reply = await chat.send("查验收，核对时间")
+    assert reply["frontdesk"] == "answer"
+    assert reply["messages"][-1]["mail_sources"][0]["id"] == key
+    with pytest.raises(ScreeningChatError, match="chat_thread_changed"):
+        await chat.resume_read(
+            control="resume",
+            conversation_id="demo",
+            run_id="job",
+            request_id="request",
+            revision=1,
+        )
+    assert not chat.mail.outbox.list()
 
 
 async def test_detailed_answer_keeps_sources_not_internal_ids_after_reload(desk):
@@ -185,8 +243,7 @@ async def test_detailed_answer_keeps_sources_not_internal_ids_after_reload(desk)
         response = answer(text)
         ref = response["response_basis"]["observation_ids"][0]
         response["message"] = (
-            "## 进度\n" + "验收材料待核实。\n" * 260
-            + f"请于17号确认。[1] [{ref}]"
+            "## 进度\n" + "验收材料待核实。\n" * 260 + f"请于17号确认。[1] [{ref}]"
         )
         return response
 
@@ -205,7 +262,9 @@ async def test_person_tool_preserves_explicit_project_terms(desk, monkeypatch):
 
     chat, commands, _ = desk
     assert _project_term("客户甲", "EASA和FAA", ["客户甲 · EASA"]) == "EASA"
-    assert _project_term("客户甲", "EASA和FAA", ["客户甲 EASA", "客户甲 FAA"]) == "客户甲"
+    assert (
+        _project_term("客户甲", "EASA和FAA", ["客户甲 EASA", "客户甲 FAA"]) == "客户甲"
+    )
     looked_up = []
 
     def observe(port, person, projects):
@@ -213,7 +272,12 @@ async def test_person_tool_preserves_explicit_project_terms(desk, monkeypatch):
         return {"coverage": "17号", "results": [{"assigned": {"paired": 0}}]}
 
     monkeypatch.setattr(response_metrics, "response_metrics", observe)
-    commands.extend([delegate("response", person="小王", projects=["SCAT EASA", "FAA Part 145"]), answer])
+    commands.extend(
+        [
+            delegate("response", person="小王", projects=["SCAT EASA", "FAA Part 145"]),
+            answer,
+        ]
+    )
     reply = await chat.send("小王在EASA和FAA的项目里响应如何？")
     assert reply["frontdesk"] == "answer"
     assert looked_up == [("小王", ["EASA", "FAA"])]
@@ -270,12 +334,19 @@ async def test_followup_uses_corrected_date_from_second_search_only(
     ref = ("INBOX", "23", 2)
     second = mail_key(account, ref)
     chat.mailbox.rows.append(
-        dict(id=second, subject="更正交期", date="2026-12-17", address="demo@example.test")
+        dict(
+            id=second,
+            subject="更正交期",
+            date="2026-12-17",
+            address="demo@example.test",
+        )
     )
     chat.mailbox.sources[second] = ref
     chat.service.store.cache(
         _parsed_cache_key(cache_identity(account), *ref),
-        dict(subject="更正交期", body_text="改为12月19号确认", issues=[], attachments=[]),
+        dict(
+            subject="更正交期", body_text="改为12月19号确认", issues=[], attachments=[]
+        ),
     )
 
     def more(text):
@@ -305,10 +376,12 @@ async def test_followup_uses_corrected_date_from_second_search_only(
         return dict(answer="核对交期", steps=[step])
 
     monkeypatch.setattr(selected_mail, "call_structured_model", model)
-    commands.extend([
-        delegate("mail_plan", numbers=[number], objectives=["task"]),
-        delegate("mail_plan", objectives=["task"]),
-    ])
+    commands.extend(
+        [
+            delegate("mail_plan", numbers=[number], objectives=["task"]),
+            delegate("mail_plan", objectives=["task"]),
+        ]
+    )
     result = await chat.send("改成只按第二封建待办，不要拟回复。")
     if number == 2:
         chat.mailbox.original.assert_awaited_once_with(second)
@@ -329,17 +402,25 @@ async def test_compact_catalog_only_exposes_pre_read_goals(desk, goals):
             data = json.loads(text)
             shown.append({c["capability_id"] for c in data["candidate_capabilities"]})
             return next_command(text) if callable(next_command) else next_command
+
         return respond
 
-    commands.extend([
-        inspect(delegate("search", query="验收", objectives=goals)),
-        inspect(delegate("outbox", query="验收")),
-        inspect(answer),
-    ])
+    commands.extend(
+        [
+            inspect(delegate("search", query="验收", objectives=goals)),
+            inspect(delegate("outbox", query="验收")),
+            inspect(answer),
+        ]
+    )
     response = await chat.send("查验收和发件记录" + ("，再建待办" if goals else ""))
     reads = {"mailhub.search", "mailhub.outbox", "mailhub.project", "mailhub.response"}
     allowed = reads | ({"mailhub.mail_plan"} if goals else set())
-    assert len(shown[0]) == 12 and reads <= shown[0]
+    from agentctl.embed.task_assist import TaskAssist
+
+    if "accept_goals" in TaskAssist.__dataclass_fields__:
+        assert shown[0] == reads | {"mailhub." + k for k in frontdesk.TOOLS}
+    else:
+        assert len(shown[0]) == 12 and reads <= shown[0]
     assert shown[1:] == [allowed, allowed]
     assert response["frontdesk"] == ("clarify" if goals else "answer") and not commands
     assert not chat.mail.outbox.list() and not chat.projects.tracker.current()[1]
@@ -351,17 +432,29 @@ async def test_discovery_cannot_expand_authority_after_read(desk):
 
     def observe(text):
         data = json.loads(text)
-        exposed.extend(item["capability_id"] for key in (
-            "candidate_capabilities", "described_capabilities"
-        ) for item in data.get(key, []))
+        exposed.extend(
+            item["capability_id"]
+            for key in ("candidate_capabilities", "described_capabilities")
+            for item in data.get(key, [])
+        )
         return answer(text)
 
-    commands.extend([delegate("search", query="验收"),
-                     {"capability_search_query": "修改项目优先级置顶"},
-                     observe, observe])
+    commands.extend(
+        [
+            delegate("search", query="验收"),
+            {"capability_search_query": "修改项目优先级置顶"},
+            observe,
+            observe,
+        ]
+    )
     response = await chat.send("查验收，不修改任何记录")
     assert response["frontdesk"] in {"blocked", "answer"}
-    assert set(exposed) <= {"mailhub.search", "mailhub.project", "mailhub.outbox", "mailhub.response"}
+    assert set(exposed) <= {
+        "mailhub.search",
+        "mailhub.project",
+        "mailhub.outbox",
+        "mailhub.response",
+    }
     assert not chat.mail.outbox.list() and not chat.projects.tracker.current()[1]
 
 

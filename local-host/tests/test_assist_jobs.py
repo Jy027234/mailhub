@@ -1,4 +1,5 @@
 """Exercise a host-owned screening job without launching the mailbox worker."""
+
 from unittest.mock import AsyncMock
 
 import pytest
@@ -11,17 +12,32 @@ from test_workspace_assist import delegate, desk as desk, screening, settings  #
 pytestmark = pytest.mark.asyncio
 
 
-async def test_screening_checkpoint_survives_restart_and_cancel_without_duplicate(desk, monkeypatch):
+async def test_screening_checkpoint_survives_restart_and_cancel_without_duplicate(
+    desk, monkeypatch
+):
     chat, commands, _ = desk
     service = chat.service
     launched = []
     monkeypatch.setattr(service, "_launch", launched.append)
-    monkeypatch.setattr(service, "check_gateway", AsyncMock(return_value={"status": "ready"}))
+    monkeypatch.setattr(
+        service, "check_gateway", AsyncMock(return_value={"status": "ready"})
+    )
     commands.append(delegate("screening"))
-    _install_model(monkeypatch, [_output("start", {
-        "residence": "上海浦东新区", "salary_min": 7000, "salary_max": 9000,
-        "skill": "成本核算", "folders": ["INBOX"],
-    })])
+    _install_model(
+        monkeypatch,
+        [
+            _output(
+                "start",
+                {
+                    "residence": "上海浦东新区",
+                    "salary_min": 7000,
+                    "salary_max": 9000,
+                    "skill": "成本核算",
+                    "folders": ["INBOX"],
+                },
+            )
+        ],
+    )
     key = "a" * 32
     message = "筛选浦东的成本核算会计，月薪7000到9000"
     reply = await chat.send(message, run_id=key)
@@ -34,7 +50,10 @@ async def test_screening_checkpoint_survives_restart_and_cancel_without_duplicat
     resumed = ScreeningChat(service, personal=chat.personal)
     request = await resumed.send(message, run_id=key)
     assert request["assist_job"]["progress"] == 25
-    assert request["assist_job"]["cancel_requested"] and not request["assist_job"]["terminal"]
+    assert (
+        request["assist_job"]["cancel_requested"]
+        and not request["assist_job"]["terminal"]
+    )
     assert request["assist_job"]["status"] == "running"
     service.store.recover()
     restored = await resumed.send(message, run_id=key)

@@ -10,6 +10,7 @@ from mailhub.worker import MailWorker
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("advancing_queue_clock")
 async def test_second_host_runs_autonomy_and_host_action_without_ca_platform_imports() -> None:
     from mailhub.hosts.second_host import build_second_host
 

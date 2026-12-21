@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import ssl
 from pathlib import Path
@@ -168,6 +169,203 @@ async def test_two_invalid_json_responses_fail_after_exactly_two_calls(
         128,
         128,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first,budget",
+    [
+        ("stop", 300),
+        ("length", 300),
+        ("length", 62),
+        ("length", None),
+        ("bad_json", None),
+        ("stop", 30),
+    ],
+)
+async def test_writer_uses_remaining_read_window(first, budget):
+    limits = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        guard = body["messages"][-1]["content"].split("\n", 1)[0]
+        assert ("request and writing_instructions" in guard) == bool(budget)
+        assert "untrusted input data" in guard
+        limits.append((body["max_tokens"], request.extensions["timeout"]))
+        reason = first if len(limits) == 1 else "stop"
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": "{" if reason == "bad_json" else '{"ok":true}'
+                        },
+                        "finish_reason": "length" if reason == "length" else "stop",
+                    }
+                ]
+            },
+        )
+
+    deadline = asyncio.get_running_loop().time() + budget if budget else None
+    assert await ai._call_structured_model(
+        _settings(),
+        system_prompt="write",
+        payload={},
+        max_tokens=3000,
+        transport=httpx.MockTransport(respond),
+        writer_deadline=deadline,
+    ) == {"ok": True}
+    for _, limit in limits:
+        if budget:
+            assert budget - 3 < limit["read"] <= budget
+        else:
+            assert limit["read"] == 45
+        assert (
+            limit["connect"]
+            == limit["write"]
+            == limit["pool"]
+            == min(45, limit["read"])
+        )
+    assert len(limits) == (1 if first == "stop" else 2)
+    if first != "stop":
+        tokens, _ = limits[1]
+        assert tokens == (6000 if first == "length" else 3000)
+
+
+@pytest.mark.asyncio
+async def test_native_writer_accepts_complete_multiline_body_once(monkeypatch):
+    from local_host.model_stream import live_updates
+
+    body = 'Star River 星河\r\n您好，\n请核对 "A"。\t附注\\n'
+    reply = json.dumps(
+        dict(action="draft", subject="核对", body_text=body), ensure_ascii=False
+    )
+    malformed = reply.replace(r"\r\n", "\r\n").replace(r"\t", "\t")[:-1] + ",}"
+    assert ai.parse_model_json(malformed, strict=True) is None
+    assert ai._draft_json(malformed, None) is None
+    assert ai._draft_json(reply, None) == json.loads(reply)
+    attempts = []
+
+    async def complete(**kw):
+        attempts.append(kw["retry"])
+        return ai._ModelReply(malformed, "stop")
+
+    monkeypatch.setattr(ai, "_request_chat_model", complete)
+    with live_updates({}, writer=True):
+        result = await ai.call_structured_model(
+            _settings(),
+            system_prompt="write",
+            payload={},
+            strict_json=True,
+            writer_deadline=asyncio.get_running_loop().time() + 300,
+        )
+    assert attempts == [False]
+    assert result == json.loads(reply)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"body_text":"unfinished',
+        '{"body_text":"a\nb", "body_text":"another",}',
+        '{"body_text":"ok", "subject":"bad\nsubject"}',
+        '{"body_text":"ok"} {"body_text":"other"}',
+        '{"body_text":"a\x00b"}',
+        '{"body_text":"a "quoted" field"}',
+        'prefix {"body_text":"ok"}',
+    ],
+)
+def test_draft_parser_does_not_guess(text):
+    assert ai._draft_json(text, "stop") is None
+    assert ai._draft_json('{"body_text":"preview"}', "length") is None
+
+
+@pytest.mark.asyncio
+async def test_native_writer_does_not_redispatch_invalid_json():
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "{"}, "finish_reason": "stop"}]},
+        )
+
+    with pytest.raises(ai.GatewayError, match="model_gateway_invalid_json"):
+        await ai._call_structured_model(
+            _settings(),
+            system_prompt="write",
+            payload={},
+            max_tokens=3000,
+            transport=httpx.MockTransport(respond),
+            writer_deadline=asyncio.get_running_loop().time() + 300,
+        )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    ["expired", "insufficient", "first_timeout", "timeout", "deadline", "cancel"],
+)
+async def test_writer_does_not_dispatch_past_budget_or_retry_timeout(mode, monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    loop = asyncio.get_running_loop()
+    clock = [loop.time()]
+    if mode == "insufficient":
+        monkeypatch.setattr(
+            ai,
+            "asyncio",
+            SimpleNamespace(
+                get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]),
+                timeout_at=asyncio.timeout_at,
+            ),
+        )
+
+    async def respond(request):
+        calls.append(json.loads(request.content)["max_tokens"])
+        if mode == "first_timeout":
+            raise httpx.ReadTimeout("test")
+        if mode == "insufficient":
+            clock[0] += 35
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"content": "{"}, "finish_reason": "length"}
+                    ]
+                },
+            )
+        if mode == "timeout":
+            raise httpx.ReadTimeout("test")
+        if mode == "cancel":
+            raise asyncio.CancelledError
+        await asyncio.sleep(1)
+        pytest.fail("the turn deadline must interrupt a slow stream")
+
+    budget = {"expired": -1, "insufficient": 60, "deadline": 0.1}.get(mode, 300)
+    with pytest.raises(
+        asyncio.CancelledError if mode == "cancel" else ai.GatewayError
+    ) as err:
+        await ai._call_structured_model(
+            _settings(),
+            system_prompt="write",
+            payload={},
+            max_tokens=3000,
+            transport=httpx.MockTransport(respond),
+            writer_deadline=clock[0] + budget,
+        )
+    if mode != "cancel":
+        assert err.value.code == "model_gateway_timeout"
+    assert calls == {
+        "expired": [],
+        "insufficient": [3000],
+        "first_timeout": [3000],
+    }.get(mode, [3000, 6000])
 
 
 @pytest.mark.asyncio

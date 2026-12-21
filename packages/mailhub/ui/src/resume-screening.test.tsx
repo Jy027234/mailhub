@@ -218,6 +218,17 @@ describe("ResumeScreeningWorkspace", () => {
     expect(client.sendOutbox).not.toHaveBeenCalled();
   });
 
+  it("offers the trial only in a separate new conversation", async () => {
+    const thread={id:"thread-a",count:2,hidden:0,title:"历史",view:"screening" as const,pinned:false,archived:false,updated_at:chatMessages[1].created_at,trial_available:true};
+    const manageChat=vi.fn<NonNullable<ResumeScreeningClient["manageChat"]>>(async()=>({messages:[],conversation:{...thread,id:"trial",native_trial:true,view:"projects"},view:"projects"}));
+    const client=makeClient({getChat:async()=>({conversation:thread,messages:chatMessages,view:thread.view}),manageChat,history:async()=>({items:[thread]})});
+    render(<ResumeScreeningWorkspace client={client}/>);
+    fireEvent.click(await screen.findByRole("button",{name:"历史对话"}));
+    fireEvent.click(await screen.findByRole("button",{name:"新建试用对话"}));
+    await screen.findByRole("heading",{name:"Frontdesk 试用"});
+    expect(manageChat).toHaveBeenCalledWith(expect.objectContaining({current:"thread-a",action:"new",view:"projects",native_trial:true}));
+    expect(client.sendChat).not.toHaveBeenCalled();
+  });
   it("clears the screen without dropping context, restores history and separates unsent drafts", async () => {
     const thread={id:"thread-a",count:2,hidden:0,title:"会计筛选",view:"screening" as const,pinned:false,archived:false,updated_at:chatMessages[1].created_at};
     const original={conversation:thread,messages:chatMessages,view:thread.view};
@@ -755,6 +766,85 @@ describe("ResumeScreeningWorkspace", () => {
     intervalSpy.mockRestore();
   });
 
+  it.each(["preview","late","mismatch"])("keeps an early draft read-only and scoped to its run (%s)",async mode=>{
+    let finish!:()=>void, release!:()=>void;
+    const waiting=new Promise<void>(resolve=>{finish=resolve});
+    const reading=new Promise<void>(resolve=>{release=resolve});
+    const saved=makeOutboxRecord({id:"early",body_text:"已核验的正文"});
+    const final=makeOutboxRecord({id:"final",body_text:"最终正文"});
+    const workspace=vi.fn(async()=>({running:true,stage:"正在汇总",draft_id:saved.id,draft_preview:"已过期的临时正文"}))
+      .mockResolvedValueOnce({running:true,stage:"正在起草",draft_id:"",draft_preview:"未完成的正文"});
+    const client=makeClient({
+      workspace:workspace as NonNullable<ResumeScreeningClient["workspace"]>,
+      getOutbox:vi.fn(async()=>{await reading;return mode==="mismatch"?final:saved}),
+      sendChat:vi.fn(async()=>{await waiting;return {messages:[],job:null,outbox:final}}),
+    });
+    render(<ResumeScreeningWorkspace client={client}/>);
+    const input=await screen.findByRole("textbox",{name:"消息"}) as HTMLTextAreaElement;
+    vi.useFakeTimers({toFake:["setInterval","clearInterval"]});
+    try {
+      fireEvent.change(input,{target:{value:"写一封邮件"}});
+      fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
+      fireEvent.change(input,{target:{value:"下一条消息"}});
+      await act(async()=>{await vi.advanceTimersByTimeAsync(500)});
+      expect(screen.getByText("未完成的正文")).toBeTruthy();
+      expect(client.getOutbox).not.toHaveBeenCalled();
+      await act(async()=>{await vi.advanceTimersByTimeAsync(500)});
+      expect(screen.queryByRole("region",{name:"临时草稿"})).toBeNull();
+      expect(screen.queryByRole("button",{name:"停止并修改方向"})).toBeNull();
+      expect(screen.queryByRole("button",{name:"停止分析"})).toBeNull();
+      expect(client.getOutbox).toHaveBeenCalledWith(saved.id);
+      if(mode!=="late")await act(async()=>release());
+      await act(async()=>{await vi.advanceTimersByTimeAsync(1500)});
+      expect(client.getOutbox).toHaveBeenCalledTimes(1);
+      if(mode==="preview"){
+        expect(screen.getByRole("region",{name:"草稿预览"}).textContent).toContain(saved.body_text);
+        fireEvent.click(screen.getByRole("button",{name:"收起草稿"}));
+        await act(async()=>{await vi.advanceTimersByTimeAsync(500)});
+        expect(screen.queryByRole("region",{name:"草稿预览"})).toBeNull();
+        fireEvent.click(screen.getByRole("button",{name:"查看草稿"}));
+        expect(screen.getByRole("region",{name:"草稿预览"}).textContent).toContain(saved.body_text);
+        expect(client.getOutbox).toHaveBeenCalledTimes(1);
+      }
+      if(mode==="mismatch")expect(screen.getByText(/暂时无法预览/)).toBeTruthy();
+      expect(screen.queryByRole("button",{name:"发送邮件"})).toBeNull();
+      await act(async()=>finish());
+      const body=screen.getByDisplayValue(final.body_text) as HTMLTextAreaElement;
+      fireEvent.change(body,{target:{value:"本人修改"}});
+      if(mode==="late")await act(async()=>release());
+      expect(screen.queryByRole("region",{name:"草稿预览"})).toBeNull();
+      expect(screen.getByDisplayValue("本人修改")).toBe(body);
+      expect(input.value).toBe("下一条消息");
+      expect(client.sendChat).toHaveBeenCalledTimes(1);
+      expect(client.updateOutbox).not.toHaveBeenCalled();
+      expect(client.sendOutbox).not.toHaveBeenCalled();
+    } finally {vi.useRealTimers()}
+  });
+
+  it.each(["success","lost"])("resumes a paused read explicitly, preserving the draft and original source (%s)",async mode=>{
+    const thread={id:"a".repeat(32),count:2,hidden:0,title:"核对",view:"screening" as const,pinned:false,archived:false,updated_at:chatMessages[1].created_at};
+    const reply={...chatMessages[1],job_id:undefined,run_id:"b".repeat(32),content:"查询中断"};
+    const paused={conversation:thread,messages:[chatMessages[0],{...reply,read_resume:{revision:8,expires_at:Date.now()/1000+60}}]};
+    const done={conversation:thread,messages:[chatMessages[0],{...reply,content:"已查到最新记录",mail_sources:[{id:"m",subject:"核对来源",number:1,origin:"mailbox"}]}]};
+    const getChat=vi.fn<ResumeScreeningClient["getChat"]>().mockResolvedValueOnce(paused).mockResolvedValue(done);
+    const workspace=vi.fn(async()=>{if(mode==="lost")throw Error("lost");return done});
+    const client=makeClient({getChat,workspace:workspace as NonNullable<ResumeScreeningClient["workspace"]>});
+    render(<ResumeScreeningWorkspace client={client}/>);
+    const resume=await screen.findByRole("button",{name:"继续查询"});
+    const input=screen.getByRole("textbox",{name:"消息"}) as HTMLTextAreaElement;
+    fireEvent.change(input,{target:{value:"下一个问题"}});
+    fireEvent.click(resume);
+    await screen.findByText("已查到最新记录");
+    expect(screen.getByText(/查看 1 封原件/)).toBeTruthy();
+    expect(screen.queryByText("查询中断")).toBeNull();
+    expect(input.value).toBe("下一个问题");
+    expect(workspace).toHaveBeenCalledTimes(1);
+    expect(workspace).toHaveBeenCalledWith("/chat",{method:"POST",body:{
+      control:"resume",conversation_id:thread.id,run_id:reply.run_id,request_id:expect.stringMatching(/^[0-9a-f]{32}$/),revision:8,
+    }});
+    expect(client.sendChat).not.toHaveBeenCalled();
+  });
+
   it("polls the workspace run and waits for a confirmed cancellation before restoring the draft",async()=>{
     let finish!:()=>void;
     const waiting=new Promise<void>(resolve=>{finish=resolve});
@@ -772,7 +862,7 @@ describe("ResumeScreeningWorkspace", () => {
       fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
       const run=sendChat.mock.calls[0][0].run_id;
       expect(run).toMatch(/^[0-9a-f]{32}$/);
-      await act(async()=>{await vi.advanceTimersByTimeAsync(1500)});
+      await act(async()=>{await vi.advanceTimersByTimeAsync(500)});
       expect(workspace).toHaveBeenCalledWith(`/chat/review/${run}/status`,{method:"POST",body:{}});
       expect(screen.getByText("查找原件 · 1/3")).toBeTruthy();
       const stop=screen.getByRole("button",{name:"停止分析"}) as HTMLButtonElement;
@@ -787,6 +877,51 @@ describe("ResumeScreeningWorkspace", () => {
       expect(screen.queryByRole("button",{name:"停止分析"})).toBeNull();
       await act(async()=>{await vi.advanceTimersByTimeAsync(3000)});
       expect(workspace).toHaveBeenCalledTimes(2);
+    } finally {vi.useRealTimers()}
+  });
+
+  it("shows only provisional plain text, then merges direction on confirmed stop without replay",async()=>{
+    let finish!:()=>void,release!:()=>void;
+    const waiting=new Promise<void>(resolve=>{finish=resolve});
+    const late=new Promise<void>(resolve=>{release=resolve});
+    let polls=0;
+    const workspace=vi.fn(async(path:string)=>{
+      if(path.endsWith("/cancel"))return {running:true};
+      if(++polls===3)await late;
+      return {running:true,stage:"正在起草",activity:["已核对 3 封原件"],generated:22,
+        draft_preview:["<b>您好</b>","<b>您好</b>，请查收。","过期预览"][polls-1]};
+    });
+    const client=makeClient({
+      workspace:workspace as NonNullable<ResumeScreeningClient["workspace"]>,
+      sendChat:vi.fn(async()=>{await waiting;return {frontdesk:"cancelled",job:null,messages:[]}}),
+    });
+    render(<ResumeScreeningWorkspace client={client}/>);
+    const input=await screen.findByRole("textbox",{name:"消息"}) as HTMLTextAreaElement;
+    vi.useFakeTimers({toFake:["setInterval","clearInterval"]});
+    try {
+      fireEvent.change(input,{target:{value:"帮我起草"}});
+      fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
+      await act(async()=>{await vi.advanceTimersByTimeAsync(500)});
+      const draft=screen.getByRole("region",{name:"临时草稿"});
+      expect(draft.textContent).toContain("未核验，未保存");
+      expect(draft.textContent).toContain("<b>您好</b>");
+      expect(draft.querySelector("b,button,a")).toBeNull();
+      expect(screen.getByText("已核对 3 封原件")).toBeTruthy();
+      expect(screen.getByText("答复已生成 22 字")).toBeTruthy();
+      await act(async()=>{await vi.advanceTimersByTimeAsync(1000)});
+      expect(draft.textContent).toContain("请查收。");
+      expect(client.getOutbox).not.toHaveBeenCalled();
+      fireEvent.change(input,{target:{value:"只要提纲"}});
+      await act(async()=>{fireEvent.click(screen.getByRole("button",{name:"停止并修改方向"}))});
+      expect(screen.queryByRole("region",{name:"临时草稿"})).toBeNull();
+      expect(input.value).toBe("只要提纲");
+      await act(async()=>finish());
+      await act(async()=>release());
+      expect(input.value).toBe("帮我起草\n\n补充要求：只要提纲");
+      expect(screen.queryByText("过期预览")).toBeNull();
+      expect(client.sendChat).toHaveBeenCalledTimes(1);
+      expect(client.updateOutbox).not.toHaveBeenCalled();
+      expect(client.sendOutbox).not.toHaveBeenCalled();
     } finally {vi.useRealTimers()}
   });
 
@@ -806,12 +941,13 @@ describe("ResumeScreeningWorkspace", () => {
     const input=await screen.findByRole("textbox",{name:"消息"}) as HTMLTextAreaElement;
     fireEvent.change(input,{target:{value:"有几条记录"}});
     fireEvent.click(screen.getByRole("button",{name:"发送消息"}));
-    fireEvent.click(screen.getByRole("button",{name:"停止分析"}));
+    fireEvent.change(input,{target:{value:"再看明细"}});
+    fireEvent.click(screen.getByRole("button",{name:"停止并修改方向"}));
     expect(await screen.findByText(/当前无法停止分析/)).toBeTruthy();
     await act(async()=>finish());
     expect(screen.getByText("已查到两条记录。")).toBeTruthy();
     expect(screen.queryByText(/已停止|无法停止/)).toBeNull();
-    expect(input.value).toBe("");
+    expect(input.value).toBe("再看明细");
   });
 
   it("echoes a greeting immediately, preserves the next draft and skips project reloads",async()=>{

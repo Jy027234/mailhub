@@ -24,6 +24,9 @@
 .project-panel__row select { max-width:100%; min-height:42px; padding: 5px 28px 5px 8px; border:1px solid var(--mh-border); background:var(--mh-surface); border-radius:8px; font:inherit; font-size:20px; font-weight:660; color:inherit; }
 .project-panel details { margin:12px 0; }
 .project-panel summary { cursor:pointer; color: var(--mh-accent-text); font-weight:600; }
+.project-panel__reply label { display:block; margin:12px 0; }
+.project-panel__reply :is(input,textarea) { display:block; box-sizing:border-box; width:100%; margin-top:4px; padding:8px 10px; font:inherit; color:inherit; background:var(--mh-surface); border:1px solid var(--mh-border); border-radius:8px; }
+.project-panel__reply textarea { resize:vertical; }
 .project-panel .project-panel__warning, .project-panel .project-panel__notice { margin: 12px 0; font-size:16px; padding:10px 14px; border-radius:8px; background:#fff4e2; color:#834709; }
 .project-panel .project-panel__notice { background:var(--mh-soft); color:var(--mh-accent-text); }
 .project-panel__summary { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); margin:22px 0 28px; }

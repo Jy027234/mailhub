@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from local_host.resume_screening import cache_key
 from local_host.screening_store import ScreeningStore
 
 
@@ -45,7 +46,29 @@ class ProjectStore:
                 );
                 CREATE INDEX IF NOT EXISTS activity_by_project
                   ON project_activity(scope,project,position);
+                CREATE TABLE IF NOT EXISTS project_reply_drafts (
+                    change_id TEXT PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL,
+                    payload BLOB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS replies_by_project
+                  ON project_reply_drafts(scope,project);
+                CREATE TABLE IF NOT EXISTS project_reply_evidence (
+                    evidence_key TEXT PRIMARY KEY, change_id TEXT NOT NULL UNIQUE
+                );
             """)
+            # Index earlier encrypted receipts too, without exposing OPS IDs.
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                """SELECT change_id,payload FROM project_reply_drafts d
+                   WHERE NOT EXISTS (SELECT 1 FROM project_reply_evidence e
+                                     WHERE e.change_id=d.change_id)"""
+            )
+            for change_id, payload in rows:
+                proof = self.data.decode(payload)["proof"]
+                db.execute(
+                    "INSERT OR IGNORE INTO project_reply_evidence VALUES (?,?)",
+                    (cache_key("reply-evidence", proof["evidence_id"]), change_id),
+                )
 
     def registered(self, scope: str, validity: str) -> set[int]:
         with self.data.connect() as db:
@@ -57,11 +80,15 @@ class ProjectStore:
                 )
             }
 
-    def _events(self, db: Any, scope: str, project: str) -> list[dict[str, Any]]:
+    def _events(
+        self, db: Any, scope: str, project: str, *, check_source: bool = False
+    ) -> list[dict[str, Any]]:
         # UID order, not processing time, controls which historical changes may
         # supersede an approved plan. A mailbox reset starts a separate epoch.
         rows = db.execute(
-            """SELECT c.payload,m.uid,epoch.first_seq FROM project_changes c
+            """SELECT c.payload,m.uid,epoch.first_seq,
+                      m.project=c.project AND m.state='processed' AND m.original IS NOT NULL
+               FROM project_changes c
                JOIN project_mail m ON m.seq=c.seq AND m.scope=c.scope
                JOIN (SELECT validity,min(seq) AS first_seq FROM project_mail
                      WHERE scope=? GROUP BY validity) epoch ON epoch.validity=m.validity
@@ -69,7 +96,12 @@ class ProjectStore:
             (scope, scope, project),
         )
         return [
-            {**self.data.decode(row[0]), "sequence": [row[2], row[1]]} for row in rows
+            {
+                **self.data.decode(row[0]),
+                "sequence": [row[2], row[1]],
+                **({"verified_source": bool(row[3])} if check_source else {}),
+            }
+            for row in rows
         ]
 
     def events(self, scope: str, project: str) -> list[dict[str, Any]]:

@@ -116,65 +116,89 @@ def source_version(chat, choice, number, raw):
     )
 
 
+def draft_receipt(record):
+    return dict(action="draft", status="completed", receipt_ref=record["id"])
+
+
 async def replay_draft(chat, state, message, run_id, record, checkpoint):
     """Return the live outbox revision without re-entering planning or writing."""
+    route = "mail"
+    choice = report = None
     if checkpoint:
+        # Original checkpoints only existed for selected-mail plans.
+        route = checkpoint.get("frontdesk", "selected_mail")
+    if checkpoint and checkpoint.get("selection"):
         from local_host.selected_mail import MailSelection, single
 
         account = chat.service.store.config("account")
         boundary = chat.recall_after()
-        report = checkpoint["report"]
+        report = checkpoint.get("report")
         choice = MailSelection.model_validate(checkpoint["selection"])
-        number = report["number"]
+        number = report["number"] if report else selected_number(message, choice, False)
+        if not number:
+            raise ScreeningError("mail_selection_changed")
         key = choice.ids[number - 1]
         raw = await single(chat, choice.model_copy(update={"ids": [key]}))
         check_session(chat, account, state, boundary)
-        if (
+        if report and (
             report["session"] != session_binding(account, state, boundary)
             or report["source"] != source_version(chat, choice, number, raw)
-            or chat.mail.outbox.source_raw(record["id"]) != raw
         ):
             raise ScreeningError("mail_selection_changed")
+        if not raw or chat.mail.outbox.source_raw(record["id"]) != raw:
+            raise ScreeningError("mail_selection_changed")
+        # Another window can append a turn while we await the original.
+        state = chat._load_state()
         record = chat.mail.outbox.get(record["id"])
-        last = state["messages"][-1]["id"] if state["messages"] else None
-        # Repair only the interrupted append. Never resurrect an old plan
-        # after the user has moved on, dismissed it or applied any steps.
-        if last == checkpoint["previous"]:
+    last = state["messages"][-1]["id"] if state["messages"] else None
+    # Never restore an old plan after the user advanced or cleared the thread.
+    if (
+        checkpoint
+        and last == checkpoint["previous"]
+        and state.get("hidden_through") == checkpoint.get("hidden_through")
+    ):
+        entries = (
+            [] if checkpoint.get("user_saved") else [chat._new_message("user", message)]
+        )
+        reply = chat._new_message(
+            "assistant",
+            "已核对原有邮件记录，本次未重复创建草稿或发送。",
+            outbox_id=record["id"],
+        )
+        reply["run_id"] = run_id
+        if record["status"] == "draft":
+            reply["action_receipts"] = [draft_receipt(record)]
+        if report:
             report["draft_attempt"] = {"id": record["id"]}
             report["receipts"][record["kind"]] = dict(
                 status="completed", receipt_ref=record["id"]
             )
             refresh(report)
-            user = chat._new_message("user", message)
-            reply = chat._new_message(
-                "assistant",
-                "已核对原有邮件记录，本次未重复创建草稿或发送。",
-                outbox_id=record["id"],
-            )
-            reply.update(
-                run_id=run_id,
-                goal_report=report,
-                steps=checkpoint["steps"],
-                mail_sources=[
-                    dict(
-                        origin=choice.origin,
-                        number=number,
-                        id=key,
-                        subject=record["subject"],
-                    )
-                ],
-            )
-            for entry in (user, reply):
-                entry.update(mail_scope=choice.scope, project_query=True)
-                state["messages"].append(entry)
-            state.update(last_outbox_id=record["id"], last_view="outbox")
-            chat._save_state(state)
+            reply.update(goal_report=report, steps=checkpoint["steps"])
+        if choice:
+            reply["mail_sources"] = [
+                dict(
+                    origin=choice.origin,
+                    number=number,
+                    id=key,
+                    subject=record["subject"],
+                )
+            ]
+        entries.append(reply)
+        for entry in entries:
+            if choice:
+                entry["mail_scope"] = choice.scope
+            if route != "mail":
+                entry["project_query"] = True
+        state["messages"].extend(entries)
+        state.update(last_outbox_id=record["id"], last_view="outbox")
+        chat._save_state(state)
     return dict(
         messages=chat.history(),
         job=None,
         view="outbox",
         outbox=record,
-        frontdesk="selected_mail" if checkpoint else "mail",
+        frontdesk=route,
         replayed=True,
     )
 

@@ -7,7 +7,7 @@ import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager, closing
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -106,6 +106,26 @@ class ScreeningStore:
 
     def set_config(self, key: str, value: dict[str, Any]) -> None:
         self.update_configs({key: value})
+
+    def set_config_if(
+        self,
+        key: str,
+        value: dict[str, Any],
+        current: Callable[[dict[str, Any] | None], bool],
+    ) -> bool:
+        """Check the decrypted state while holding the same SQLite write lock as the save."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT payload FROM screening_config WHERE key=?", (key,)
+            ).fetchone()
+            if not current(self.decode(row[0]) if row else None):
+                return False
+            db.execute(
+                "INSERT OR REPLACE INTO screening_config VALUES (?,?)",
+                (key, self.encode(value)),
+            )
+            return True
 
     def update_configs(self, changes: dict[str, dict[str, Any] | None]) -> None:
         """Move the current conversation and its history in one transaction."""

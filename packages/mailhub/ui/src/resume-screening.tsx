@@ -18,7 +18,7 @@ import { ProjectPanel, type Period, type ProjectRequest } from "./project-panel.
 import { EmailBody } from "./email-body.js";
 import { GatewayProfiles } from "./gateway-profiles.js";
 import { MailboxPanel } from "./mailbox-panel.js";
-import { OutboxPanel, type OutboxGuard } from "./outbox-panel.js";
+import { OutboxPanel, SavedDraftPreview, type OutboxGuard } from "./outbox-panel.js";
 import { WorkspaceAppearanceProvider, WorkspaceAppearanceSettings } from "./workspace-appearance.js";
 import { WorkBuddySettings } from "./workbuddy-settings.js";
 import { AccountButton, HostedGate, hostedFetch, isHosted, MessageDownload, useHostedSession, type HostedSession } from "./hosted-account.js";
@@ -137,9 +137,19 @@ function pendingPreview(message:string) {
 }
 
 type ChatDraft = {text:string; unsent:string[]};
-type ChatReview = {id:string; status?:string; stopping?:boolean};
+const newRunId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("");
+type ReviewProgress = {
+  running:boolean; stage?:string; done?:number; total?:number; draft_id?:string;
+  activity?:string[]; draft_preview?:string; generated?:number; committing?:boolean; revision?:number;
+};
+type ChatReview = {
+  id:string; status?:string; stopping?:boolean; draftId?:string; preview?:OutboxRecord|"error";
+  collapsed?:boolean; activity?:string[]; temporary?:string; generated?:number; committing?:boolean;
+};
 
 export interface ResumeScreeningChatMessage {
+  run_id?: string;
+  read_resume?: {revision:number; expires_at:number};
   steps?: Array<{kind:"task"|"event"|"progress";number:number;project:string;text:string;day:string;clock:string;quote:string;remind?:boolean;expected_day?:string;expected_clock?:string;outcome?:string}>;
   resolution?:string;
   mail_sources?: MailSource[];
@@ -434,29 +444,69 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
     if (isUnauthorized(e)) setSessionState("unauthenticated");
   },[]);
   const [pendingMessage,setPendingMessage]=useState("");
+  const [resuming,setResuming]=useState(false);
   const chatLoading=!!pendingMessage;
   const [review,setReview]=useState<ChatReview>();
   const reviewId=review?.id;
+  const redirectRun=useRef<string|undefined>(undefined);
   useEffect(()=>{
     const request=client.workspace;
-    if(!request||!reviewId)return;
+    if(!request||!reviewId||review?.stopping)return;
+    let active=true;
     let polling=false;
-    const timer=window.setInterval(async()=>{
-      if(polling)return;
+    let after:number|undefined;
+    let wake:number|undefined;
+    const poll=async()=>{
+      if(!active||polling)return;
+      window.clearTimeout(wake);
       polling=true;
       try {
-        const data=await request<{stage?:string;done:number;total:number}>(`/chat/review/${reviewId}/status`,{method:"POST",body:{}});
-        if(data.stage){
-          const status=data.stage+(data.total?" · "+data.done+"/"+data.total:"");
-          setReview(current=>current?.id===reviewId&&!current.stopping?{...current,status}:current);
+        const cursor=after===undefined?"":"?after="+after;
+        const data=await request<ReviewProgress>(`/chat/review/${reviewId}/status${cursor}`,{method:"POST",body:{}});
+        if(!active)return;
+        after=data.revision;
+        setReview(current=>{
+          if(current?.id!==reviewId||current.stopping)return current;
+          if(!data.running)return {id:reviewId,stopping:!!current.draftId};
+          const status=data.stage?data.stage+(data.total?" · "+data.done+"/"+data.total:""):current.status;
+          const draftId=data.draft_id||undefined;
+          return {id:reviewId,status,draftId,activity:data.activity,generated:data.generated,committing:data.committing,
+            temporary:draftId?undefined:data.draft_preview,
+            preview:draftId===current.draftId?current.preview:undefined,
+            collapsed:draftId===current.draftId&&current.collapsed};
+        });
+        // The native status request waits for a new event. Keep a single
+        // listener and coalesce token bursts before requesting another view.
+        if(after!==undefined)wake=window.setTimeout(poll,100);
+      }catch(error){
+        if(active&&isUnauthorized(error)){
+          setReview(current=>current?.id===reviewId?undefined:current);
+          showHistoryError(error);
         }
-      }catch { /* The chat response remains authoritative. */ }
+      }
       finally {polling=false}
-    },1500);
-    return ()=>window.clearInterval(timer);
-  },[reviewId,client]);
-  async function stopReview(){
-    if(!reviewId||!client.workspace||review?.stopping)return;
+    };
+    const timer=window.setInterval(poll,500);
+    return ()=>{active=false;window.clearInterval(timer);window.clearTimeout(wake)};
+  },[reviewId,review?.stopping,client,showHistoryError]);
+  const previewId=review?.draftId;
+  useEffect(()=>{
+    if(!reviewId||!previewId||review?.preview)return;
+    let active=true;
+    const show=(preview:ChatReview["preview"])=>{
+      if(active)setReview(current=>current?.id===reviewId&&current.draftId===previewId?{...current,preview}:current);
+    };
+    void client.getOutbox(previewId).then(record=>{
+      show(record.id===previewId&&record.status==="draft"?record:"error");
+    }).catch(error=>{
+      if(active)showHistoryError(error);
+      show("error");
+    });
+    return ()=>{active=false};
+  },[reviewId,previewId,review?.preview,client,showHistoryError]);
+  async function stopReview(redirect=false){
+    if(!reviewId||!client.workspace||review?.stopping||review?.draftId||review?.committing)return;
+    redirectRun.current=redirect?reviewId:undefined;
     setReview({id:reviewId,status:"正在请求停止分析…",stopping:true});
     try{
       const result=await client.workspace<{running:boolean}>(`/chat/review/${reviewId}/cancel`,{method:"POST",body:{}});
@@ -781,6 +831,9 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
     if (log) log.scrollTop = log.scrollHeight;
     setAwayFromEnd(false);
   };
+  useEffect(()=>{
+    if(!awayFromEnd&&(review?.draftId||review?.temporary||review?.activity?.length))jumpToLatest();
+  },[review?.draftId,review?.preview,review?.temporary,review?.activity?.length]);
   useEffect(() => {
     const log = chatLog.current;
     const latest = log?.lastElementChild;
@@ -1060,6 +1113,38 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
     if(view!=="projects"&&view!=="assistant") refer(undefined);
   }
 
+  async function resumeRead(message:ResumeScreeningChatMessage) {
+    if (busy || !client.workspace || !thread || !message.read_resume || !message.run_id ||
+        message !== chatMessages.at(-1) || message.role !== "assistant") return;
+    setBusy(true);
+    setResuming(true);
+    setActionNotice("");
+    try {
+      if (message.read_resume.expires_at * 1000 <= Date.now()) throw new Error("expired");
+      const next=await client.workspace<ChatSnapshot>("/chat",{method:"POST",body:{
+        control:"resume",conversation_id:thread.id,run_id:message.run_id,
+        request_id:newRunId(),revision:message.read_resume.revision,
+      }});
+      if (next.conversation?.id!==thread.id || next.messages.at(-1)?.id!==message.id) throw new Error("changed");
+      setThread(next.conversation);
+      setChatMessages(next.messages);
+    } catch (error) {
+      // A lost response may follow a committed answer. Read back without submitting again.
+      try {
+        const current=await client.getChat();
+        if(current.conversation?.id===thread.id) {
+          setThread(current.conversation);
+          setChatMessages(current.messages);
+          if(current.messages.at(-1)?.id===message.id && current.messages.at(-1)?.content!==message.content) return;
+        }
+      } catch { /* Keep the original answer visible. */ }
+      showActionError(error,setActionNotice,setSessionState,"未能恢复这次查询。请核对当前对话后重新提问。");
+    } finally {
+      setResuming(false);
+      setBusy(false);
+    }
+  }
+
   async function resolvePlan(messageId:string, action:"apply"|"dismiss", index?:number) {
     if(busy || !client.workspace)return;
     setBusy(true);
@@ -1074,7 +1159,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
     event?.preventDefault();
     const message = action==="reply" ? "创建回复草稿" : action==="forward" ? "创建转发草稿" :
       action==="summary" ? "总结所选邮件和可读附件，梳理关键事实、待办与期限。" : chatDraft.trim();
-    if (!message || busy) return;
+    if (!message || busy || (!action && chatDraft.length>2000)) return;
     setBusy(true);
     setPendingMessage(pendingPreview(message));
     if(!action) {
@@ -1102,16 +1187,20 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
       if(context?.mail && (!action || action==="summary")){
         context.mail.request_id=crypto.randomUUID().replaceAll("-","");
       }
-      const runId=client.workspace&&!context?.mail
-        ? Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("")
-        : undefined;
+      const runId=client.workspace&&!context?.mail ? newRunId() : undefined;
       const id=context?.mail?.request_id??runId;
       if(id)setReview({id});
       const response = await client.sendChat({
         message, ...(runId ? {run_id:runId} : {}),
         ...(thread ? {context:{...context,view:workspaceView},conversation_id:thread.id} : context ? {context} : {}),
       });
-      if(response.frontdesk==="cancelled"){
+      if(response.frontdesk==="cancelled"&&!response.outbox){
+        if(id&&redirectRun.current===id){
+          updateDraft(prev=>({...prev,text:prev.text.trim()?message+"\n\n补充要求："+prev.text:message}));
+          setActionNotice("已停止。请核对修改后的要求，再发送。");
+          focusComposer();
+          return;
+        }
         restoreDraft();
         setActionNotice(context?.mail?.request_id?"已停止分析。已完成的批次可在重试时复用。":"已停止本次分析。");
         return;
@@ -1136,7 +1225,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
       }
       const latestOutboxMessage = response.messages[response.messages.length - 1];
       if(response.frontdesk==="followup"&&!response.outbox) { focusComposer(); } else if (response.view==="assistant") {
-        setAssistantTab(response.frontdesk==="learn_style"?1:response.frontdesk==="reminders"?2:response.frontdesk==="references"?3:0);
+        setAssistantTab(["learn_style","memory","memory_result"].includes(response.frontdesk??"")?1:response.frontdesk==="reminders"?2:response.frontdesk==="references"?3:0);
         setWorkspaceView("assistant");
       } else if (response.view==="organize" && response.organize_id) {
         setWorkspaceView("organize");
@@ -1167,6 +1256,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
     } finally {
       setBusy(false);
       setPendingMessage("");
+      redirectRun.current=undefined;
       setReview(undefined);
     }
   };
@@ -1280,10 +1370,10 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
             onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){const rect=e.currentTarget.parentElement!.parentElement!.getBoundingClientRect();resize(Math.max(27,Math.min(55,Math.round((e.clientX-rect.left)*100/rect.width))))}}}
             onDoubleClick={()=>resize(undefined)}
             onKeyDown={e=>{if(["ArrowLeft","ArrowRight"].includes(e.key)){e.preventDefault();resize(Math.max(27,Math.min(55,(width??38)+(e.key==="ArrowRight"?2:-2))))}}}/>
-          {showHistory && thread && client.history ? <ConversationHistory active={thread.id} busy={busy}
+          {showHistory && thread && client.history ? <ConversationHistory active={thread.id} busy={busy} trialAvailable={thread.trial_available}
             search={client.history} manage={manageConversation} close={closeHistory} onError={showHistoryError}/> : <>
           <div className="resume-screening__chat-heading">
-            <div><h2 id="resume-screening-chat-heading">{personal.data&&gateway?.status==="ready"?"Frontdesk":client.projects ? "工作台对话" : "邮件与简历对话"}</h2></div>
+            <div><h2 id="resume-screening-chat-heading">{thread?.native_trial?"Frontdesk 试用":personal.data&&gateway?.status==="ready"?"Frontdesk":client.projects ? "工作台对话" : "邮件与简历对话"}</h2></div>
             {thread&&client.manageChat&&client.history&&
             <ConversationTools thread={thread} view={workspaceView} busy={busy} manage={manageConversation} showHistory={()=>setShowHistory(true)}/>
             }
@@ -1294,6 +1384,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
 
           <div ref={chatLog} className="resume-screening__chat-history" role="log" aria-label={client.projects ? "工作台对话记录" : "邮件与简历对话记录"} aria-live="polite"
             onScroll={e=>{const el=e.currentTarget;setAwayFromEnd(el.scrollHeight-el.scrollTop-el.clientHeight>120);}}>
+            {thread?.native_trial && <div className="thread-restore">试用对话支持查邮件、汇总项目、管理记忆和起草，邮件由你审核后发送。其他操作请用普通新对话。</div>}
             {thread?.hidden ? <div className="thread-restore" title="之前的消息已隐藏，仍会沿用本次对话的上下文">
               {!chatMessages.length&&!chatLoading&&<p>已清屏，仍会沿用本次对话的上下文。</p>}
               <button type="button" disabled={busy} onClick={()=>void manageConversation({action:"reveal"})}>显示之前的 {thread.hidden} 条消息</button>
@@ -1320,6 +1411,10 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
                       sources={message.mail_sources} openSource={openChatSource} busy={busy}/>
                   : <p>{message.content}</p>}
                 <time dateTime={message.created_at}>{formatDate(message.created_at)}</time>
+                {client.workspace && thread && message===chatMessages.at(-1) && message.role==="assistant" &&
+                  message.run_id && message.read_resume && (resuming || message.read_resume.expires_at*1000>Date.now()) &&
+                  <button type="button" className="resume-screening__link-button" disabled={busy}
+                    onClick={()=>void resumeRead(message)}>{resuming?"正在恢复原查询…":"继续查询"}</button>}
                 {message.job_id ? <button type="button" className="resume-screening__link-button" disabled={busy} onClick={() => void selectJob(message.job_id!)}>查看这轮结果</button> : null}
                 {message.organize_id && client.organize && <button type="button" className="resume-screening__link-button"
                   disabled={busy} onClick={()=>{clearFullMessage();setWorkspaceView("organize");setOrganizationId(message.organize_id!);}}>查看这轮整理</button>}
@@ -1349,8 +1444,22 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
             ))}
             {chatLoading&&<article className="resume-screening__chat-message user"><p>{pendingMessage}</p></article>}
             {chatLoading ? <div className="resume-screening__chat-pending" role="status"><span className="resume-screening__spinner" aria-hidden="true" />{review?.status||(focusedMail?"正在核对邮件和附件…":"正在处理请求…")}
-              {reviewId&&<button type="button" className="resume-screening__link-button" disabled={review?.stopping} onClick={()=>void stopReview()}>停止分析</button>}
+              {!!review?.generated&&<span>答复已生成 {review.generated} 字</span>}
+              {review?.draftId&&<button type="button" className="resume-screening__link-button" disabled={!review.preview}
+                aria-expanded={typeof review.preview==="object"&&!review.collapsed}
+                onClick={()=>setReview(current=>current?.preview==="error"?{...current,preview:undefined}:
+                  current&&{...current,collapsed:!current.collapsed})}>
+                {!review.preview?"正在读取草稿…":review.preview==="error"?"重新读取":review.collapsed?"查看草稿":"收起草稿"}
+              </button>}
+              {reviewId&&!review?.draftId&&!review?.committing&&<button type="button" className="resume-screening__link-button" disabled={review?.stopping} onClick={()=>void stopReview()}>停止分析</button>}
+              {!!review?.activity?.length&&<ul className="resume-screening__activity">{review.activity.map((line,i)=><li key={i}>{line}</li>)}</ul>}
             </div> : null}
+            {review?.temporary&&<section aria-label="临时草稿" className="resume-screening__temporary" aria-live="off">
+              <strong>草稿生成中 · 未核验，未保存</strong>
+              <div>{review.temporary}</div>
+            </section>}
+            {review?.preview==="error"&&<p role="alert">暂时无法预览草稿，请重试。</p>}
+            {typeof review?.preview==="object"&&!review.collapsed&&<SavedDraftPreview record={review.preview}/>}
           </div>
 
           {awayFromEnd && <button type="button" className="thread-jump" onClick={jumpToLatest}>↓ 回到最新消息</button>}
@@ -1385,7 +1494,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
                 updateDraft({text,unsent:chatDraft?[...rest,chatDraft]:rest});
                 focusComposer();
               }}>{chatDraft?"切换草稿（保留当前输入）":"恢复上一条草稿"}</button>}
-            <label htmlFor="resume-screening-chat-input">消息<small aria-hidden="true">Ctrl + Enter 发送</small></label>
+            <label htmlFor="resume-screening-chat-input">消息<small aria-hidden="true">{chatLoading?"可先输入补充要求":"Ctrl + Enter 发送"}</small></label>
             <textarea
               ref={composer}
               onKeyDown={e=>{
@@ -1402,11 +1511,14 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
               maxLength={2000}
               readOnly={workspaceBusy&&!chatLoading}
             />
+            {chatDraft.length>2000&&<span role="alert">合并后超出 {chatDraft.length-2000} 字，请精简后发送。</span>}
             <div className="resume-screening__composer-footer">
               <span>{focusedMail?"仅引用当前邮件范围":assistantMode?(personal.data?.temporary?"个人记忆已停用":personal.data?.paused?"已暂停学习":"直接说出变化，随时纠正我的理解"):organizing ? "只读整理，不发送或移动邮件" : projectMode ? `自动跟踪仅更新${hosted ? "工作台" : "本机"}记录` : "草稿仅在你明确发送后寄出"}</span>
-              <button className="resume-screening__button resume-screening__button--primary" type="submit" disabled={!canSend || !chatDraft.trim()} aria-label={chatLoading?"正在处理…":"发送消息"} title="发送消息 · Ctrl + Enter">
+              {reviewId&&!review?.draftId&&!review?.committing&&chatDraft.trim()?<button type="button" className="resume-screening__link-button"
+                disabled={review?.stopping} onClick={()=>void stopReview(true)}>停止并修改方向</button>:
+              <button className="resume-screening__button resume-screening__button--primary" type="submit" disabled={!canSend || !chatDraft.trim()||chatDraft.length>2000} aria-label={chatLoading?"正在处理…":"发送消息"} title="发送消息 · Ctrl + Enter">
                 <PaperPlaneTiltIcon size={22} weight="bold"/>
-              </button>
+              </button>}
             </div>
           </form>
           </>}

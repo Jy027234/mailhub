@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
@@ -34,6 +35,7 @@ class ConversationAction(BaseModel):
     )
     enabled: bool | None = None
     keep_empty: bool = False
+    native_trial: bool = False
 
 
 def _fresh(view: View | None = None) -> dict[str, Any]:
@@ -68,12 +70,22 @@ def describe(state: dict[str, Any]) -> dict[str, Any]:
         "pinned": bool(state.get("pinned")),
         "archived": bool(state.get("archived")),
         "view": state.get("last_view"),
+        **({"native_trial": True} if state.get("native_trial") else {}),
     }
 
 
 class Conversations:
     def __init__(self, store: ScreeningStore):
         self.store = store
+
+    def replace_current(
+        self, key: str, before: dict, after: dict, check: Callable[[], bool]
+    ) -> None:
+        """Claim or finish a read continuation only against its exact encrypted conversation."""
+        if not self.store.set_config_if(
+            key, after, lambda old: old == before and key == self.key() and check()
+        ):
+            raise ConversationError("chat_thread_changed")
 
     def key(self) -> str:
         account = self.store.config("account") or {}
@@ -147,6 +159,7 @@ class Conversations:
         change: dict[str, dict[str, Any] | None] = {}
 
         def replace(next_state: dict[str, Any], *, discard: bool = False) -> None:
+            active.get("native_log", {}).pop("read_resume", None)
             if not discard and (
                 active["messages"]
                 or active.get("title")
@@ -158,6 +171,9 @@ class Conversations:
             change[prefix + next_state["thread_id"]] = None
 
         if action in ("clear", "reveal"):
+            if action == "clear":
+                active.pop("writing_task", None)
+                active.get("native_log", {}).pop("read_resume", None)
             active["hidden_through"] = (
                 active["messages"][-1]["id"]
                 if action == "clear" and active["messages"]
@@ -165,7 +181,14 @@ class Conversations:
             )
             change[key] = active
         elif action == "new":
-            replace(_fresh(command.view or default_view))
+            fresh = _fresh(command.view or default_view)
+            if command.native_trial:
+                from local_host.ai import native_available
+
+                if not native_available():
+                    raise ConversationError("chat_action_invalid")
+                fresh["native_trial"] = True
+            replace(fresh)
         elif action == "view":
             if not command.view:
                 raise ConversationError("chat_action_invalid")

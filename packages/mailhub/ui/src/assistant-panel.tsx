@@ -235,11 +235,20 @@ export function AssistantPanel({
     active.find((m) => m.kind === "focus" && name(m.project))?.project ||
     d.projects[0]?.id ||
     "";
+  function inFilter(m: Memory) {
+    switch (filter) {
+      case "all": return true;
+      case "pending": return conflict(m);
+      case "active": return usable(m);
+      case "confirmed": return m.confirmed && usable(m);
+      case "learned": return !m.confirmed && usable(m);
+      case "inactive": return !usable(m) && !conflict(m);
+      default: return m.kind === filter;
+    }
+  }
   const matches = d.items
-    .filter((m) =>
-      (filter === "all" ||
-            (filter === "pending" ? conflict(m) : filter === "active" ? usable(m) : m.kind === filter)) &&
-          [name(m.project), m.text, m.reason, m.question, kinds[m.kind]]
+    .filter((m) => inFilter(m) &&
+          [name(m.project), m.text, m.origin, m.reason, m.question, kinds[m.kind]]
             .join(" ")
             .toLowerCase()
             .includes(query.trim().toLowerCase()),
@@ -433,7 +442,7 @@ export function AssistantPanel({
       {d.temporary && <p>个人记忆已停用。对话历史仍会保留，助理仍可查看项目数据。</p>}
       {d.paused && !d.temporary && (
         <p>
-          已暂停学习。已有的有效记忆仍可使用。<button onClick={() => run("resume")}>恢复学习</button>
+          已暂停学习。对话仍可参考有效记忆，起草时暂停调用项目关系。<button onClick={() => run("resume")}>恢复学习</button>
         </p>
       )}
       {error ? (
@@ -498,7 +507,7 @@ export function AssistantPanel({
               <input
                 type="search"
                 aria-label="搜索记忆"
-                placeholder="搜索记忆或项目"
+                placeholder="搜索记忆、项目或来源"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -506,6 +515,9 @@ export function AssistantPanel({
                 <option value="all">全部记忆</option>
                 <option value="pending">待核实</option>
                 <option value="active">可用记忆</option>
+                <option value="confirmed">本人确认 · 生效中</option>
+                <option value="learned">自动学习 · 生效或参考</option>
+                <option value="inactive">已停用或失效</option>
                 {Object.entries(kinds).map(([k, v]) => (
                   <option key={k} value={k}>
                     {v}
@@ -562,6 +574,7 @@ export function AssistantPanel({
                 {m.replaces && d.items.some((r) => r.id === m.replaces) &&
                   <p>原记忆 · {d.items.find((r) => r.id === m.replaces)?.text}</p>}
                 <div>{m.text}{roleSettings(m)}</div>
+                <small>{m.origin} · 更新于 {stamp(m.updated)}{m.expires && " · 有效至 " + m.expires}</small>
                 <details>
                   <summary>查看依据{m.history?.length ? "与修改记录" : ""}</summary>
                   {basis(m)}

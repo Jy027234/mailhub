@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from local_host.outbound import folder_list
@@ -28,6 +30,16 @@ _PUBLIC_EXAMPLES = {
     "replace-with-another-32+char-secret",
     "replace-with-a-third-32+char-secret",
 }
+
+
+class ModelDelegate(Protocol):
+    """The hosted backend owns the credentials and the authenticated caller."""
+
+    async def prepare(
+        self, body: dict[str, Any]
+    ) -> tuple[str, dict[str, str], dict[str, Any]]: ...
+
+    def response(self, payload: dict[str, Any]) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,11 +79,16 @@ class HostSettings:
     # host lets the outbox use the small provider map for common NetEase domains.
     smtp_host: str = ""
     smtp_port: int = 465
+    model_delegate: ModelDelegate | None = field(default=None, repr=False)
+    ops_token: str = field(default="", repr=False)
+    ops_verify_key: str = field(default="", repr=False)
 
     @property
     def ai_gateway_enabled(self) -> bool:
         return bool(
-            self.ai_gateway_url and self.ai_gateway_model and self.ai_gateway_api_key
+            self.ai_gateway_url
+            and self.ai_gateway_model
+            and (self.model_delegate is not None or self.ai_gateway_api_key)
         )
 
     @property
@@ -82,6 +99,8 @@ class HostSettings:
     def from_env(cls) -> HostSettings:
         settings = cls(
             service_token=os.getenv("MAILHUB_HOST_SERVICE_TOKEN", ""),
+            ops_token=os.getenv("MAILHUB_OPS_TOKEN", ""),
+            ops_verify_key=os.getenv("MAILHUB_OPS_VERIFY_KEY", ""),
             encryption_secret=os.getenv("HOST_ENCRYPTION_SECRET", ""),
             database_path=Path(os.getenv("HOST_DATABASE_PATH", "./data/local_host.db")),
             mailhub_api_url=os.getenv("HOST_MAILHUB_API_URL", "http://127.0.0.1:8000"),
@@ -112,6 +131,27 @@ class HostSettings:
         )
         settings.validate()
         return settings
+
+    def validate_ops(self) -> None:
+        # This optional integration cannot disable the independent mail host.
+        if (
+            self.ops_token.strip().strip("\"'").strip() in _PUBLIC_EXAMPLES
+            or len(self.ops_token) < 32
+            or not self.ops_token.isascii()
+            or any(not c.isprintable() or c.isspace() for c in self.ops_token)
+            or self.ops_token in {self.service_token, self.encryption_secret}
+        ):
+            raise ValueError("MAILHUB_OPS_TOKEN requires a separate private token")
+        if not re.fullmatch(
+            "[0-9a-f]{64}", self.ops_verify_key
+        ) or self.ops_verify_key in {
+            self.ops_token,
+            self.service_token,
+            self.encryption_secret,
+        }:
+            raise ValueError(
+                "MAILHUB_OPS_VERIFY_KEY requires a separate Ed25519 public key"
+            )
 
     def validate(self) -> None:
         for name, value in (
@@ -150,6 +190,10 @@ class HostSettings:
             raise ValueError(
                 "HOST_GMAIL_ENABLED requires HOST_GMAIL_CLIENT_ID and HOST_GMAIL_CLIENT_SECRET"
             )
+        if self.model_delegate is not None and (
+            self.ai_gateway_api_key or not self.ai_gateway_url
+        ):
+            raise ValueError("delegated gateway requires a URL and no static key")
         if self.ai_gateway_url:
             parsed_ai = urlsplit(self.ai_gateway_url)
             ai_local_http = (
@@ -171,7 +215,7 @@ class HostSettings:
                 )
             if not self.ai_gateway_model or len(self.ai_gateway_model) > 200:
                 raise ValueError("HOST_AI_GATEWAY_MODEL invalid")
-            if not self.ai_gateway_api_key:
+            if self.model_delegate is None and not self.ai_gateway_api_key:
                 raise ValueError("HOST_AI_GATEWAY_API_KEY required with gateway URL")
         if self.vault_addr:
             parsed_vault = urlsplit(self.vault_addr)

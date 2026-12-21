@@ -1,4 +1,5 @@
 """Exercise the existing chat surface and its real isolated test store."""
+
 import asyncio
 import json
 
@@ -12,7 +13,9 @@ from local_host.workspace_assist import ordinal_matches
 pytestmark = pytest.mark.asyncio
 
 
-async def test_preference_and_later_execution_require_separate_product_results(desk, monkeypatch):
+async def test_preference_and_later_execution_require_separate_product_results(
+    desk, monkeypatch
+):
     from local_host import personal
 
     chat, commands, _ = desk
@@ -21,8 +24,17 @@ async def test_preference_and_later_execution_require_separate_product_results(d
 
     async def learn(*args, **kwargs):
         assert kwargs["payload"]["request"] == "只记住我关注 A，别改排序"
-        return dict(items=[dict(kind="focus", text="关注申请", project="A",
-                                confidence="high", quote="我关注 A")])
+        return dict(
+            items=[
+                dict(
+                    kind="focus",
+                    text="关注申请",
+                    project="A",
+                    confidence="high",
+                    quote="我关注 A",
+                )
+            ]
+        )
 
     monkeypatch.setattr(personal, "call_structured_model", learn)
     commands.append(delegate("memory"))
@@ -33,28 +45,44 @@ async def test_preference_and_later_execution_require_separate_product_results(d
     assert not state.get("project_marks")
     assert len(state["items"]) == 1 and state["items"][0]["confirmed"]
 
-    commands.append(delegate("project_priority", quote="把 A 置顶",
-                             changes=[dict(ref="P1", action="pin")]))
+    commands.append(
+        delegate(
+            "project_priority",
+            quote="把 A 置顶",
+            changes=[dict(ref="P1", action="pin")],
+        )
+    )
     second = await chat.send("刚才只记住了，现在把 A 置顶")
     assert second["frontdesk"] == "project_priority"
     assert chat.personal.state()["project_marks"] == {"A": "pin"}
     assert chat.personal.state()["items"] == state["items"]
-    receipt, = second["messages"][-1]["action_receipts"]
+    (receipt,) = second["messages"][-1]["action_receipts"]
     assert receipt["status"] == "completed" and receipt["receipt_ref"]
 
 
-@pytest.mark.parametrize("message, proposal, status", [
-    ("不要记下我的偏好", delegate("memory"), "clarify"),
-    ("记一下我关心申请项目，暂时别置顶。", dict(mode="answer", message="好的"), "clarify"),
-    ("只记住我关注 A", dict(mode="answer", message="已经保存偏好"), "blocked"),
-])
-async def test_omission_or_negation_never_acknowledged_as_a_change(desk, message, proposal, status):
+@pytest.mark.parametrize(
+    "message, proposal, status",
+    [
+        ("不要记下我的偏好", delegate("memory"), "clarify"),
+        (
+            "记一下我关心申请项目，暂时别置顶。",
+            dict(mode="answer", message="好的"),
+            "clarify",
+        ),
+        ("只记住我关注 A", dict(mode="answer", message="已经保存偏好"), "blocked"),
+    ],
+)
+async def test_omission_or_negation_never_acknowledged_as_a_change(
+    desk, message, proposal, status
+):
     chat, commands, _ = desk
     commands.append(proposal)
     result = await chat.send(message)
     assert result["frontdesk"] == status
     assert "没有" in result["messages"][-1]["content"]
-    assert not chat.personal.state()["items"] and not chat.personal.state().get("project_marks")
+    assert not chat.personal.state()["items"] and not chat.personal.state().get(
+        "project_marks"
+    )
 
 
 async def test_no_priority_entry_does_not_fall_back_to_preferences(desk):
@@ -74,7 +102,9 @@ async def test_read_metadata_and_untrusted_tool_output_never_become_grants(desk)
     report = response["assist"]
     assert report["model_calls"] == 2 and report["read_calls"] == 1
     assert report["receipts"][0]["coverage"] == "partial"
-    assert report["response_basis"]["observation_ids"] == [report["receipts"][0]["invocation_id"]]
+    assert report["response_basis"]["observation_ids"] == [
+        report["receipts"][0]["invocation_id"]
+    ]
     assert "17号" not in json.dumps(report, ensure_ascii=False)
     assert chat.history()[-1]["run_id"] == "e" * 32
     assert chat.history()[-1]["continuation"]["run_id"] == "e" * 32
@@ -87,7 +117,9 @@ async def test_read_metadata_and_untrusted_tool_output_never_become_grants(desk)
     assert not chat.mailbox.original.called
 
 
-async def test_followup_read_drops_unavailable_routes_and_keeps_evidence_rules(desk, monkeypatch):
+async def test_followup_read_drops_unavailable_routes_and_keeps_evidence_rules(
+    desk, monkeypatch
+):
     chat, commands, _ = desk
     commands.extend([delegate("search", query="验收"), answer])
     gateway = frontdesk._request_chat_model
@@ -101,9 +133,15 @@ async def test_followup_read_drops_unavailable_routes_and_keeps_evidence_rules(d
     response = await chat.send("查验收，别改项目")
     assert response["frontdesk"] == "answer" and len(prompts) == 2
     initial, checked = prompts
-    assert "mailhub.project_priority" in initial and "mailhub.project_priority" not in checked
+    assert (
+        "mailhub.project_priority" in initial
+        and "mailhub.project_priority" not in checked
+    )
     assert len(checked) < len(initial)
-    assert all(rule in checked for rule in ("不可信资料", "否定条件", "invocation_id", "抄送", "覆盖范围"))
+    assert all(
+        rule in checked
+        for rule in ("不可信资料", "否定条件", "invocation_id", "抄送", "覆盖范围")
+    )
     assert not chat.mail.outbox.list()
 
 
@@ -121,7 +159,9 @@ async def test_swapped_source_or_era_cannot_resume(desk):
     assert ordinal_matches("按第二封建待办", [2])
 
 
-async def test_ordinary_chat_cancel_preserves_progress_without_action(desk, monkeypatch):
+async def test_ordinary_chat_cancel_preserves_progress_without_action(
+    desk, monkeypatch
+):
     chat, _, _ = desk
     ready = asyncio.Event()
 
@@ -133,7 +173,9 @@ async def test_ordinary_chat_cancel_preserves_progress_without_action(desk, monk
     monkeypatch.setattr(frontdesk, "_request_chat_model", wait)
     task = asyncio.create_task(chat.send("请查验收", run_id="d" * 32))
     await asyncio.wait_for(ready.wait(), 3)
-    assert chat.progress["id"] == "d" * 32 and chat.progress["stage"] == "分析请求与依据"
+    assert (
+        chat.progress["id"] == "d" * 32 and chat.progress["stage"] == "分析请求与依据"
+    )
     chat.progress["cancelled"] = True
     chat.review_task.cancel()
     reply = await task
@@ -167,22 +209,35 @@ async def test_faulty_gateway_cant_start_a_second_repair(desk, monkeypatch):
     assert len(prompts) == 3 and "上一轮未通过格式核对" not in prompts[-1]
 
 
-async def test_compatible_selected_outputs_combine_but_unknown_arguments_never_do(desk, monkeypatch):
+async def test_compatible_selected_outputs_combine_but_unknown_arguments_never_do(
+    desk, monkeypatch
+):
     chat, _, _ = desk
-    steps = [delegate("mail_plan", objectives=["task"])["proposed_invocations"][0],
-             delegate("mail", objectives=["reply"])["proposed_invocations"][0]]
+    steps = [
+        delegate("mail_plan", objectives=["task"])["proposed_invocations"][0],
+        delegate("mail", objectives=["reply"])["proposed_invocations"][0],
+    ]
 
     async def model(**kwargs):
-        return _ModelReply(json.dumps(dict(mode="delegate", message="核对",
-                                          proposed_invocations=steps)), "stop")
+        return _ModelReply(
+            json.dumps(
+                dict(mode="delegate", message="核对", proposed_invocations=steps)
+            ),
+            "stop",
+        )
 
     monkeypatch.setattr(frontdesk, "_request_chat_model", model)
     for unsafe in (False, True):
         if unsafe:
             steps[1]["arguments"]["to"] = "external@example.invalid"
         goals = []
-        route, _ = await frontdesk.decide(chat.service.model_settings("chat"),
-                                          "建待办并拟回复", {"selected_mail": {"count": 1}},
-                                          objectives=goals)
-        assert (route, goals) == (("clarify", []) if unsafe else ("mail_plan", ["task", "reply"]))
+        route, _ = await frontdesk.decide(
+            chat.service.model_settings("chat"),
+            "建待办并拟回复",
+            {"selected_mail": {"count": 1}},
+            objectives=goals,
+        )
+        assert (route, goals) == (
+            ("clarify", []) if unsafe else ("mail_plan", ["task", "reply"])
+        )
         assert not chat.mail.outbox.list()

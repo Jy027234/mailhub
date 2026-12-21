@@ -285,7 +285,8 @@ def response_metrics(port: WorkspaceReads, person: str, projects: list[str]) -> 
     results = []
     for term, label in labels.items():
         match = re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", re.I)
-        strict, direct = [], []
+        strict: list[_Mail] = []
+        direct: list[_Mail] = []
         sent = cc_only = mention_only = missing = 0
         for m in messages:
             if not match.search(m.subject + " " + m.body):

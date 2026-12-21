@@ -1,4 +1,6 @@
+import asyncio
 import time
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -6,7 +8,7 @@ from fastapi import HTTPException
 from zhiziagent_core_sdk import PlatformPrincipal
 
 from browser_auth import BrowserSessions, Session
-from runtimes import Workspaces
+from runtimes import Runtime, Workspaces
 from server import build_app
 
 ORIGIN = "https://mail.example.test"
@@ -163,3 +165,38 @@ async def test_grant_is_explicit_revocable_and_core_checked_on_restart(boundary)
         assert not new.running
     finally:
         await new.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_finishes_workspace_already_closing_on_logout(boundary):
+    auth, pool, app = boundary
+    auth.core.aclose = AsyncMock()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    completed = []
+
+    class Context:
+        async def __aexit__(self, *_):
+            closing.set()
+            await release.wait()
+            completed.append("closed")
+
+    # The poller removes a logged-out workspace before awaiting its context exit.
+    pool.running["aa", "logged-out"] = Runtime(object(), Context())
+    async with asyncio.timeout(3):
+        async with app.router.lifespan_context(app):
+            await closing.wait()
+            asyncio.get_running_loop().call_soon(release.set)
+    assert completed == ["closed"]
+    assert not pool.running
+    auth.core.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_wakes_idle_workspace_poller(boundary):
+    auth, pool, app = boundary
+    auth.core.aclose = AsyncMock()
+    async with asyncio.timeout(3):
+        async with app.router.lifespan_context(app):
+            await asyncio.sleep(0)
+    auth.core.aclose.assert_awaited_once()

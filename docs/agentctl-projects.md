@@ -1,5 +1,7 @@
 # 用 Agentctl 查询 MailHub 项目
 
+本机宿主现锁定 [0.3.0b10](../local-host/agentctl.lock.json)。[OPS 项目交接](ops-project-handoff.md)使用独立的服务鉴权，下面的 Agentctl 查询清单不授予转单或起草权限。
+
 本次适配按本机 Agentctl Core 0.3.0b6 验证。项目清单位于 [deployment/agentctl.capabilities.yaml](../deployment/agentctl.capabilities.yaml)，使用 `agentctl.product_capabilities.v1`。随清单部署同目录的 [Python 处理器](../deployment/mailhub_agentctl_handlers.py)。已存在的邮件处理函数仍可供原有绑定调用，新清单只注册下表两项。
 
 | 能力 | 参数 | 返回内容 |

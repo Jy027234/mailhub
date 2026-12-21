@@ -1592,6 +1592,7 @@
 }
 
 .resume-screening__chat-pending {
+  flex-wrap: wrap;
   color: var(--rs-muted);
   align-self: flex-start;
   align-items: center;
@@ -1605,6 +1606,34 @@
   width: 15px;
   height: 15px;
   margin: 0;
+}
+
+.resume-screening__activity {
+  flex-basis: 100%;
+  margin: 0;
+  padding-inline-start: 20px;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
+.resume-screening__temporary {
+  padding-inline-start: 14px;
+  border-inline-start: 2px solid var(--rs-muted);
+  color: var(--rs-muted);
+  font-size: 14px;
+}
+
+.resume-screening__temporary > div {
+  color: var(--rs-ink);
+  margin-top: 6px;
+  font-size: 17px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.resume-screening__composer-footer .resume-screening__link-button {
+  flex-shrink: 0;
 }
 
 .resume-screening__chat-setup-hint {

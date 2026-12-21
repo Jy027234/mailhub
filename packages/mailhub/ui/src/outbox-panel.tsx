@@ -482,6 +482,14 @@ function RecipientSummary({ record }: { record: OutboxRecord }) {
   );
 }
 
+export function SavedDraftPreview({ record }: { record: OutboxRecord }) {
+  return <section aria-label="草稿预览">
+    <RecipientSummary record={record} />
+    {!!record.attachments?.length && <FileListView files={record.attachments} />}
+    <pre className="outbox-panel__body">{record.body_text || "（正文为空）"}</pre>
+  </section>;
+}
+
 function OriginalPreview({ id, request, onUnauthorized }: { id: string; request: WorkspaceRequest; onUnauthorized: () => void }) {
   const [open, setOpen] = useState(false);
   const [message, setMessage] = useState<ResumeScreeningFullMessage | null>(null);

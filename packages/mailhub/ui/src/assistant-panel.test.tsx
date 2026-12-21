@@ -100,6 +100,24 @@ it("shows a usable summary, opens its source and lets the user correct it", () =
   expect(change).toHaveBeenCalledWith("save", expect.objectContaining({ id: "1", text: "小王对接销售" }));
 });
 
+it("separates confirmed, learned and inactive records and searches by origin", () => {
+  panel([learned,
+    {...learned, id:"2", text:"按月汇报", availability:"已确认", confirmed:true, origin:"本人说明"},
+    {...learned, id:"3", text:"旧要求", availability:"已停用", confirmed:true},
+  ]);
+  fireEvent.click(screen.getByText("管理记忆"));
+  const select=screen.getByLabelText("筛选记忆");
+  for (const [value,label] of [["confirmed","按月汇报"],["learned",learned.text],["inactive","旧要求"]]) {
+    fireEvent.change(select,{target:{value}});
+    expect(screen.getByText(label)).toBeTruthy();
+    expect(screen.getAllByText("查看依据")).toHaveLength(1);
+  }
+  fireEvent.change(select,{target:{value:"all"}});
+  fireEvent.change(screen.getByLabelText("搜索记忆"),{target:{value:"本人说明"}});
+  expect(screen.getByText("按月汇报")).toBeTruthy();
+  expect(screen.queryByText(learned.text)).toBeNull();
+});
+
 it("limits conflict review to items needing verification and respects manual settings", () => {
   const { change } = panel([
     learned,

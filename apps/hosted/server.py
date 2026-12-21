@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -45,7 +45,11 @@ def create_app():
     )
     browser = BrowserSessions(core, frozenset(conf["tenants"]), origin)
     os.environ["MAILHUB_PARSECORE_SOCKET"] = "/run/parser/worker.sock"
-    os.environ["MAILHUB_FAST_JSON_ENDPOINT"] = conf["model"]["base_url"]
+    if conf["model"].get("mode") == "agentctl":
+        if not all(url.startswith("https://") for url in (conf["core"], conf["model"]["base_url"])):
+            raise ValueError("delegated services require HTTPS")
+    else:
+        os.environ["MAILHUB_FAST_JSON_ENDPOINT"] = conf["model"]["base_url"]
     workspaces = Workspaces(
         browser, Path(conf["data"]), bytes.fromhex(conf["key"]), conf["model"], conf["tenants"]
     )
@@ -74,15 +78,22 @@ def build_app(browser, workspaces, web):
 
     @asynccontextmanager
     async def lifespan(app):
-        task = asyncio.create_task(workspaces.run())
+        stopping = asyncio.Event()
+        task = asyncio.create_task(workspaces.run(stopping))
         try:
             yield
         finally:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
+            # A workspace removed by the poller may still be draining its outbox.
+            # Let its context exit finish before closing the remaining workspaces.
+            stopping.set()
+            workspaces.wake.set()
+            try:
                 await task
-            await workspaces.close()
-            await browser.core.aclose()
+            finally:
+                try:
+                    await workspaces.close()
+                finally:
+                    await browser.core.aclose()
 
     app = FastAPI(
         lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False
@@ -183,6 +194,12 @@ def build_app(browser, workspaces, web):
             raise HTTPException(404, "not_found")
         owner = await principal(request)
         path = "/api/workspace/" + suffix
+        if workspaces.model.get("mode") == "agentctl" and suffix.split("/")[0] == "gateway":
+            if (request.method, suffix) not in {
+                ("GET", "gateway/profiles"),
+                ("POST", "gateway/check"),
+            }:
+                raise HTTPException(403, "model_gateway_managed")
         body = bytearray()
         async for chunk in request.stream():
             if len(body) + len(chunk) > MAX_DRAFT_REQUEST_BYTES:

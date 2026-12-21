@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from local_host.auth import make_service_auth
 from local_host.project_inbox import ProjectInbox
+from local_host.project_handoff import ChangeID, EditReply, edit_reply, local_replies
 from local_host.project_store import ProjectError
 from local_host.resume_screening import TENANT, ScreeningError
 from local_host.screening_mail import _load_raw, present_message
@@ -140,6 +141,10 @@ def project_routes(inbox: ProjectInbox) -> APIRouter:
         request: Request, code: str | None = None, period: Period = "week"
     ) -> dict[str, Any]:
         result = inbox.dashboard(code, period)
+        if result.get("selected"):
+            result["reply_drafts"] = local_replies(
+                inbox, result["account"]["scope"], result["selected"]
+            )
         data = {**result, **inbox.tracker.dashboard()}
         personal = getattr(request.app.state, "personal", None)
         if (
@@ -232,6 +237,13 @@ def project_routes(inbox: ProjectInbox) -> APIRouter:
     async def stop() -> dict[str, bool]:
         await inbox.stop()
         return {"running": inbox.active()}
+
+    @router.post("/{code}/reply-drafts/{change_id}")
+    async def update_reply(
+        code: str, change_id: ChangeID, body: EditReply
+    ) -> dict[str, bool]:
+        edit_reply(inbox, code, change_id, body)
+        return {"saved": True}
 
     @router.post("/{code}/claim", status_code=202)
     async def claim(code: str, body: Claim) -> dict[str, bool]:

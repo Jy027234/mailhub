@@ -1055,6 +1055,7 @@ async def test_connection_impact_preview_is_projection_only_and_scope_bound() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("advancing_queue_clock")
 async def test_sync_deduplicates_provider_identity_and_commits_cursor() -> None:
     repository = InMemoryMailRepository()
     connector = SandboxConnector()

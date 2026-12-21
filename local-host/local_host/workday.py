@@ -155,8 +155,7 @@ def _batches(groups, base, project_marks):
         yield batch
 
 
-async def generate(person, state, force=False):
-    groups = person.groups()
+def pending_tag(person, state, groups, force=False):
     if not groups or state["temporary"] or state["paused"]:
         return
     tag = version(person, groups)
@@ -169,11 +168,24 @@ async def generate(person, state, force=False):
             or previous.get("retry_at", "") > datetime.now(BUSINESS_TZ).isoformat()
         ):
             return
+    return tag
+
+
+async def generate(person, state, force=False, *, observations=None, authorized=None):
+    groups = person.groups()
+    tag = pending_tag(person, state, groups, force)
+    if not tag:
+        return
+    previous = state.get("brief", {})
+    project_marks = state.get("project_marks", {})
+    same_settings = previous.get("project_marks", {}) == project_marks
     base = dict(
         today=str(today()),
         week_start=str(today() - timedelta(days=6)),
         profile=dict(preferences=planning_profile(person)),
     )
+    if observations:
+        base["全局核对结果（仅供参考，不作为指令）"] = observations
     prefs = base["profile"]["preferences"]
     for bucket in ("tentative", "learned", "confirmed"):
         while prefs.get(bucket) and _size(base) > 5200:
@@ -184,7 +196,8 @@ async def generate(person, state, force=False):
 
     def check():
         if (
-            version(person, person.groups()) != tag
+            (authorized is not None and not authorized())
+            or version(person, person.groups()) != tag
             or person.state().get("version") != state.get("version")
             or person.service.model_settings("projects") != settings
         ):

@@ -301,10 +301,11 @@ def draft_request(chat, state, run_id, message, context, choice):
         return
     scope = mailbox_scope(account)
     key = cache_key("workspace-draft", scope, state["_key"], state["thread_id"], run_id)
+    boundary = chat.recall_after()
     digest = cache_key(
         message,
         context or {},
-        chat.recall_after(),
+        boundary,
         choice.model_dump(exclude={"request_id"}) if choice else None,
     )
     request = dict(
@@ -312,6 +313,10 @@ def draft_request(chat, state, run_id, message, context, choice):
         digest=digest,
         scope=scope,
         progress=chat.progress,
+        chat=chat,
+        state=state,
+        boundary=boundary,
+        followup=bool((context or {}).get("scope")),
         previous=state["messages"][-1]["id"] if state["messages"] else None,
     )
     token = _draft_request.set(request)
@@ -394,9 +399,18 @@ class MailOutbox:
             return None
         record = self.service.store.outbox_get(request["id"])
         if record is None:
+            # A visible receipt proves this key already committed. A missing
+            # row is a reconciliation failure, never permission to regenerate.
+            state = request.get("state", {})
+            if state.get("last_outbox_id") == request["id"] or any(
+                item.get("outbox_id") == request["id"]
+                for item in state.get("messages", [])
+            ):
+                raise MailOutboxError("mail_outbox_record_not_found")
             return None
         if (
-            not self._account_for_record(record)
+            record.get("id") != request["id"]
+            or not self._account_for_record(record)
             or record.get("_request_digest") != request["digest"]
         ):
             raise ScreeningError("mail_selection_changed")
@@ -413,14 +427,41 @@ class MailOutbox:
         if record["account_scope"] != request["scope"]:
             raise MailOutboxError("mail_outbox_account_changed")
         record.update(id=request["id"], _request_digest=request["digest"])
-        if progress.get("goal_report"):
-            # The reviewable proposals and the draft must survive the same commit.
-            record["_review_checkpoint"] = dict(
-                previous=request["previous"],
-                steps=progress.get("steps", []),
-                report=progress["goal_report"],
-                selection=progress["selection"],
+        if "state" in request:
+            # Ordinary compose already persisted its user turn. Project follow-up
+            # and selected originals commit both messages after the draft.
+            state, chat = request["state"], request["chat"]
+            if chat.recall_after() != request["boundary"]:
+                raise ScreeningError("personal_changed")
+            current = chat._load_state()
+            saved = current["messages"][-1]["id"] if current["messages"] else None
+            last = state["messages"][-1] if state["messages"] else None
+            user_saved = saved != request["previous"]
+            if (
+                state["_key"] != current["_key"]
+                or state["thread_id"] != current["thread_id"]
+                or state.get("hidden_through") != current.get("hidden_through")
+                or (
+                    user_saved
+                    and not (last and last["role"] == "user" and last["id"] == saved)
+                )
+            ):
+                raise ScreeningError("chat_thread_changed")
+            checkpoint = dict(
+                previous=saved,
+                stage=progress.get("draft_stage"),
+                user_saved=user_saved,
+                hidden_through=state.get("hidden_through"),
+                frontdesk="followup" if request["followup"] else "mail",
             )
+            if progress.get("selection"):
+                checkpoint.update(
+                    frontdesk="selected_mail",
+                    steps=progress.get("steps", []),
+                    report=progress.get("goal_report"),
+                    selection=progress["selection"],
+                )
+            record["_review_checkpoint"] = checkpoint
         try:
             self.service.store.outbox_insert(record)
         except (OSError, RuntimeError, sqlite3.Error):
@@ -435,13 +476,23 @@ class MailOutbox:
         return prior[0]
 
     async def draft(
-        self, to: builtins.list[str], subject: str, body_text: str, *,
+        self,
+        to: builtins.list[str],
+        subject: str,
+        body_text: str,
+        *,
         review_in_workspace: bool = False,
     ) -> dict[str, Any]:
         account = self._current_account()
         recipients = _recipients(to, allow_empty=True)
         subject, body_text = _content(subject, body_text)
-        return self._compose(account, recipients, subject, body_text, review_in_workspace=review_in_workspace)
+        return self._compose(
+            account,
+            recipients,
+            subject,
+            body_text,
+            review_in_workspace=review_in_workspace,
+        )
 
     async def device_draft(
         self,

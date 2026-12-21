@@ -31,6 +31,7 @@ from local_host.mail_outbox import MAX_DRAFT_REQUEST_BYTES, MailOutbox
 from local_host.project_inbox import ProjectInbox
 from local_host.project_store import ProjectError
 from local_host.project_routes import platform_projects
+from local_host.project_handoff import handoff_routes
 
 
 def _is_draft_update(scope: Scope) -> bool:
@@ -106,6 +107,8 @@ def create_host_app(
     )
     host_app.include_router(build_routes(settings, stores, broker))
     host_app.include_router(platform_projects(projects))
+    if settings.ops_token or settings.ops_verify_key:
+        host_app.include_router(handoff_routes(projects))
     host_app.state.project_inbox = projects
     host_app.state.personal = personal
     workspace = build_screening_routes(

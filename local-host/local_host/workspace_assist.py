@@ -9,14 +9,15 @@ from time import time
 from agentctl.sdk.assist_plan import bind_continuation, current_continuation
 
 from agentctl.embed.assist import ReadObservation
-from local_host.frontdesk_reads import WorkspaceReads
+from local_host.frontdesk_reads import WorkspaceReads, _contains
+from local_host.mail_index import query_terms
 from local_host.resume_screening import ScreeningError
 from local_host.selected_mail import MailSelection
 
 READ_TOOLS = {
-    "search": "查本账号邮件主题、发收抄联系人、正文及附件。query 用空格分隔必须同时匹配的词，可跨字段。offset 用返回的 next_offset 继续。",
+    "search": "查邮件总数、最新往来和原件。query 的词用空格分隔，可跨主题、联系人、正文、附件同时匹配。matched 为本地命中总数，按时间倒序，offset 用 next_offset 翻页。",
     "project": "查本账号项目、未完成数、状态和证据。query 空串看总览，具体项目关键词看任务和来源，offset 翻页。",
-    "response": "核对某人在项目邮件中的响应时长、主送、抄送与直接回信样本。person 填联系人显示名，projects 填 1 至 4 个短项目关键词的数组。",
+    "response": "分析直接回信耗时、主送与抄送样本。样本不覆盖全部往来，邮件数量与最新原件用 search。person 填联系人显示名，projects 填 1 至 4 个短项目关键词的数组。",
     "outbox": "核对本机草稿及发送记录的真实状态，query 为主题片段，空串查看最近记录。",
 }
 PLAN_KINDS = ("progress", "task", "event", "reminder", "reply", "forward")
@@ -41,6 +42,7 @@ _PROJECTS = """
 总览的 total_projects、open_tasks 是全局数据；单个项目用行内 open_tasks，不能拿本页任务数或 matched 代替。pending_digest 是未完成要点，必要时按 next_offset 查原件及详细任务。估算日期必须标明，不能擅判逾期；没有回执只能说尚未核实，不能断定没签、没回或没做。区分事实、推断、待核实和建议，不编造责任人。仅引用明确支持该句的原件，不能给无编号的统计附上无关来源。
 """
 _SEARCH = """
+统计某人与多个项目的往来时，按项目分别用“人名 项目词”检索。每组用 matched 报告索引命中数，最新原件引用该组首页首封。若还需分析回复时长，再用响应样本核对。
 多个检索可以重叠。不得从首屏条目或单组命中数推算交集及去重数；仅可用 overlap_previous（与上一不同条件交集）和 cross_search_union（本轮全部邮件查询的并集），没有统计就不报。严禁把正文提及、抄送或同日邮件当作个人回复证据。
 """
 _RESPONSE = """
@@ -51,7 +53,12 @@ _RESPONSE = """
 
 def analysis_guide(observed):
     return _GENERAL + "".join(
-        guide for name, guide in (("project", _PROJECTS), ("search", _SEARCH), ("response", _RESPONSE))
+        guide
+        for name, guide in (
+            ("project", _PROJECTS),
+            ("search", _SEARCH),
+            ("response", _RESPONSE),
+        )
         if name in observed
     )
 
@@ -66,9 +73,11 @@ def _project_term(label: str, question: str, names: list[str]) -> str:
     matches = [name for name in names if label.casefold() in name.casefold()]
     title = matches[0] if len(matches) == 1 else label
     tokens = re.findall(r"(?<![a-z0-9])[a-z][a-z0-9]+(?![a-z0-9])", title, re.I)
-    exact = [t for t in tokens if re.search(
-        r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", question, re.I
-    )]
+    exact = [
+        t
+        for t in tokens
+        if re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", question, re.I)
+    ]
     return exact[0] if len(exact) == 1 else label
 
 
@@ -87,9 +96,19 @@ def read_catalog():
             required_scopes=["workspace.read"],
             data_sensitivity="D2",
             availability={"status": "verified"},
-            compact_input_summary={"person": "string", "projects": "string[]"} if name == "response" else {
+            compact_input_summary={"person": "string", "projects": "string[]"}
+            if name == "response"
+            else {
                 "query": "string",
-                **({"offset": "integer"} if name in ("search", "project") else {}),
+                **(
+                    {
+                        "offset": "integer",
+                        "draft_intent": "new 或 continue，仅先查再起草时填",
+                        "request_quote": "本轮用户要求交付邮件的原话",
+                    }
+                    if name in ("search", "project")
+                    else {}
+                ),
                 **({"objectives": "string[]"} if name == "search" else {}),
             },
         )
@@ -103,9 +122,12 @@ def source_binding(chat, request, reply, session, *, save=False):
     if session["temporary"] or not (request and reply.get("run_id")):
         return None
     fields = dict(
-        run_id=reply["run_id"], actor=chat.personal.key(), scope=chat.conversations.key(),
+        run_id=reply["run_id"],
+        actor=chat.personal.key(),
+        scope=chat.conversations.key(),
         version=str(session["version"]) + ":" + session.get("recall_after", ""),
-        question=request["content"], pending=[reply["content"]],
+        question=request["content"],
+        pending=[reply["content"]],
         sources=[f"{s['origin']}:{s['number']}:{s['id']}" for s in links],
     )
     if save:
@@ -114,7 +136,17 @@ def source_binding(chat, request, reply, session, *, save=False):
 
 
 def ordinal_matches(text, numbers):
-    ordinals = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8}
+    ordinals = {
+        "一": 1,
+        "二": 2,
+        "两": 2,
+        "三": 3,
+        "四": 4,
+        "五": 5,
+        "六": 6,
+        "七": 7,
+        "八": 8,
+    }
     refs = re.findall(r"第\s*([一二两三四五六七八]|\d+)\s*封", text)
     if not refs:
         return True
@@ -124,6 +156,21 @@ def ordinal_matches(text, numbers):
 class ReadSession:
     def __init__(self, chat, state, session, previous, *, read_only=False):
         self.chat = chat
+        self.state = state
+        self.boundary = session.get("recall_after", "")
+        self.writing = False
+        self.letter_mode = None
+        self.recipient = None
+        self.pending = []
+        self.prior_task = None
+        self.before_save = None
+        self.write_attempted = False
+        self.draft_response = None
+        self.draft_evidence = []
+        self.reuse_evidence = False
+        self.native_request = None
+        self.project_reads = []
+        self.draft_version = None
         self.version = session["version"]
         self.thread = state["_key"]
         self.account = chat.service.store.config("account")
@@ -136,6 +183,8 @@ class ReadSession:
         self.continue_draft = False
         self.draft_project = ""
         self.question = ""
+        self.user_request = ""
+        self.clarified_request = None
         self.project_names: list[str] = []
         self.selection: MailSelection | None = None
         self.goals: list[str] = []
@@ -143,20 +192,118 @@ class ReadSession:
         self.observed: set[str] = set()
 
     def check(self):
+        current = self.chat.conversations.current()
         if (
             self.chat.service.store.config("account") != self.account
             or self.chat.service.model_settings("chat") != self.settings
             or self.chat.conversations.key() != self.thread
+            or current["thread_id"] != self.state["thread_id"]
+            or current.get("hidden_through") != self.state.get("hidden_through")
             or self.chat.personal.state()["version"] != self.version
         ):
             raise ScreeningError("mail_selection_changed")
 
+    def select_draft_project(self, context, ref):
+        self.draft_project = next(
+            (
+                row["name"]
+                for row in context.get("projects", [])
+                if row.get("draft_ref") and row["draft_ref"] == ref
+            ),
+            "",
+        )
+
+    def _draft_pages(self):
+        """Only an unfiltered project detail can replace the canonical query."""
+        pages = {}
+        name = self.draft_project
+        if not self.project_reads or self.project_names.count(name) != 1:
+            return name, {}
+        for item in self.project_reads:
+            args = item["arguments"]
+            query = args["query"].strip().casefold()
+            terms = query_terms(query)
+            if not query or not all(_contains(name.casefold(), term) for term in terms):
+                continue
+            page = item["output"]
+            if any(
+                row["name"] == name and "matched_tasks" in row
+                for row in page["results"]
+            ):
+                pages.setdefault(query, {})[args.get("offset", 0)] = page
+        return max(
+            ((q, group) for q, group in pages.items() if 0 in group),
+            key=lambda pair: len(pair[1]),
+            default=(name, {}),
+        )
+
+    async def _draft_page(self, pages, query, offset):
+        self.check()
+        if offset in pages:
+            return pages[offset]
+        page = await asyncio.to_thread(self.port.read, "project", query, offset=offset)
+        self.check()
+        return page
+
     async def project_for_draft(self):
         """Only pass the selected project's public evidence to the writer."""
-        self.check()
-        page = await asyncio.to_thread(self.port.read, "project", self.draft_project)
-        self.check()
-        return next((r for r in page["results"] if r["name"] == self.draft_project), None)
+        if self.reuse_evidence:
+            self.draft_version = self.port.project_version()
+            self.port.draft_project = self.draft_project
+        query, pages = self._draft_pages()
+        page = await self._draft_page(pages, query, 0)
+        record = next(
+            (r for r in page["results"] if r["name"] == self.draft_project), None
+        )
+        if not record:
+            return None
+        if self.reuse_evidence:
+            self.draft_evidence = [
+                e for e in self.draft_evidence if e.get("name") != record["name"]
+            ]
+            record = dict(
+                record, tasks=list(record["tasks"]), evidence=list(record["evidence"])
+            )
+        # Large projects span multiple safe read pages. Include later evidence
+        # without letting a similarly named project's records enter the letter.
+        for _ in range(page.get("matched", 1) if self.reuse_evidence else 2):
+            if (
+                not page.get("has_more")
+                or not page.get("next_offset")
+                or (
+                    len(record.get("tasks", [])) >= record.get("matched_tasks", 0)
+                    and len(record.get("evidence", [])) >= record.get("source_count", 0)
+                )
+            ):
+                break
+            offset = page["next_offset"]
+            page = await self._draft_page(pages, query, offset)
+            for row in page["results"]:
+                if row["name"] == self.draft_project:
+                    for field in ("tasks", "evidence"):
+                        record[field].extend(row[field])
+            if page.get("next_offset") == offset:
+                break
+        # The writer receives the underlying task rows. Do not crowd out the
+        # end of the list with a second, abbreviated copy of the same work.
+        if (
+            self.reuse_evidence
+            and record.get("filtered") is False
+            and len(record["tasks"]) == record["matched_tasks"]
+        ):
+            if (
+                sum(not task["done"] for task in record["tasks"])
+                == record["open_tasks"]
+            ):
+                record.pop("pending_digest", None)
+                record.pop("pending_truncated", None)
+            record["tasks"] = [
+                {k: v for k, v in task.items() if k not in ("due", "estimated")}
+                if not task.get("due") and not task.get("estimated")
+                else task
+                for task in record["tasks"]
+            ]
+        return record
 
     async def invoke(self, invocation):
         self.check()
@@ -169,17 +316,23 @@ class ReadSession:
         valid_keys = {"query", "objectives"} if name == "search" else {"query"}
         if name in ("search", "project"):
             valid_keys.add("offset")
+            valid_keys.update({"draft_intent", "request_quote"})
         offset = args.get("offset", 0)
         if (
             not isinstance(query, str)
             or len(query) > 100
             or (name == "search" and not query.strip())
-            or type(offset) is not int or not 0 <= offset <= 2000
+            or type(offset) is not int
+            or not 0 <= offset <= 2000
             or set(args) - valid_keys
         ):
             return ReadObservation(
                 "invalid",
-                {"argument_errors": ["query 最多 100 字，搜索邮件时必填；翻页 offset 需使用上次的 next_offset"]},
+                {
+                    "argument_errors": [
+                        "query 最多 100 字，搜索邮件时必填；翻页 offset 需使用上次的 next_offset"
+                    ]
+                },
                 "invalid_arguments",
             )
         # Goals must predate any potentially hostile search observations.
@@ -190,16 +343,54 @@ class ReadSession:
             and isinstance(args.get("objectives"), list)
         ):
             self.goals = [kind for kind in PLAN_KINDS if kind in args["objectives"]]
+        if not self.calls and not self.read_only and not self.goals:
+            from local_host.writing_task import intent
+
+            self.letter_mode = self.letter_mode or intent(args, self.user_request)
         self.calls += 1
         try:
             output = await asyncio.to_thread(
-                self.port.read, name, query.strip(), **({"offset": offset} if offset else {})
+                self.port.read,
+                name,
+                query.strip(),
+                **({"offset": offset} if offset else {}),
             )
         except (LookupError, OSError, ValueError):
             return ReadObservation("failed", error_code="local_read_failed")
         self.check()
-        return ReadObservation("succeeded", output, data_sensitivity="D2",
-                               coverage="partial" if output.get("results") else "no_match")
+        if self.writing or self.letter_mode:
+            for row in output.get("results", [])[:5]:
+                if name == "search":
+                    extract = {
+                        k: row[k]
+                        for k in (
+                            "date",
+                            "direction",
+                            "subject",
+                            "body_excerpt",
+                            "snippet",
+                            "attachment",
+                        )
+                        if k in row
+                    }
+                else:
+                    extract = {
+                        k: row[k]
+                        for k in ("name", "status", "summary", "latest")
+                        if k in row
+                    }
+                if (
+                    extract
+                    and extract not in self.draft_evidence
+                    and len(self.draft_evidence) < 8
+                ):
+                    self.draft_evidence.append(extract)
+        return ReadObservation(
+            "succeeded",
+            output,
+            data_sensitivity="D2",
+            coverage="partial" if output.get("results") else "no_match",
+        )
 
     async def _response(self, args):
         from local_host.response_metrics import response_metrics
@@ -208,22 +399,40 @@ class ReadSession:
         projects = args.get("projects")
         if (
             set(args) != {"person", "projects"}
-            or not isinstance(person, str) or not 1 <= len(person.strip()) <= 64
-            or not isinstance(projects, list) or not 1 <= len(projects) <= 4
-            or not all(isinstance(p, str) and 1 <= len(p.strip()) <= 64 for p in projects)
+            or not isinstance(person, str)
+            or not 1 <= len(person.strip()) <= 64
+            or not isinstance(projects, list)
+            or not 1 <= len(projects) <= 4
+            or not all(
+                isinstance(p, str) and 1 <= len(p.strip()) <= 64 for p in projects
+            )
         ):
             return ReadObservation(
-                "invalid", {"argument_errors": ["person 填姓名，projects 填 1 至 4 个项目关键词数组"]},
+                "invalid",
+                {
+                    "argument_errors": [
+                        "person 填姓名，projects 填 1 至 4 个项目关键词数组"
+                    ]
+                },
                 "invalid_arguments",
             )
         self.calls += 1
         try:
-            terms = list(dict.fromkeys(_project_term(p, self.question, self.project_names) for p in projects))
-            result = await asyncio.to_thread(response_metrics, self.port, person.strip(), terms)
+            terms = list(
+                dict.fromkeys(
+                    _project_term(p, self.question, self.project_names)
+                    for p in projects
+                )
+            )
+            result = await asyncio.to_thread(
+                response_metrics, self.port, person.strip(), terms
+            )
         except (LookupError, OSError, ValueError):
             return ReadObservation("failed", error_code="local_read_failed")
         self.check()
-        return ReadObservation("succeeded", result, data_sensitivity="D2", coverage="partial")
+        return ReadObservation(
+            "succeeded", result, data_sensitivity="D2", coverage="partial"
+        )
 
     def select(self, args, text):
         self.check()
@@ -237,8 +446,10 @@ class ReadSession:
         ):
             return False
         by_number = {s["number"]: s["id"] for s in links if s["origin"] == "mailbox"}
-        if not ordinal_matches(text, numbers) or len(numbers) != len(set(numbers)) or not all(
-            n in by_number for n in numbers
+        if (
+            not ordinal_matches(text, numbers)
+            or len(numbers) != len(set(numbers))
+            or not all(n in by_number for n in numbers)
         ):
             return False
         if not self.calls and isinstance(args.get("objectives"), list):

@@ -857,7 +857,7 @@ async def review(
         body_text=body,
     )
     if not record:
-        if report["reconcile"]:
+        if not report or report.get("reconcile"):
             notice = "草稿保存结果未知。请先核对发件箱，勿重复创建。"
         else:
             notice = "草稿保存失败，可单独重试草稿。"

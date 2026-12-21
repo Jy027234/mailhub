@@ -85,6 +85,38 @@ def test_local_search_link_and_matching_excerpts(workspace, cold):
         assert not reads.read("search", q)["results"]
 
 
+def test_recheck_draft_project_and_source_after_write(workspace, monkeypatch):
+    from unittest.mock import Mock
+    from local_host import frontdesk_reads
+
+    reads, config = workspace
+    reads.draft_project = "ABC 试点"
+    group = dict(
+        name=reads.draft_project,
+        status="待核对",
+        tasks=[dict(text="确认交期")],
+        sources=[dict(id="s", subject="项目进展")],
+    )
+    ref = dict(folder="INBOX", validity="77", uid=123)
+    config[discovery_key(ACCOUNT)] = dict(
+        report=dict(groups=[group]), sources={"s": ref}
+    )
+    build = Mock(wraps=frontdesk_reads._pending_digest)
+    monkeypatch.setattr(frontdesk_reads, "_pending_digest", build)
+    first = reads.read("project", reads.draft_project)
+    assert first["results"][0]["evidence"][0]["number"] == 1
+    assert reads.read("project", "ABC") == first
+    assert not reads.read("project", "ABC 其他任务")["results"]
+    assert build.call_count == 1
+    group["status"] = "已经核对"
+    assert reads.read("project", "ABC")["results"][0]["status"] == "已经核对"
+    ref["validity"] = "old"
+    assert "number" not in reads.read("project", "ABC")["results"][0]["evidence"][0]
+    assert build.call_count == 3
+    config["account"] = {}
+    assert not reads.read("project", "ABC")["results"]
+
+
 def test_project_task_and_verified_mail_source(workspace):
     reads, config = workspace
     group = dict(

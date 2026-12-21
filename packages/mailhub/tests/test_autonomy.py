@@ -12,6 +12,7 @@ from mailhub.worker import MailWorker
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("advancing_queue_clock")
 async def test_autonomy_worker_is_recommend_only_and_replay_safe() -> None:
     repository = InMemoryMailRepository()
     connector = SandboxConnector()
@@ -222,6 +223,7 @@ async def test_fenced_automatic_pause_cannot_stop_a_new_autonomy_lease() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("advancing_queue_clock")
 async def test_autonomy_run_pauses_on_prompt_injection_before_batch_continues() -> None:
     repository = InMemoryMailRepository()
     connector = SandboxConnector()

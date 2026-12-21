@@ -1,4 +1,5 @@
 """Bind the chat request to one account-scoped job in the existing local store."""
+
 from __future__ import annotations
 
 from uuid import NAMESPACE_URL, uuid5
@@ -10,15 +11,26 @@ from local_host.screening_store import mailbox_scope
 
 
 def identity(chat, state, run_id, message):
-    scope = cache_key(state["_key"], state["thread_id"], mailbox_scope(chat.service.store.config("account")))
+    scope = cache_key(
+        state["_key"],
+        state["thread_id"],
+        mailbox_scope(chat.service.store.config("account")),
+    )
     return dict(
-        run_id=run_id, actor=chat.personal.key(), scope=scope,
+        run_id=run_id,
+        actor=chat.personal.key(),
+        scope=scope,
         request={"operation": "screening", "question": cache_key(message)},
     )
 
 
 def job_id(binding):
-    return str(uuid5(NAMESPACE_URL, cache_key(binding["actor"], binding["scope"], binding["run_id"])))
+    return str(
+        uuid5(
+            NAMESPACE_URL,
+            cache_key(binding["actor"], binding["scope"], binding["run_id"]),
+        )
+    )
 
 
 def observe(binding, job, *, previous=None):
@@ -34,12 +46,16 @@ def observe(binding, job, *, previous=None):
     if status == "completed":
         receipt["progress"] = 100
     elif progress.get("candidates"):
-        receipt["progress"] = min(100, 100 * progress.get("processed", 0) / progress["candidates"])
+        receipt["progress"] = min(
+            100, 100 * progress.get("processed", 0) / progress["candidates"]
+        )
     # Preserve product-specific partial/interrupted outcomes. No automatic submission.
     if status in ("partial", "interrupted"):
         receipt = {"job_id": job["id"], "status": "running"}
     checkpoint = job_checkpoint(
-        **actual, previous=previous or start, receipt=receipt,
+        **actual,
+        previous=previous or start,
+        receipt=receipt,
         cancel_requested=progress.get("stage") == "正在取消",
     )
     if status in ("partial", "interrupted"):
@@ -49,5 +65,7 @@ def observe(binding, job, *, previous=None):
 
 
 def submission(binding, criteria):
-    actual = dict(binding, request={**binding["request"], "criteria": criteria.model_dump()})
+    actual = dict(
+        binding, request={**binding["request"], "criteria": criteria.model_dump()}
+    )
     return job_id(binding), job_checkpoint(**actual)["idempotency_key"]

@@ -761,6 +761,7 @@ def build_routes(settings: HostSettings, stores: LocalStores, broker: Any) -> AP
                 reply = await call_chat_model(
                     base_url=settings.ai_gateway_url or "",
                     api_key=settings.ai_gateway_api_key,
+                    delegate=settings.model_delegate,
                     model=settings.ai_gateway_model,
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,

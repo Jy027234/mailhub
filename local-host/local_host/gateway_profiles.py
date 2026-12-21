@@ -40,6 +40,29 @@ def gateway_routes(
 ) -> APIRouter:
     router = APIRouter(prefix="/gateway")
 
+    if service.settings.model_delegate is not None:
+
+        @router.post("/check")
+        async def delegated_health() -> dict[str, Any]:
+            return await service.check_gateway()
+
+        @router.get("/profiles")
+        async def managed_profiles() -> dict[str, Any]:
+            return {
+                "assignments": {},
+                "profiles": [
+                    {
+                        "id": "original",
+                        "name": "Agentctl",
+                        "base_url": service.settings.ai_gateway_url,
+                        "model": service.settings.ai_gateway_model,
+                        "current": True,
+                    }
+                ],
+            }
+
+        return router
+
     def profiles() -> list[Profile]:
         current = service.store.config("gateway")
         if not current and service.settings.ai_gateway_enabled:
