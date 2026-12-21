@@ -161,3 +161,28 @@ def load_documents(
                 if raw[ref] not in docs or docs[raw[ref]].outdated:
                     raw_only.append(raw[ref])
     return docs, raw_only
+
+
+def cache_missing_parse(
+    service: ScreeningService, account: Record, key: str, parsed: Record
+) -> Record:
+    """A background repair must not replace a concurrent full extraction."""
+    store = service.store
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT payload FROM screening_config WHERE key='account'"
+        ).fetchone()
+        if not row or store.decode(row[0]) != account:
+            raise PermissionError("screening_account_changed")
+        added = db.execute(
+            "INSERT OR IGNORE INTO screening_message_cache VALUES (?,?)",
+            (key, store.encode(parsed)),
+        )
+        if added.rowcount:
+            return parsed
+        return store.decode(
+            db.execute(
+                "SELECT payload FROM screening_message_cache WHERE cache_key=?", (key,)
+            ).fetchone()[0]
+        )

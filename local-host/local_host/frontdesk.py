@@ -358,7 +358,12 @@ arguments 列出本轮动作、目标引用和原话依据，排除用户否定�
                 row
                 for row in records
                 if row["capability_id"]
-                in {"mailhub.search", "mailhub.project", "mailhub.mail"}
+                in {
+                    "mailhub.search",
+                    "mailhub.original",
+                    "mailhub.project",
+                    "mailhub.mail",
+                }
             ]
         return records
 
@@ -397,6 +402,12 @@ arguments 列出本轮动作、目标引用和原话依据，排除用户否定�
                 "不要重复已有查询。必要时只追问缺失的条件。"
             )
             hint += analysis_guide(workspace.observed)
+            if workspace.observed & {"search", "project", "original"}:
+                hint += (
+                    '\n已有相关编号时直接 delegate 给 mailhub.original，arguments 如 {"number":1}，'
+                    '读取附件如 {"number":1,"part":2}。编号取自成功查询结果。'
+                    "核对剩余读取次数，优先最新相关证据，不要重复搜索同一线索。"
+                )
             if workspace.read_only:
                 hint += "只回答 question_to_verify。独立偏好更新由宿主处理。"
             elif workspace.goals:
@@ -441,7 +452,12 @@ arguments 列出本轮动作、目标引用和原话依据，排除用户否定�
 
     def remaining_ids():
         if (workspace.writing or workspace.letter_mode) and not workspace.read_only:
-            return {"mailhub.search", "mailhub.project", "mailhub.mail"}
+            return {
+                "mailhub.search",
+                "mailhub.original",
+                "mailhub.project",
+                "mailhub.mail",
+            }
         # Only the goals captured before any untrusted observation may
         # authorize a handoff to the original-mail review, never execution.
         if workspace.goals and not workspace.read_only:
@@ -465,6 +481,7 @@ arguments 列出本轮动作、目标引用和原话依据，排除用户否定�
             # Keep short follow-ups grounded even if the only keyword is an ordinal.
             priority_ids=(
                 "mailhub.search",
+                "mailhub.original",
                 "mailhub.project",
                 "mailhub.outbox",
                 "mailhub.response",

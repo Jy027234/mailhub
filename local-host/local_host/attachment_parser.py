@@ -306,18 +306,25 @@ def _bundle(name: str, mime: str, data: bytes, reader: Any) -> dict[str, Any]:
 
 
 def parse_mail(
-    service: ScreeningService, raw: bytes, scope: str = "", *, message: Any = None
+    service: ScreeningService,
+    raw: bytes,
+    scope: str = "",
+    *,
+    message: Any = None,
+    local_only: bool = False,
 ) -> dict[str, Any]:
+    """With local_only, use only built-in extraction and scoped cached results."""
     if not scope:
         account = service.store.config("account") or {}
         scope = cache_identity(account) if account else "unconnected"
     failures = 0
+    deferred = False
     mode = engine()
     tag = version()
     started = time.monotonic()
 
     def read(name: str, mime: str, data: bytes) -> dict[str, Any] | None:
-        nonlocal failures
+        nonlocal failures, deferred
         suffix = Path(name).suffix.lower()
         if suffix not in EXTENSIONS:
             suffix = mimetypes.guess_extension(mime) or ""
@@ -326,6 +333,11 @@ def parse_mail(
         if not _validate(suffix, data):
             return dict(text="", status="unreadable", engine="blocked")
         key = hashlib.sha256(f"{tag}:{scope}:{suffix}:".encode() + data).hexdigest()
+        if local_only:
+            cached = service.store.cached(key)
+            if not cached:
+                deferred = True
+            return cached or None
         try:
             with _LOCKS[int(key[:2], 16) % len(_LOCKS)]:
                 cached = service.store.cached(key)
@@ -393,6 +405,8 @@ def parse_mail(
     if failures:
         result["issues"].append("parsecore_fallback")
         result["parser_retry_after"] = int(time.time()) + 300
-    result["parser_version"] = tag
+    if deferred:
+        result["issues"].append("parsecore_deferred")
+    result["parser_version"] = "local-only" if deferred else tag
     result["inline_classified"] = True
     return result

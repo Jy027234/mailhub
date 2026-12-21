@@ -559,6 +559,9 @@ class ProjectTracker:
                 self._check(key)
                 if auto:
                     continue
+                self.data.cache(
+                    _parsed_cache_key(cache_identity(account), **ref), parsed
+                )
             parts, _ = clean_parts(parsed)
             if not any(parts[1:]):
                 continue
@@ -623,12 +626,13 @@ class ProjectTracker:
                 h.uid,
                 max_bytes=MAX_MESSAGE_BYTES,
             )
-        if raw is None:
+        if not raw or len(raw) > MAX_MESSAGE_BYTES:
             raise ImapInventoryError("imap_message_not_returned")
         self._check(discovery_key(account))
         parsed, _, refs, auto = await asyncio.to_thread(
             parse_project_mail, raw, self.workspace, cache_identity(account)
         )
+        self._check(discovery_key(account))
         parts, partial = clean_parts(parsed)
         if auto or not parts or skip_header(parsed["subject"], parsed["sender"]):
             stats["excluded"] += 1
@@ -650,6 +654,19 @@ class ProjectTracker:
         linked = {state["ids"][r] for r in refs if state["ids"].get(r)}
         groups = state["report"]["groups"]
         assigned = None
+        cached = False
+
+        def cache_source() -> None:
+            nonlocal cached
+            if cached:
+                return
+            if account != self.account():
+                raise ProjectError("project_account_changed")
+            identity = cache_identity(account)
+            _cache_raw(self.workspace, _raw_cache_key(identity, **ref), raw)
+            self.data.cache(_parsed_cache_key(identity, **ref), parsed)
+            cached = True
+
         if len(linked) <= 1 and any(parts[1:]):
             self._check(discovery_key(account))
             payload = analysis_payload(source, groups, parts, linked)
@@ -673,11 +690,7 @@ class ProjectTracker:
                     result.decision == "existing"
                     and result.project in {g["id"] for g in projects}
                 ):
-                    _cache_raw(
-                        self.workspace,
-                        _raw_cache_key(cache_identity(account), **ref),
-                        raw,
-                    )
+                    cache_source()
                     assigned = apply_update(groups, result, source, linked)
             except ValueError:
                 # A second ungrounded response must not create a recurring model bill.
@@ -687,9 +700,7 @@ class ProjectTracker:
                 source.pop("quote", None)
                 source["label"] = "分析依据待核对"
         if not assigned:
-            _cache_raw(
-                self.workspace, _raw_cache_key(cache_identity(account), **ref), raw
-            )
+            cache_source()
             source["label"] = source["label"] or "项目归属待核对"
             state["review"].append(source)
             if source["label"] == "项目归属待核对" and source.get("model"):

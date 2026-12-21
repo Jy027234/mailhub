@@ -85,6 +85,79 @@ def test_local_search_link_and_matching_excerpts(workspace, cold):
         assert not reads.read("search", q)["results"]
 
 
+def test_numbered_original_is_local_scoped_and_screened(workspace):
+    reads, config = workspace
+    with pytest.raises(LookupError):
+        reads.original(1)
+    number = reads.read("search", "试点")["results"][0]["number"]
+    body = reads.original(number)
+    assert "预算 42" in body["text"] and body["attachments"][0]["part"] == 1
+    file = reads.original(number, part=1)
+    assert "里程碑 九月" in file["text"]
+    for hidden in (KEY, "private.test", "@", "13812345678", "quoted_history"):
+        assert hidden not in str([body, file])
+    with pytest.raises(LookupError):
+        reads.original(number, part=2)
+    reads.chat.mailbox.sources[KEY] = ("INBOX", "78", 123)
+    with pytest.raises(PermissionError):
+        reads.original(number)
+    config["account"] = {}
+    with pytest.raises(LookupError):
+        reads.original(number)
+
+
+def test_latest_complete_body_and_inflight_source_change(workspace, monkeypatch):
+    reads, _ = workspace
+    hit = reads.read("search", "试点")["results"][0]
+    assert hit["visible_body_complete"] and "预算 42" in hit["body_excerpt"]
+    assert "quoted_history" not in hit["body_excerpt"]
+    original = reads._parsed
+
+    def changed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        reads.chat.mailbox.sources.clear()
+        return result
+
+    monkeypatch.setattr(reads, "_parsed", changed)
+    with pytest.raises(PermissionError):
+        reads.original(hit["number"])
+
+
+def test_uncached_parse_and_readable_pages_without_imap_or_write(workspace):
+    import base64
+    from email.message import EmailMessage
+    from local_host.screening_mail import _raw_cache_key
+
+    reads, _ = workspace
+    msg = EmailMessage()
+    msg.set_content("确认交货\n" + "Item   quantity\n" * 340 + "Pumps   783")
+    opaque = "1e6c0c06_" * 5
+    msg.add_attachment("Please confirm shipping on Monday", filename=opaque + ".txt")
+    msg.add_attachment("never disclose this", filename="password.txt")
+    msg.add_attachment("api_key=secret", filename="item.txt")
+    cache = {
+        _raw_cache_key(cache_identity(ACCOUNT), *SOURCE): {
+            "raw_base64": base64.b64encode(msg.as_bytes()).decode()
+        }
+    }
+    reads.store.cached = cache.get
+    reads.chat.mailbox.documents.clear()
+    hit = reads.read("search", "Pumps")
+    assert hit["matched"] == 1
+    num = hit["results"][0]["number"]
+    first = reads.original(num)
+    assert first["has_more"] and len(json.dumps(first, ensure_ascii=False)) < 6000
+    last = reads.original(num, offset=first["next_offset"])
+    assert not last["has_more"]
+    assert first["text"] + last["text"] == msg.get_body().get_content().strip()
+    assert reads.read("search", "Monday")["matched"] == 1
+    assert opaque not in str(first)
+    assert "Monday" in reads.original(num, part=1)["text"]
+    assert not reads.original(num, part=2)["text"]
+    assert not reads.original(num, part=3)["text"]
+    assert len(cache) == 1
+
+
 def test_recheck_draft_project_and_source_after_write(workspace, monkeypatch):
     from unittest.mock import Mock
     from local_host import frontdesk_reads

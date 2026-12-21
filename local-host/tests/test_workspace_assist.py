@@ -91,6 +91,33 @@ def desk(screening, monkeypatch):  # noqa: F811
     return chat, commands, key
 
 
+async def test_lookup_then_read_numbered_original_and_attachment(desk):
+    chat, commands, key = desk
+    account = chat.service.store.config("account")
+    ref = chat.mailbox.sources[key]
+    chat.service.store.cache(
+        _parsed_cache_key(cache_identity(account), *ref),
+        dict(
+            body_text="详见附件",
+            attachments=[
+                dict(name="Schedule.txt", status="extracted", text="请于17号确认")
+            ],
+        ),
+    )
+    commands.extend(
+        [
+            delegate("search", query="验收"),
+            delegate("original", number=1),
+            delegate("original", number=1, part=1),
+            answer,
+        ]
+    )
+    result = await chat.send("请查验收邮件的附件，何时确认？")
+    assert result["frontdesk"] == "answer" and not commands
+    assert result["messages"][-1]["mail_sources"][0]["id"] == key
+    assert not chat.mailbox.original.called and not chat.mail.outbox.list()
+
+
 @pytest.mark.parametrize("previous", [False, True])
 async def test_report_mail_uses_live_project_and_unfinished_user_brief(
     desk, monkeypatch, previous
@@ -413,7 +440,13 @@ async def test_compact_catalog_only_exposes_pre_read_goals(desk, goals):
         ]
     )
     response = await chat.send("查验收和发件记录" + ("，再建待办" if goals else ""))
-    reads = {"mailhub.search", "mailhub.outbox", "mailhub.project", "mailhub.response"}
+    reads = {
+        "mailhub.search",
+        "mailhub.original",
+        "mailhub.outbox",
+        "mailhub.project",
+        "mailhub.response",
+    }
     allowed = reads | ({"mailhub.mail_plan"} if goals else set())
     from agentctl.embed.task_assist import TaskAssist
 
@@ -451,6 +484,7 @@ async def test_discovery_cannot_expand_authority_after_read(desk):
     assert response["frontdesk"] in {"blocked", "answer"}
     assert set(exposed) <= {
         "mailhub.search",
+        "mailhub.original",
         "mailhub.project",
         "mailhub.outbox",
         "mailhub.response",

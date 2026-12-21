@@ -11,23 +11,26 @@ from itertools import zip_longest
 from typing import Any
 
 from mailhub.projects import BUSINESS_TZ, QUOTED
+from local_host.attachment_parser import parse_mail
 from local_host.mail_index import mail_key, snapshot_key
 from local_host.mail_index import query_terms as _terms
 from local_host.organizer import protected
 from local_host.project_discovery import EXCLUDE, FOOTER, PRIVATE
 from local_host.project_tracking import folders
-from local_host.screening_mail import _parsed_cache_key
+from local_host.resume_screening import ScreeningError
+from local_host.screening_mail import _cached_raw, _parsed_cache_key, _raw_cache_key
 from local_host.screening_store import cache_identity, valid_mailbox
 
-_SECRET = re.compile(
+_SENSITIVE_NAME = (
     r"密码|密钥|令牌|password|passwd|secret|token|bearer\s+|api[ _-]?key|\botp\b|"
-    r"\bsk-[\w-]{8,}|[A-Za-z0-9_-]{32,}|[\w.+-]{512,}",
-    re.I,
+    r"\bsk-[\w-]{8,}"
 )
+_SECRET = re.compile(_SENSITIVE_NAME + r"|[A-Za-z0-9_-]{32,}|[\w.+-]{512,}", re.I)
 _STATUS = {"draft", "sending", "sent", "unknown", "partial", "failed"}
+_OPAQUE_FILE = re.compile(r"[A-Za-z0-9_-]{32,}(\.[a-zA-Z0-9]{1,8})?")
 
 
-def _safe(value: str | None) -> str:
+def _safe(value: str | None, *, lines=False) -> str:
     # Screen the whole field before clipping so a match cannot split a secret.
     if (
         not value
@@ -41,7 +44,29 @@ def _safe(value: str | None) -> str:
     if "@" in clean or "＠" in clean:
         return ""
     # Strip nonprinting controls before budgeting escaped JSON for a page.
-    return " ".join(re.sub(r"[\x00-\x08\x0e-\x1f]", "", clean).split())
+    clean = re.sub(r"[\x00-\x08\x0e-\x1f]", "", clean)
+    if lines:
+        return "\n".join(line.strip() for line in clean.splitlines() if line.strip())
+    return " ".join(clean.split())
+
+
+def _body(parsed, *, lines=False):
+    body = QUOTED.split(parsed.get("body_text") or "", maxsplit=1)[0]
+    return _safe(FOOTER.split(body, maxsplit=1)[0], lines=lines)
+
+
+def _attachment_name(item):
+    name = item.get("name") or "附件"
+    # Mail clients also generate opaque MIME filenames. Never expose those
+    # identifiers. Still screen both the original name and the text independently.
+    if match := _OPAQUE_FILE.fullmatch(name):
+        if not (
+            protected(name)
+            or EXCLUDE.search(name)
+            or re.search(_SENSITIVE_NAME, name, re.I)
+        ):
+            return "附件" + (match[1] or "")
+    return _safe(name)
 
 
 def _date(value: str | None) -> str:
@@ -104,13 +129,12 @@ def _hit(subject, name, date, parsed, terms):
     for field, label in (("sender", "发件人"), ("to", "收件人"), ("cc", "抄送人")):
         if remaining:
             include(label, _safe(str(parsed.get(field) or "")).replace("[已略]", ""))
-    body = QUOTED.split(parsed.get("body_text") or "", maxsplit=1)[0]
-    safe_body = _safe(FOOTER.split(body, maxsplit=1)[0])
+    safe_body = _body(parsed, lines=True)
     include("正文", safe_body)
     for item in parsed.get("attachments", [])[:32]:
         if not remaining:
             break
-        name = _safe(item.get("name") or "附件")
+        name = _attachment_name(item)
         if not name or item.get("inline"):
             continue
         include("附件名", name, name)
@@ -119,6 +143,8 @@ def _hit(subject, name, date, parsed, terms):
         return None
     if not hit:
         hit.update(snippet=subject[:120], body_excerpt=safe_body[:180])
+        if safe_body and len(safe_body) <= 1800 and not parsed.get("issues"):
+            hit["_body"] = safe_body
     return dict(match="、".join(fields), **hit)
 
 
@@ -160,6 +186,7 @@ class WorkspaceReads:
         self._draft_pages = None
         # Only the native, expandable view opts into larger detail pages.
         self.project_page_chars = 5500
+        self._local_parses = {}
 
     def _current(self):
         return (
@@ -212,6 +239,11 @@ class WorkspaceReads:
         else:
             budget = {"size": 5900}
         for row in rows[offset : offset + 8]:
+            # Include one intact short body when the envelope alone matched.
+            # Lists still paginate, and a long or non-leading item is expandable.
+            body = row.pop("_body", None)
+            if body and not results and _fits(body, chars=2000, size=3000):
+                row.update(body_excerpt=body, visible_body_complete=True)
             before = len(self.links)
             for source in row.get("evidence", [row]):
                 if key := source.pop("_key", None):
@@ -237,7 +269,7 @@ class WorkspaceReads:
             meta.update(next_offset=cursor)
         if not rows:
             meta["hint"] = (
-                "本地范围内未命中，不能推断没有往来。可减少关键词，或分别查显示名、主题、编号。"
+                "各词须同时命中。先只查稳定的显示名或主题，再按 number 读原件；可尝试其他语言或简称。"
                 if kind == "search"
                 else "本地未命中，可缩短关键词或留空查看。"
             )
@@ -323,10 +355,98 @@ class WorkspaceReads:
         self.validate_links(links)
         self.links[:] = links
 
+    def _parsed(self, source, *, targeted=False):
+        # Tracking may already have stored the MIME message before indexing.
+        # Never start IMAP, write a cache entry or send a file to a parser here.
+        identity = cache_identity(self.account)
+        key = _parsed_cache_key(identity, *source)
+        cached = self.store.cached(key)
+        if cached:
+            return cached
+        if key in self._local_parses:
+            return self._local_parses[key]
+        # Keep a cold scan bounded. A numbered original remains directly readable.
+        if not targeted and len(self._local_parses) >= 12:
+            return {}
+        try:
+            raw = _cached_raw(self.chat.service, _raw_cache_key(identity, *source))
+            if not raw:
+                return {}
+            parsed = parse_mail(self.chat.service, raw, identity, local_only=True)
+        except (ScreeningError, ValueError, OSError, LookupError):
+            return {}
+        self._local_parses[key] = parsed
+        return parsed
+
+    def original(self, number, *, part=0, offset=0):
+        """Resolve a host-issued number against the current mailbox, never a model ID."""
+        if (
+            not self._current()
+            or not 1 <= number <= len(self.links)
+            or min(part, offset) < 0
+        ):
+            raise LookupError("unknown_source")
+        link = self.links[number - 1]
+        self.validate_links(self.links)
+        rows, sources, _ = self._index()
+        key = link["id"]
+        row = next((r for r in rows if r["id"] == key), None)
+        source = tuple(sources[key])
+        if not row or mail_key(self.account, source) != key:
+            raise PermissionError("source_changed")
+        subject = _safe(row.get("subject") or "无主题")
+        if not subject:
+            raise PermissionError("source_unavailable")
+        parsed = self._parsed(source, targeted=True)
+        if not self._current() or tuple(self._index()[1].get(key, ())) != source:
+            raise PermissionError("source_changed")
+        files = [f for f in parsed.get("attachments", []) if not f.get("inline")]
+        if part > len(files):
+            raise LookupError("unknown_part")
+        page = dict(
+            number=number,
+            subject=subject[:120],
+            at=_mail_time(row.get("date")),
+            part=part,
+            offset=offset,
+            attachment_count=len(files),
+        )
+        if part:
+            item = files[part - 1]
+            name = _attachment_name(item)
+            text = _safe(item.get("text"), lines=True) if name else ""
+            page.update(name=name[:96], extraction=item.get("status", "unknown"))
+        else:
+            text = _body(parsed, lines=True)
+            page["attachments"] = [
+                dict(
+                    part=i,
+                    name=_attachment_name(f)[:64],
+                    extraction=f.get("status", "unknown"),
+                )
+                for i, f in enumerate(files[:12], 1)
+            ]
+        if offset > len(text):
+            raise LookupError("invalid_offset")
+        page["coverage"] = (
+            "本地可展示文本，正文不含签名及引用历史。附件按 part 从 1 至 attachment_count 分别读取。"
+            if text
+            else "本地无可展示文本，可能未解析、内容受保护或为空，不能据此排除。"
+        )
+        if parsed.get("issues"):
+            page["coverage"] += "原件解析存在限制，请核对原件。"
+        # Keep the standard Assist observation intact, including its continuation.
+        end = min(offset + 4800, len(text))
+        while end > offset and not _fits(dict(page, text=text[offset:end]), chars=5650):
+            end = offset + (end - offset) // 2
+        page.update(text=text[offset:end], has_more=end < len(text))
+        if page["has_more"]:
+            page["next_offset"] = end
+        return page
+
     def _search(self, terms):
         rows, sources, documents = self._index()
         directions = folders(self.account)
-        identity = cache_identity(self.account)
         reads = cached = 0
         matches = []
         for row in rows[:2000]:
@@ -347,7 +467,7 @@ class WorkspaceReads:
             parsed = {}
             if reads < 250:
                 reads += 1
-                parsed = self.store.cached(_parsed_cache_key(identity, *source)) or {}
+                parsed = self._parsed(source)
                 cached += bool(parsed)
             if hit := _hit(subject, name, date, parsed, terms):
                 direction = directions.get(source[0], "方向待核实")
@@ -356,6 +476,12 @@ class WorkspaceReads:
                     == self.account["email_address"].casefold()
                 ):
                     direction = "本人发出"
+                hit["content_available"] = bool(parsed)
+                hit["attachment_count"] = (
+                    sum(not f.get("inline") for f in parsed.get("attachments", []))
+                    if parsed
+                    else None
+                )
                 matches.append(
                     dict(
                         _key=key,

@@ -23,6 +23,7 @@ from local_host.mail_index import (
     Document,
     Record,
     Source,
+    cache_missing_parse,
     load_documents,
     mail_key,
     matches,
@@ -317,15 +318,17 @@ class MailboxIndex:
         finally:
             if account is self.account:
                 self.updated = time.monotonic()
-        if (
-            pending
-            and account is self.account
-            and not self.building
-            and engine() != "service"
-        ):
-            self._start(
-                [k for k in dict.fromkeys(pending) if k in self.sources], local=True
-            )
+        if pending and account is self.account and not self.building:
+            # Hosted extraction remains opt-in. Repair only missing parses there,
+            # leaving older (possibly richer) results and manual upgrades intact.
+            remote = engine() == "service"
+            ids = [
+                k
+                for k in dict.fromkeys(pending)
+                if k in self.sources and (not remote or k not in self.documents)
+            ]
+            if ids:
+                self._start(ids, local=True)
 
     @property
     def building(self) -> bool:
@@ -372,7 +375,13 @@ class MailboxIndex:
         )
 
     async def parse_and_cache(
-        self, account: Record, key: str, raw: bytes, *, raw_cached: bool = False
+        self,
+        account: Record,
+        key: str,
+        raw: bytes,
+        *,
+        raw_cached: bool = False,
+        local_only: bool = False,
     ) -> Record:
         """Index a resolved original, including one read by a selected-mail batch."""
         self._check(account)
@@ -388,12 +397,24 @@ class MailboxIndex:
                 await asyncio.to_thread(_cache_raw, self.service, raw_key, raw)
             parsed_key = _parsed_cache_key(identity, *source)
             parsed = await asyncio.to_thread(self.service.store.cached, parsed_key)
-            if needs_parse(self.service, parsed):
+            if parsed is None or (not local_only and needs_parse(self.service, parsed)):
                 self._check(account)
                 parsed = await asyncio.to_thread(
-                    parse_mail, self.service, raw, identity
+                    parse_mail, self.service, raw, identity, local_only=local_only
                 )
-                await asyncio.to_thread(self.service.store.cache, parsed_key, parsed)
+                self._check(account)
+                if self.sources.get(key) != source:
+                    raise HTTPException(
+                        404, detail={"code": "screening_message_not_found"}
+                    )
+                if local_only:
+                    parsed = await asyncio.to_thread(
+                        cache_missing_parse, self.service, account, parsed_key, parsed
+                    )
+                else:
+                    await asyncio.to_thread(
+                        self.service.store.cache, parsed_key, parsed
+                    )
             assert parsed is not None
             doc = await asyncio.to_thread(Document.from_message, self.service, parsed)
         except HTTPException:
@@ -495,7 +516,11 @@ class MailboxIndex:
                         try:
                             if key in bodies:
                                 await self.parse_and_cache(
-                                    account, key, bodies[key], raw_cached=True
+                                    account,
+                                    key,
+                                    bodies[key],
+                                    raw_cached=True,
+                                    local_only=local and engine() == "service",
                                 )
                             else:
                                 progress["errors"] += 1

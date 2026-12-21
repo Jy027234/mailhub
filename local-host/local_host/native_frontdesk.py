@@ -192,6 +192,18 @@ def tools(scopes, reuse=False):
         description="独立新信 new，承接前文未完成的信 continue，尚未生成草稿也算承接",
     )
     for name, desc in READ_TOOLS.items():
+        if name == "original":
+            yield tool(
+                name,
+                desc,
+                dict(
+                    number=dict(type="integer", minimum=1),
+                    part=dict(type="integer", minimum=0),
+                    offset=dict(type="integer", minimum=0),
+                ),
+                ["number"],
+            )
+            continue
         fields = dict(query=string)
         if name in ("project", "search"):
             fields.update(
@@ -476,6 +488,18 @@ class WorkspacePorts:
         page = result.output
         self.check()
         rows = page.get("results", [])
+        if kind == "mailhub_original":
+            self._activity("已核对原件" if page["text"] else "原件暂无可展示文本")
+            return harness.read_result(
+                output=page,
+                history=dict(
+                    tool=kind,
+                    subject=page["subject"],
+                    at=page["at"],
+                    part=page["part"],
+                    hint="按主题重新检索，使用本轮编号",
+                ),
+            )
         if kind == "mailhub_project":
             names = list(dict.fromkeys(row["name"] for row in rows if row.get("name")))
             description = "已查项目" + (" · " + "、".join(names[:2]) if names else "")
@@ -1138,6 +1162,7 @@ mailhub_draft 返回 failed 时，工作台会展示本次失败原因。本轮�
                 "mailhub_project": "正在查询项目与待办",
                 "mailhub_response": "正在核对回复记录",
                 "mailhub_search": "正在检索邮件",
+                "mailhub_original": "正在核对邮件正文和附件",
                 "mailhub_outbox": "正在查询草稿与发送记录",
                 "read_tool_result": "正在核对原始资料",
             }.get(event.get("capability_id"))
