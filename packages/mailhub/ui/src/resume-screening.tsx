@@ -1330,8 +1330,9 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
       onUnauthorized={handleOutboxUnauthorized} onGateway={() => setSettingsOpen(true)}
       model={gateway?.status === "unconfigured" ? "" : gateway?.model ?? ""} refreshKey={projectRefresh}/>
   ) : null;
-  const configured = projectMode || (account?.connected === true && gateway?.status === "ready");
-  const canSend = (focusedMail ? gateway?.status==="ready" : configured) && !busy && emailView?.state!=="loading";
+  const canUseAI = gatewayConfigured(gateway);
+  const configured = projectMode || (account?.connected === true && canUseAI);
+  const canSend = (focusedMail ? canUseAI : configured) && !busy && emailView?.state!=="loading";
 
   return (
     <Desk.Provider value={personal.data&&!focusReport?{personal,ask,jump,observe:client.observeProject,projects:client.projects,refresh:()=>{personal.reload();refreshProjects(n=>n+1)}}:null}><main className={"resume-screening resume-screening--workspace " + (focusReport ? "is-discovery " : "") + (emailView && readingExpanded ? "is-reading-expanded " : "") + className} aria-label="MailHub 邮件工作台">
@@ -1373,7 +1374,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
           {showHistory && thread && client.history ? <ConversationHistory active={thread.id} busy={busy}
             search={client.history} manage={manageConversation} close={closeHistory} onError={showHistoryError}/> : <>
           <div className="resume-screening__chat-heading">
-            <div><h2 id="resume-screening-chat-heading">{gateway?.status==="ready"?"Frontdesk":client.projects ? "工作台对话" : "邮件与简历对话"}</h2></div>
+            <div><h2 id="resume-screening-chat-heading">{canUseAI?"Frontdesk":client.projects ? "工作台对话" : "邮件与简历对话"}</h2></div>
             {thread&&client.manageChat&&client.history&&
             <ConversationTools thread={thread} view={workspaceView} busy={busy} manage={manageConversation} showHistory={()=>setShowHistory(true)}/>
             }
@@ -1462,9 +1463,9 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
           </div>
 
           {awayFromEnd && <button type="button" className="thread-jump" onClick={jumpToLatest}>↓ 回到最新消息</button>}
-          {!projectMode && (!account?.connected || gateway?.status !== "ready") ? (
+          {!projectMode && (!account?.connected || !canUseAI) ? (
             <div className="resume-screening__chat-setup-hint">
-              <span>{!account?.connected ? "先用邮箱授权码连接邮箱，设置里有获取步骤。" : "使用对话和简历筛选前，请先配置 AI 服务。"}</span>
+              <span>{!account?.connected ? "先用邮箱授权码连接邮箱，设置里有获取步骤。" : gateway?.status==="unavailable" ? "AI 服务暂不可用，请在设置中检查连接。" : "使用对话和简历筛选前，请先配置 AI 服务。"}</span>
               <button type="button" className="resume-screening__link-button" onClick={() => { setActionNotice(""); setSettingsOpen(true); }}>打开设置</button>
             </div>
           ) : hasActiveJob && workspaceView === "screening" ? (
@@ -1477,7 +1478,7 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
                 <button type="button" disabled={busy} aria-label="取消邮件引用" onClick={()=>{if(emailView){detach(true);refer(undefined)}else selectMailIds([])}}><XIcon size={16}/></button>
               </div>
               <div className="mail-quick">
-                <button type="button" disabled={busy||gateway?.status!=="ready"} onClick={()=>quickMail("summary")}>总结邮件</button>
+                <button type="button" disabled={busy||!canUseAI} onClick={()=>quickMail("summary")}>总结邮件</button>
                 {!emailView&&canDraftOriginal&&<>
                   <button type="button" disabled={busy} onClick={()=>quickMail("reply")}>回复</button>
                   <button type="button" disabled={busy} onClick={()=>quickMail("forward")}>转发</button>
@@ -1753,7 +1754,7 @@ function SettingsDialog(props: {
           </details>
           {props.account.connected && <div className="resume-screening__mail-next">
             {props.workspace && <p>打开“邮件”中的“全部邮件”，点选一封邮件查看原文。</p>}
-            {props.gateway.status !== "ready" && <p>使用对话前，请先在下方配置 AI 服务。</p>}
+            {props.gateway.status === "unconfigured" && <p>使用对话前，请先在下方配置 AI 服务。</p>}
             {props.workspace ? <p>勾选邮件后，可在对话里点“总结邮件”，也可以问“哪些事项需要我回复？请列出截止日期”。</p> : <p>从“更多”打开“简历筛选”，输入岗位和技能要求，发送后查看分组结果。</p>}
           </div>}
           <details className="resume-screening__disclosure" open={!props.account.connected}>
@@ -1766,9 +1767,9 @@ function SettingsDialog(props: {
           {props.workspace ? <GatewayProfiles request={props.workspace} gateway={props.gateway}
             onUpdated={props.onUpdated} onUnauthorized={props.onUnauthorized}/> : <>
           <div className="resume-screening__settings-section-head"><div><h3 id="resume-screening-ai-settings-heading">AI 服务</h3><p>用于项目分析、对话和简历筛选</p></div><StatusDot state={props.gateway.status === "ready" ? "ready" : props.gateway.status === "unavailable" ? "warning" : "missing"} label={gatewayLabel(props.gateway.status)} /></div>
-          {props.gateway.status === "ready" ? <p className="resume-screening__connected-summary">{props.gateway.model || "模型已配置"}{props.gateway.base_url ? " · " + props.gateway.base_url : ""} · 密钥保存在{isHosted() ? "工作台" : "本机服务"}中</p> : <p className="resume-screening__setup-hint">连接 AI 服务后即可处理邮件和简历请求。</p>}
-          <details className="resume-screening__disclosure" open={props.gateway.status !== "ready"}>
-            <summary>{props.gateway.status === "ready" ? "修改 AI 服务配置" : "配置 AI 服务"}</summary>
+          {gatewayConfigured(props.gateway) ? <p className="resume-screening__connected-summary">{props.gateway.model || "模型已配置"}{props.gateway.base_url ? " · " + props.gateway.base_url : ""} · 密钥保存在{isHosted() ? "工作台" : "本机服务"}中</p> : <p className="resume-screening__setup-hint">连接 AI 服务后即可处理邮件和简历请求。</p>}
+          <details className="resume-screening__disclosure" open={!gatewayConfigured(props.gateway)}>
+            <summary>{gatewayConfigured(props.gateway) ? "修改 AI 服务配置" : "配置 AI 服务"}</summary>
             <form onSubmit={props.onGatewaySubmit} className="resume-screening__form-stack">
               <label>服务地址
                 <input type="url" required maxLength={1000} disabled={props.busy || props.hasActiveJob} value={props.gatewayBaseUrl} onChange={(event) => props.onGatewayBaseUrlChange(event.target.value)} placeholder="https://api.example.com/v1" />
@@ -2232,6 +2233,11 @@ function readSessionTokenFromFragment(): string | null {
 
 function removeFragmentFromAddressBar() {
   window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+}
+
+// Health is process-local. A restart clears the probe, not the saved model.
+function gatewayConfigured(gateway?: ResumeScreeningGateway): boolean {
+  return gateway?.status === "ready" || (gateway?.status === "unknown" && !!gateway.model?.trim());
 }
 
 function gatewayLabel(value: ResumeScreeningGatewayStatus | undefined): string {

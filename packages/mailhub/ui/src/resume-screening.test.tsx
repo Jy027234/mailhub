@@ -218,6 +218,16 @@ describe("ResumeScreeningWorkspace", () => {
     expect(client.sendOutbox).not.toHaveBeenCalled();
   });
 
+  it("allows chat after restart with a configured model and no recent health probe", async () => {
+    const client=makeClient({getStatus: async()=>({...readyStatus,gateway:{status:"unknown",model:"configured"}})});
+    render(<ResumeScreeningWorkspace client={client}/>);
+    await screen.findByRole("heading",{name:"Frontdesk"});
+    expect(screen.queryByText(/请先配置 AI 服务/)).toBeNull();
+    fireEvent.change(screen.getByRole("textbox",{name:/消息/}),{target:{value:"查邮件"}});
+    expect((screen.getByRole("button",{name:"发送消息"}) as HTMLButtonElement).disabled).toBe(false);
+    expect(client.checkGateway).not.toHaveBeenCalled();
+  });
+
   it("keeps one Frontdesk entry and the current view even with legacy conversation flags", async () => {
     const thread={id:"thread-a",count:2,hidden:0,title:"历史",view:"screening" as const,pinned:false,archived:false,updated_at:chatMessages[1].created_at,trial_available:true,native_trial:true};
     const manageChat=vi.fn<NonNullable<ResumeScreeningClient["manageChat"]>>(async()=>({messages:[],conversation:{...thread,id:"thread-b",count:0},view:thread.view}));
