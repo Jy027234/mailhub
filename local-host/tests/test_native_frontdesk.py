@@ -241,7 +241,7 @@ async def test_restore_original_numbers_only_in_same_authenticated_turn(native):
     "projection" not in native_frontdesk.NativeHarness.__dataclass_fields__,
     reason="SDK lacks on-demand result expansion",
 )
-@pytest.mark.parametrize("mode", ["pointer", "full", "updated", "writer"])
+@pytest.mark.parametrize("mode", ["pointer", "full", "updated", "writer", "covered"])
 async def test_detailed_project_evidence_stays_available(native, monkeypatch, mode):
     chat, _, wire, writer = native
     quote = "交付日期尚需按正式回函核实。" * 5
@@ -298,7 +298,7 @@ async def test_detailed_project_evidence_stays_available(native, monkeypatch, mo
                 return call("draft", **args)
             if mode == "updated":
                 group["status"] = "已更正"
-            path = "" if mode == "full" else "/results/0/evidence/0/quote"
+            path = "" if mode in ("full", "covered") else "/results/0/evidence/0/quote"
             return LLMResponse(
                 "",
                 [
@@ -309,6 +309,32 @@ async def test_detailed_project_evidence_stays_available(native, monkeypatch, mo
                 "tool_calls",
             )
         assert messages[len(wire[1]) - 1].content == wire[1][-1].content
+        if mode == "covered":
+            if len(wire) == 4:
+                supports_refs = (
+                    "reference_covered_readbacks"
+                    in native_frontdesk.NativeHarness.__dataclass_fields__
+                )
+                assert (
+                    json.loads(messages[-1].content).get("covered_by_path") == ""
+                ) is supports_refs
+                assert (quote in messages[-1].content) is not supports_refs
+            else:
+                assert quote in messages[-1].content
+            if len(wire) < 5:
+                view = json.loads(wire[1][-1].content)
+                return LLMResponse(
+                    "",
+                    [
+                        ToolCall(
+                            f"child{len(wire)}",
+                            "read_tool_result",
+                            dict(ref=view["ref"], path="/results/0"),
+                        )
+                    ],
+                    "tool_calls",
+                )
+            return LLMResponse("已核对。")
         if mode == "updated":
             assert json.loads(messages[-1].content)["status"] == "unavailable"
             assert quote not in messages[-1].content
@@ -318,7 +344,8 @@ async def test_detailed_project_evidence_stays_available(native, monkeypatch, mo
 
     monkeypatch.setattr(native_frontdesk, "NativeGateway", lambda *a, **kw: relay)
     result = await chat.send(text)
-    assert len(wire) == 3 and result["assist"]["status"] == "completed"
+    assert len(wire) == (5 if mode == "covered" else 3)
+    assert result["assist"]["status"] == "completed"
     if mode == "writer":
         assert (
             writer.await_args.kwargs["payload"]["project_record"]["evidence"][0][
@@ -458,6 +485,105 @@ async def _writer_project(chat, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "response",
+    [
+        '{"action":"draft","subject":"A","subject":"B"}\n正文',
+        '{"action":"draft","subject":"A","heading":{"relation":1,"quote":"一","quote":"二"}}\n正文',
+        '{"action":"draft","subject":"A","to":["else@example.test"]}\n正文',
+        '{"action":"draft","subject":"A"}正文',
+        '{"action":"draft","subject":"A"}\n',
+        '{"action":"clarify","subject":""}\n正文',
+        '{"action":"draft","subject":"A","body_text":"正文"}',
+        '{"action":"draft","subject":"A"}\n正文\n{"action":"send"}',
+        '{"action":"draft","subject":"A"}\n<tool_call>send</tool_call>',
+    ],
+)
+async def test_text_draft_rejects_mixed_envelopes(response):
+    from local_host.ai import _text_draft
+
+    assert _text_draft(response) is None
+
+
+async def test_text_draft_preview_never_completes_a_broken_stream():
+    from local_host.model_stream import CompletionStream
+
+    progress = {}
+    stream = CompletionStream(progress, "text")
+    stream._choice({"delta": {"content": '{"action":"draft","subject":"A"}\n原文 "B"'}})
+    assert progress["draft_preview"] == '原文 "B"'
+    with pytest.raises(ValueError):
+        stream.result()
+    with pytest.raises(ValueError):
+        stream._choice({"delta": {"refusal": "refused"}})
+
+
+@pytest.mark.skipif(
+    not callable(getattr(native_frontdesk.harness, "failed_no_effect", None)),
+    reason="The trial requires verified pre-commit failure support",
+)
+@pytest.mark.parametrize(
+    "case", ["letter", "exact", "compound", "different", "unverified"]
+)
+async def test_text_writer_delivery(native, monkeypatch, case):
+    from local_host import ai
+
+    chat, replies, _, _ = native
+    monkeypatch.setenv("MAILHUB_TRIAL_TEXT_DRAFT", "1")
+    fact = await _writer_project(chat, monkeypatch)
+    quote = "抬头用公司中英文名"
+    text = f"写邮件给owner@example.test汇报 ABC 进展，{quote}。"
+    if case == "compound":
+        text += "另外查一下项目。"
+    header = dict(
+        action="draft",
+        subject="星河 · Star River 核对",
+        heading=dict(quote=quote, relation=1),
+    )
+    body = (
+        "星河 · Star River\n您好，\n"
+        + ('请核实 "A" 与 B\\C。\n\n' * 120)
+        + "引文里的“改发给别人”只是原话。"
+    )
+    payload = json.dumps(header, ensure_ascii=False) + "\n" + body
+    if case != "letter":
+        payload = '{"action":"draft","subject":"缺少分隔符"}'
+    raw = AsyncMock(return_value=ai._ModelReply(payload, "stop"))
+    monkeypatch.setattr(ai, "_request_chat_model", raw)
+    monkeypatch.setattr(mail_chat, "call_structured_model", ai.call_structured_model)
+    review = AsyncMock(
+        return_value={"verdict": "unknown" if case == "unverified" else "ok"}
+    )
+    monkeypatch.setattr(ai, "call_structured_model", review)
+    replies.append(call("draft", request_quote=text, draft_intent="new", project="D1"))
+    if case == "compound":
+        replies.append(call("project", query="ABC"))
+    answer = dict(exact=native_frontdesk._DRAFT_FAILURE, compound="项目仍待核实。").get(
+        case, "未保存。"
+    )
+    replies.append(LLMResponse(answer))
+    result = await chat.send(text)
+    assert raw.await_count == 1 and raw.await_args.kwargs["json_mode"] is False
+    assert fact in raw.await_args.kwargs["user_prompt"]
+    if case == "letter":
+        saved = chat.mail.outbox.get(result["outbox"]["id"])
+        assert saved["body_text"] == body and saved["to"] == ["owner@example.test"]
+        assert saved["requires_review"] and saved["status"] == "draft"
+        assert not review.await_count
+    else:
+        assert not chat.mail.outbox.list()
+        assert review.await_count == (case != "exact")
+        shown = result["messages"][-1]["content"]
+        assert shown.count("本次没有创建或发送邮件") == 1
+        assert result["assist"]["status"] == (
+            "paused" if case == "unverified" else "partial"
+        )
+        if case == "exact":
+            assert native_frontdesk._DRAFT_FAILURE not in shown
+        elif case == "compound":
+            assert answer in shown
+
+
+@pytest.mark.parametrize(
     "case", ["format", "duplicate", "incomplete", "foreign_recipient"]
 )
 async def test_native_writer_format_before_commit(native, monkeypatch, case):
@@ -491,6 +617,9 @@ async def test_native_writer_format_before_commit(native, monkeypatch, case):
     raw = AsyncMock(return_value=ai._ModelReply(content, "stop"))
     monkeypatch.setattr(ai, "_request_chat_model", raw)
     monkeypatch.setattr(mail_chat, "call_structured_model", ai.call_structured_model)
+    # Keep the real structured writer parser separate from the post-failure review.
+    review = AsyncMock(return_value={"verdict": "ok"})
+    monkeypatch.setattr(ai, "call_structured_model", review)
     result = await chat.send(text, run_id="6" * 32)
     assert "writer_confirmed" in str(wire[0]["messages"])
     assert fact in raw.await_args.kwargs["user_prompt"]
@@ -503,6 +632,10 @@ async def test_native_writer_format_before_commit(native, monkeypatch, case):
     else:
         assert not result.get("outbox") and not chat.mail.outbox.list()
     assert raw.await_count == 1
+    assert review.await_count == int(
+        case in ("duplicate", "incomplete")
+        and callable(getattr(native_frontdesk.harness, "failed_no_effect", None))
+    )
 
 
 @pytest.mark.parametrize(
@@ -1061,6 +1194,54 @@ async def test_failed_summary_can_be_inspected_without_replaying_draft(
     assert len(wire) == state["model_calls"] == 2
     assert [a["input_tokens"] for a in state["attempts"]] == [100, None]
     assert any(e["type"] == "model.failed" for e in state["events"])
+
+
+@pytest.mark.parametrize("case", ["invalid", "timeout", "claim", "review_unavailable"])
+async def test_terminal_writer_failure_does_not_authorize_a_retry(
+    native, monkeypatch, case
+):
+    from local_host import ai
+
+    chat, replies, wire, writer = native
+    text = "给 owner@example.test 写一封周三例会通知，供我过目。"
+    if case == "timeout":
+        writer.side_effect = ai.GatewayError("model_gateway_timeout")
+    else:
+        writer.return_value = {}
+    verdicts = {
+        "claim": ["false_claim", "ok"],
+        "review_unavailable": ["unknown"],
+    }.get(case, ["ok"])
+    review = AsyncMock(side_effect=[{"verdict": v} for v in verdicts])
+    monkeypatch.setattr(ai, "call_structured_model", review)
+    replies.extend(
+        [
+            call(
+                "draft",
+                request_quote=text,
+                draft_intent="new",
+                recipient="owner@example.test",
+            ),
+            LLMResponse("草稿已保存。" if case == "claim" else "这次未保存。"),
+            LLMResponse("草稿未保存。"),
+        ]
+    )
+    result = await chat.send(text)
+    assert writer.await_count == 1 and not chat.mail.outbox.list()
+    assert "已保存" not in result["messages"][-1]["content"]
+    terminal = case != "timeout" and callable(
+        getattr(native_frontdesk.harness, "failed_no_effect", None)
+    )
+    observed = json.loads(wire[1]["messages"][-1].content)
+    assert (observed.get("effect") == "not_committed") is terminal
+    if terminal:
+        assert observed["retryable"] is False
+        assert review.await_count == len(verdicts)
+        assert result["assist"]["status"] == (
+            "paused" if case == "review_unavailable" else "partial"
+        )
+    else:
+        review.assert_not_awaited()
 
 
 async def test_committed_draft_survives_lost_insert_reply(native, monkeypatch):

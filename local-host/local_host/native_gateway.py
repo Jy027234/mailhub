@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -22,6 +23,10 @@ class NativeGateway:
         timeout: float = 300,
         progress: dict | None = None,
     ) -> None:
+        self._attempts = (
+            progress.get("_stream_attempts") if progress is not None else None
+        )
+
         async def send(body: dict[str, Any]) -> dict[str, Any]:
             with live_updates(progress):
                 return await _chat_completion(
@@ -45,9 +50,19 @@ class NativeGateway:
     ) -> LLMResponse:
         if self._gateway is None:
             raise GatewayError("model_gateway_unconfigured")
+        start = len(self._attempts or ())
         try:
-            return await self._gateway(
+            reply = await self._gateway(
                 messages=messages, tools=tools, tool_choice=tool_choice
             )
-        except ValueError:
+        except ValueError as exc:
+            if self._attempts and len(self._attempts) > start:
+                self._attempts[-1]["phase"] = (
+                    "tool_json"
+                    if isinstance(exc.__context__, json.JSONDecodeError)
+                    else "model_protocol"
+                )
             raise GatewayError("model_gateway_invalid_response") from None
+        if self._attempts and len(self._attempts) > start:
+            self._attempts[-1]["phase"] = "accepted"
+        return reply

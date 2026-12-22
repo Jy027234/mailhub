@@ -1,10 +1,16 @@
-# Take the platform libraries only. Replace the inherited Agentctl with the
-# same verified private wheel as the desktop launcher, without network access.
+# The default build follows the desktop pin. The E7 image couples the private
+# wheel and the new-thread features, without forcing native on existing chats.
 ARG SDK_IMAGE=mailhub-online:imaging
+ARG FRONTDESK_PROFILE=stable
 FROM ${SDK_IMAGE} AS sdk
-FROM python:3.12-slim AS dependencies
+FROM python:3.12-slim AS stable
+COPY local-host/agentctl.lock.json /opt/agentctl/agentctl.lock.json
+FROM stable AS e7
+COPY apps/hosted/agentctl-e7.lock.json /opt/agentctl/agentctl.lock.json
+ENV MAILHUB_TRIAL_TEXT_DRAFT=1 MAILHUB_TRIAL_VERBATIM=1 MAILHUB_TRIAL_E5=1 MAILHUB_TRIAL_E6=1 MAILHUB_TRIAL_E7=1
+FROM ${FRONTDESK_PROFILE} AS dependencies
 COPY --from=sdk /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
-COPY local-host/agentctl.lock.json agentctl_core-*.whl /opt/agentctl/
+COPY agentctl_core-*.whl /opt/agentctl/
 WORKDIR /opt/agentctl
 RUN --network=none python -I -B - <<'PY'
 import hashlib, json, pathlib, subprocess, sys
@@ -22,7 +28,7 @@ from agentctl.embed.assist import InProcessAssist
 if agentctl.__version__ != pin["version"] or "after_read_ids" not in InProcessAssist.__dataclass_fields__:
     sys.exit("Unexpected Frontdesk runtime")
 PY
-FROM python:3.12-slim
+FROM ${FRONTDESK_PROFILE}
 COPY --from=dependencies /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 WORKDIR /srv
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/srv/packages/mailhub/src:/srv/local-host:/srv/apps/hosted

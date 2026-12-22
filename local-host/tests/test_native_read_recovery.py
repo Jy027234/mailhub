@@ -84,6 +84,10 @@ def project(desk, monkeypatch):
             item = await item()
         if isinstance(item, Exception):
             raise item
+        if isinstance(item, bytes):
+            return httpx.Response(
+                200, content=item, headers={"content-type": "text/event-stream"}
+            )
         msg = item if isinstance(item, dict) else dict(role="assistant", content=item)
         return httpx.Response(
             200,
@@ -280,7 +284,9 @@ async def test_failed_resume_never_replaces_reply(project, case):
 
     replies[0] = interrupted
     if case == "bad_number":
-        replies.append("已核对 [8]")  # Repeating an invalid reference cannot pass review.
+        replies.append(
+            "已核对 [8]"
+        )  # Repeating an invalid reference cannot pass review.
     with pytest.raises((ScreeningChatError, ConversationError, host.GatewayError)):
         await chat.resume_read(**control)
     saved = chat.conversations.current()

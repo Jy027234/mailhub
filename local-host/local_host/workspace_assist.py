@@ -186,6 +186,7 @@ class ReadSession:
         self.draft_response = None
         self.draft_evidence = []
         self.reuse_evidence = False
+        self.verbatim = False
         self.native_request = None
         self.project_reads = []
         self.draft_version = None
