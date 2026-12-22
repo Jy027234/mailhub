@@ -39,7 +39,10 @@ class ConversationAction(BaseModel):
 
 
 def _fresh(view: View | None = None) -> dict[str, Any]:
+    from local_host.ai import e7_default
+
     return {
+        "frontdesk_engine": "e7" if e7_default() else "legacy",
         "thread_id": uuid4().hex,
         "created": datetime.now(UTC).isoformat(),
         "messages": [],
@@ -70,7 +73,6 @@ def describe(state: dict[str, Any]) -> dict[str, Any]:
         "pinned": bool(state.get("pinned")),
         "archived": bool(state.get("archived")),
         "view": state.get("last_view"),
-        **({"native_trial": True} if state.get("native_trial") else {}),
     }
 
 
@@ -128,6 +130,22 @@ class Conversations:
         if not state or not state.get("thread_id"):
             state = {**_fresh(), "isolated": False, **(state or {})}
             self.store.set_config(key, state)
+        elif not any(
+            state.get(k)
+            for k in (
+                "frontdesk_engine",
+                "native_trial",
+                "native_log",
+                "messages",
+                "writing_task",
+            )
+        ):
+            # An unused tab left open across an upgrade has no planner history.
+            # Persist on the first normal save, never rewrite history on read.
+            from local_host.ai import e7_default
+
+            if e7_default():
+                state["frontdesk_engine"] = "e7"
         return state
 
     def _all(self, key: str) -> list[dict[str, Any]]:
@@ -182,7 +200,8 @@ class Conversations:
             change[key] = active
         elif action == "new":
             fresh = _fresh(command.view or default_view)
-            if command.native_trial:
+            # Accept old clients without changing the new thread's E7 catalog.
+            if command.native_trial and fresh["frontdesk_engine"] != "e7":
                 from local_host.ai import native_available
 
                 if not native_available():

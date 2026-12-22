@@ -15,8 +15,6 @@ export interface Conversation {
   pinned: boolean;
   archived: boolean;
   isolated?: boolean;
-  trial_available?: boolean;
-  native_trial?: boolean;
 }
 export interface ChatSnapshot {
   messages: ResumeScreeningChatMessage[];
@@ -30,7 +28,6 @@ export interface ChatSnapshot {
   period?: Period;
 }
 export interface ThreadCommand {
-  native_trial?: boolean;
   action: "new" | "clear" | "reveal" | "view" | "open" | "pin" | "archive" | "rename" | "delete";
   target?: string;
   view?: WorkspaceView;
@@ -112,7 +109,6 @@ export function ConversationTools({thread,view,busy,manage,showHistory}:ToolsPro
 }
 
 interface HistoryProps {
-  trialAvailable?: boolean;
   active:string;
   busy:boolean;
   manage:Manage;
@@ -120,7 +116,7 @@ interface HistoryProps {
   close:()=>void;
   onError:(error:unknown)=>void;
 }
-export function ConversationHistory({active,busy,manage,search,close,onError,trialAvailable}:HistoryProps) {
+export function ConversationHistory({active,busy,manage,search,close,onError}:HistoryProps) {
   const [query,setQuery]=useState("");
   const [archived,setArchived]=useState(false);
   const [version,bump]=useState(0);
@@ -156,9 +152,6 @@ export function ConversationHistory({active,busy,manage,search,close,onError,tri
       <button type="button" onClick={close} disabled={busy} aria-label="返回对话"><Icon name="back"/></button>
       <h2 id="resume-screening-chat-heading">历史对话</h2>
     </div>
-    {trialAvailable && <button type="button" className="thread-trial" disabled={busy}
-      onClick={()=>void manage({action:"new",view:"projects",native_trial:true})}>
-      <Icon name="plus"/>新建试用对话</button>}
     <label className="thread-search"><Icon name="search"/><input type="search" ref={searchRef}
       aria-label="搜索历史对话" placeholder="搜索标题或对话内容" autoFocus maxLength={140} value={query}
       onChange={e=>{setQuery(e.target.value);choose("");}}/></label>

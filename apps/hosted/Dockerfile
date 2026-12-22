@@ -1,10 +1,9 @@
-# The default build follows the desktop pin. The E7 image couples the private
-# wheel and the new-thread features, without forcing native on existing chats.
+# New conversations use E7. The stable profile is for paired b10 rollbacks.
 ARG SDK_IMAGE=mailhub-online:imaging
-ARG FRONTDESK_PROFILE=stable
+ARG FRONTDESK_PROFILE=e7
 FROM ${SDK_IMAGE} AS sdk
 FROM python:3.12-slim AS stable
-COPY local-host/agentctl.lock.json /opt/agentctl/agentctl.lock.json
+COPY apps/hosted/agentctl-b10.lock.json /opt/agentctl/agentctl.lock.json
 FROM stable AS e7
 COPY apps/hosted/agentctl-e7.lock.json /opt/agentctl/agentctl.lock.json
 ENV MAILHUB_TRIAL_TEXT_DRAFT=1 MAILHUB_TRIAL_VERBATIM=1 MAILHUB_TRIAL_E5=1 MAILHUB_TRIAL_E6=1 MAILHUB_TRIAL_E7=1

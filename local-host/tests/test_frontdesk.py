@@ -150,6 +150,7 @@ async def test_agentctl_selected_mail_objectives(screening, monkeypatch):
 async def test_priority_delegation_updates_workday_and_reminders(
     screening, monkeypatch, selected
 ):
+    monkeypatch.setenv("MAILHUB_FRONTDESK_ENGINE", "legacy")
     from local_host import workday
     from local_host.selected_mail import MailSelection
 
@@ -336,6 +337,7 @@ async def test_unscheduled_priority_review_is_distinct_from_a_deadline(screening
 async def test_frontdesk_remembers_with_consent_and_applies_correction(
     screening, monkeypatch
 ):
+    monkeypatch.setenv("MAILHUB_FRONTDESK_ENGINE", "legacy")
     d = desk_for(screening)
     turns = []
 

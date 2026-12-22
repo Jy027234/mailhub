@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from local_host.ai import call_structured_model, native_available, native_enabled
+from local_host.ai import call_structured_model, native_enabled
 from local_host.conversations import (
     ConversationAction,
     Conversations,
@@ -264,13 +264,6 @@ class ScreeningChat:
             "messages": self._visible_messages(state),
             "conversation": {
                 **describe(state),
-                **(
-                    {"trial_available": True}
-                    if self.personal
-                    and native_available()
-                    and self.service.model_settings("chat").ai_gateway_enabled
-                    else {}
-                ),
                 "view": view or "screening",
                 "isolated": state.get("isolated", False),
             },

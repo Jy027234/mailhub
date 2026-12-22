@@ -254,12 +254,19 @@ async def decide(
             for g in context.get("projects", [])
             if isinstance(g, dict) and g.get("name")
         ]
-        if not workspace.read_only and native_enabled(workspace.state):
+        use_native = native_enabled(workspace.state)
+        if (
+            not workspace.read_only
+            and workspace.state.get("frontdesk_engine") == "e7"
+            and not use_native
+        ):
+            raise ScreeningError("chat_thread_changed")
+        if not workspace.read_only and use_native:
             from local_host.native_frontdesk import WorkspacePorts
 
-            return await WorkspacePorts(workspace, text, context).run(
-                run_id or uuid4().hex, report
-            )
+            return await WorkspacePorts(
+                workspace, text, context, priority=priority
+            ).run(run_id or uuid4().hex, report)
 
     # Native ports own their tool schemas. Compact turns use one catalog snapshot
     # for discovery and the post-read allowlist.

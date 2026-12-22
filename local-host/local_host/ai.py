@@ -52,11 +52,23 @@ def native_available() -> bool:
     )
 
 
+def e7_default() -> bool:
+    """Pin the catalog at thread creation, including installs without the E7 wheel."""
+    return (
+        os.getenv("MAILHUB_FRONTDESK_ENGINE", "e7") == "e7"
+        and harness is not None
+        and native_available()
+        and "resume_projection" in harness.NativeHarness.__dataclass_fields__
+    )
+
+
 def native_enabled(state=None) -> bool:
-    """A trial belongs to its new thread. The isolated test host can force native."""
     return native_available() and (
         os.getenv("MAILHUB_FRONTDESK_ENGINE") == "native"
-        or bool(state and state.get("native_trial"))
+        or bool(
+            state
+            and (state.get("native_trial") or state.get("frontdesk_engine") == "e7")
+        )
     )
 
 

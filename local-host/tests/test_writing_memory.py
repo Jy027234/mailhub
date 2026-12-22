@@ -503,6 +503,7 @@ async def test_sdk_recall_binds_actor_project_and_version(profile):
 
 
 async def test_chat_writer_gets_current_project_facts_only(profile, monkeypatch):
+    monkeypatch.setenv("MAILHUB_FRONTDESK_ENGINE", "legacy")
     d = profile
     fact = "联系人是张敏"
     other = "公司简称是星河"

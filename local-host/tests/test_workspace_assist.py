@@ -46,6 +46,8 @@ def answer(text):
 
 @pytest.fixture
 def desk(screening, monkeypatch):  # noqa: F811
+    # Exercise the existing compact planner with its own model protocol.
+    monkeypatch.setenv("MAILHUB_FRONTDESK_ENGINE", "legacy")
     screening.settings = replace(
         screening.settings, ai_gateway_url="https://test.example/v1"
     )

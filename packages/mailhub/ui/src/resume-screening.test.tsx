@@ -218,15 +218,20 @@ describe("ResumeScreeningWorkspace", () => {
     expect(client.sendOutbox).not.toHaveBeenCalled();
   });
 
-  it("offers the trial only in a separate new conversation", async () => {
-    const thread={id:"thread-a",count:2,hidden:0,title:"历史",view:"screening" as const,pinned:false,archived:false,updated_at:chatMessages[1].created_at,trial_available:true};
-    const manageChat=vi.fn<NonNullable<ResumeScreeningClient["manageChat"]>>(async()=>({messages:[],conversation:{...thread,id:"trial",native_trial:true,view:"projects"},view:"projects"}));
+  it("keeps one Frontdesk entry and the current view even with legacy conversation flags", async () => {
+    const thread={id:"thread-a",count:2,hidden:0,title:"历史",view:"screening" as const,pinned:false,archived:false,updated_at:chatMessages[1].created_at,trial_available:true,native_trial:true};
+    const manageChat=vi.fn<NonNullable<ResumeScreeningClient["manageChat"]>>(async()=>({messages:[],conversation:{...thread,id:"thread-b",count:0},view:thread.view}));
     const client=makeClient({getChat:async()=>({conversation:thread,messages:chatMessages,view:thread.view}),manageChat,history:async()=>({items:[thread]})});
     render(<ResumeScreeningWorkspace client={client}/>);
+    await screen.findByRole("heading",{name:"Frontdesk"});
+    expect(screen.queryByText(/试用/)).toBeNull();
     fireEvent.click(await screen.findByRole("button",{name:"历史对话"}));
-    fireEvent.click(await screen.findByRole("button",{name:"新建试用对话"}));
-    await screen.findByRole("heading",{name:"Frontdesk 试用"});
-    expect(manageChat).toHaveBeenCalledWith(expect.objectContaining({current:"thread-a",action:"new",view:"projects",native_trial:true}));
+    await screen.findByText("历史");
+    expect(screen.queryByRole("button",{name:/新建|新对话/})).toBeNull();
+    fireEvent.click(screen.getByRole("button",{name:"返回对话"}));
+    fireEvent.click(screen.getByRole("button",{name:"新对话"}));
+    await screen.findByText("你想找什么样的人选？");
+    expect(manageChat.mock.calls).toEqual([[{current:"thread-a",action:"new",view:"screening",keep_empty:false}]]);
     expect(client.sendChat).not.toHaveBeenCalled();
   });
   it("clears the screen without dropping context, restores history and separates unsent drafts", async () => {
@@ -409,7 +414,7 @@ describe("ResumeScreeningWorkspace", () => {
     const client = makeClient({ createSession: vi.fn(async () => { fragmentAtExchange = window.location.hash; }) });
     render(<ResumeScreeningWorkspace client={client} />);
 
-    await screen.findByRole("heading", { name: "邮件与简历对话" });
+    await screen.findByRole("heading", { name: "Frontdesk" });
     expect(client.createSession).toHaveBeenCalledWith(token);
     expect(fragmentAtExchange).toBe("");
     expect(window.location.hash).toBe("");
@@ -444,7 +449,7 @@ describe("ResumeScreeningWorkspace", () => {
     const client = makeClient({ sendChat: vi.fn(async () => ({ messages, job: null })) });
     render(<ResumeScreeningWorkspace client={client} />);
 
-    await screen.findByRole("heading", { name: "邮件与简历对话" });
+    await screen.findByRole("heading", { name: "Frontdesk" });
     fireEvent.change(screen.getByRole("textbox", { name: "消息" }), { target: { value: "帮我找会计" } });
     fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
 
@@ -555,7 +560,7 @@ describe("ResumeScreeningWorkspace", () => {
     expect(rawLink.getAttribute("href")).toBe("/api/workspace/jobs/job-1/messages/result-1/raw");
     expect(rawLink.getAttribute("download")).toBe("mailhub-message.eml");
     expect(client.getFullMessage).toHaveBeenCalledWith("job-1", "result-1");
-    expect(screen.getByRole("heading", { name: "邮件与简历对话" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Frontdesk" })).toBeTruthy();
     expect(screen.getByRole("region", { name: "完整邮件视图" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "展开阅读" }));
     expect(screen.getByRole("main").classList.contains("is-reading-expanded")).toBe(true);
@@ -627,7 +632,7 @@ describe("ResumeScreeningWorkspace", () => {
   it("shows a setup dialog instead of persistent connection and criteria forms", async () => {
     const client = makeClient();
     render(<ResumeScreeningWorkspace client={client} />);
-    await screen.findByRole("heading", { name: "邮件与简历对话" });
+    await screen.findByRole("heading", { name: "Frontdesk" });
 
     expect(screen.queryByLabelText("邮箱地址")).toBeNull();
     expect(screen.queryByLabelText("服务地址")).toBeNull();
@@ -720,7 +725,7 @@ describe("ResumeScreeningWorkspace", () => {
       resolveStatus?.(readyStatus);
       await statusPromise;
     });
-    expect(await screen.findByRole("heading", { name: "邮件与简历对话" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Frontdesk" })).toBeTruthy();
   });
 
   it("lets the user cancel an active job from the result summary", async () => {
@@ -1013,7 +1018,7 @@ describe("ResumeScreeningWorkspace", () => {
     const client = makeClient({ sendChat: vi.fn(async () => { throw new Error("offline"); }) });
     render(<ResumeScreeningWorkspace client={client} />);
 
-    await screen.findByRole("heading", { name: "邮件与简历对话" });
+    await screen.findByRole("heading", { name: "Frontdesk" });
     const input = screen.getByRole("textbox", { name: "消息" });
     fireEvent.change(input, { target: { value: "筛选浦东新区会计简历" } });
     fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
@@ -1045,7 +1050,7 @@ describe("ResumeScreeningWorkspace", () => {
     });
     cleanup();
     render(<ResumeScreeningWorkspace client={screeningViewClient} />);
-    await screen.findByRole("heading", { name: "邮件与简历对话" });
+    await screen.findByRole("heading", { name: "Frontdesk" });
     expect(screeningViewClient.getChat).toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "更多" }).getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(screen.getByRole("button", {name:"更多"}));
@@ -1066,7 +1071,7 @@ describe("ResumeScreeningWorkspace", () => {
       sendChat: vi.fn(async () => ({ messages: responseMessages, job: null, view: "outbox" as const, outbox: drafted })),
     });
     render(<ResumeScreeningWorkspace client={client} />);
-    await screen.findByRole("heading", { name: "邮件与简历对话" });
+    await screen.findByRole("heading", { name: "Frontdesk" });
     fireEvent.change(screen.getByRole("textbox", { name: "消息" }), { target: { value: "给用人经理写一封邮件" } });
     fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
 

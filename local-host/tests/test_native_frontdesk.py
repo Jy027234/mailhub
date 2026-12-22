@@ -1322,14 +1322,15 @@ async def test_revision_invalidates_mock_delivery_control(native):
     await client.close()
 
 
-async def test_trial_is_scoped_to_new_conversation(native, monkeypatch):
+async def test_old_client_and_unified_conversation(native, monkeypatch):
     from local_host.conversations import ConversationAction
-    from local_host.ai import native_enabled
+    from local_host.ai import native_enabled, e7_default
 
     chat, replies, wire, _ = native
     monkeypatch.delenv("MAILHUB_FRONTDESK_ENGINE")
     old = chat.snapshot()["conversation"]
-    assert old["trial_available"] and not native_enabled(chat._load_state())
+    assert "trial_available" not in old
+    assert native_enabled(chat._load_state()) == e7_default()
     trial = chat.manage(
         ConversationAction(
             action="new",
@@ -1339,14 +1340,15 @@ async def test_trial_is_scoped_to_new_conversation(native, monkeypatch):
             keep_empty=True,
         )
     )["conversation"]
-    assert trial["native_trial"] and trial["id"] != old["id"]
+    assert "native_trial" not in trial and trial["id"] != old["id"]
     replies.extend([call("search", query="验收"), LLMResponse("待确认 [1]")])
     result = await chat.send("查验收邮件")
     assert result["assist"]["engine"] == "native" and len(wire) == 2
     ordinary = chat.manage(ConversationAction(action="new", current=trial["id"]))[
         "conversation"
     ]
-    assert not ordinary.get("native_trial") and not native_enabled(chat._load_state())
+    assert "native_trial" not in ordinary
+    assert native_enabled(chat._load_state()) == e7_default()
     chat.manage(
         ConversationAction(action="open", current=ordinary["id"], target=trial["id"])
     )

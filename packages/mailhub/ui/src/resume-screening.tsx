@@ -1370,10 +1370,10 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
             onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){const rect=e.currentTarget.parentElement!.parentElement!.getBoundingClientRect();resize(Math.max(27,Math.min(55,Math.round((e.clientX-rect.left)*100/rect.width))))}}}
             onDoubleClick={()=>resize(undefined)}
             onKeyDown={e=>{if(["ArrowLeft","ArrowRight"].includes(e.key)){e.preventDefault();resize(Math.max(27,Math.min(55,(width??38)+(e.key==="ArrowRight"?2:-2))))}}}/>
-          {showHistory && thread && client.history ? <ConversationHistory active={thread.id} busy={busy} trialAvailable={thread.trial_available}
+          {showHistory && thread && client.history ? <ConversationHistory active={thread.id} busy={busy}
             search={client.history} manage={manageConversation} close={closeHistory} onError={showHistoryError}/> : <>
           <div className="resume-screening__chat-heading">
-            <div><h2 id="resume-screening-chat-heading">{thread?.native_trial?"Frontdesk 试用":personal.data&&gateway?.status==="ready"?"Frontdesk":client.projects ? "工作台对话" : "邮件与简历对话"}</h2></div>
+            <div><h2 id="resume-screening-chat-heading">{gateway?.status==="ready"?"Frontdesk":client.projects ? "工作台对话" : "邮件与简历对话"}</h2></div>
             {thread&&client.manageChat&&client.history&&
             <ConversationTools thread={thread} view={workspaceView} busy={busy} manage={manageConversation} showHistory={()=>setShowHistory(true)}/>
             }
@@ -1384,7 +1384,6 @@ function WorkspaceContent({ client = resumeScreeningApi, className = "", afterSw
 
           <div ref={chatLog} className="resume-screening__chat-history" role="log" aria-label={client.projects ? "工作台对话记录" : "邮件与简历对话记录"} aria-live="polite"
             onScroll={e=>{const el=e.currentTarget;setAwayFromEnd(el.scrollHeight-el.scrollTop-el.clientHeight>120);}}>
-            {thread?.native_trial && <div className="thread-restore">试用对话支持查邮件、汇总项目、管理记忆和起草，邮件由你审核后发送。其他操作请用普通新对话。</div>}
             {thread?.hidden ? <div className="thread-restore" title="之前的消息已隐藏，仍会沿用本次对话的上下文">
               {!chatMessages.length&&!chatLoading&&<p>已清屏，仍会沿用本次对话的上下文。</p>}
               <button type="button" disabled={busy} onClick={()=>void manageConversation({action:"reveal"})}>显示之前的 {thread.hidden} 条消息</button>

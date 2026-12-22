@@ -35,7 +35,6 @@
 .resume-screening__composer > label small { font-weight:400; font-size:13px; }
 .thread-history { padding:20px 16px 12px; display:flex; flex-direction:column; min-height:0; flex:1; gap:12px; }
 .thread-history__head { gap:8px; }
-.thread-history .thread-trial { color:var(--mh-accent-text); border-color:var(--mh-border); background:var(--mh-surface); font-weight:650; }
 .thread-history__head h2 { font-size:21px; margin:0; }
 .thread-search { background:var(--mh-surface); border:1px solid var(--rs-border); border-radius:10px; padding:10px 12px; gap:9px; color:var(--rs-muted); }
 .thread-search:focus-within { border-color:var(--mh-accent-text); box-shadow:0 0 0 2px var(--mh-soft-strong); }

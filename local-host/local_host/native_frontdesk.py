@@ -1,4 +1,4 @@
-"""Opt-in MailHub ports for the native Agentctl tool loop. No delivery capability."""
+"""MailHub ports for the native Agentctl tool loop. No delivery capability."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from agentctl.embed.harness import NativeHarness
 from agentctl.sdk.host import HostIdentity
 
 from local_host.ai import GatewayError
+from local_host import workspace_handoff
 from local_host.frontdesk import EVIDENCE_RULES, public_answer
 from local_host.mail_chat import (
     _NEGATED_TO,
@@ -219,7 +220,7 @@ def tool(name, description, fields, required, scope="read"):
     )
 
 
-def tools(scopes, reuse=False, verbatim=False):
+def tools(scopes, reuse=False, verbatim=False, unified=False):
     string = {"type": "string"}
     quote = dict(
         type="string", minLength=1, description="逐字摘录本轮用户要求办理或补充的原话"
@@ -243,6 +244,8 @@ def tools(scopes, reuse=False, verbatim=False):
             )
             continue
         fields = dict(query=string)
+        if unified and name == "search":
+            fields["objectives"] = workspace_handoff.OBJECTIVES
         if name in ("project", "search"):
             fields.update(
                 offset=dict(type="integer", minimum=0, maximum=2000),
@@ -260,6 +263,8 @@ def tools(scopes, reuse=False, verbatim=False):
             fields,
             ["person", "projects"] if name == "response" else ["query"],
         )
+    if "workspace.handoff" in scopes:
+        yield from workspace_handoff.catalog(tool, quote)
     if "workspace.draft" in scopes:
         brief = (
             dict(
@@ -401,20 +406,28 @@ GUIDE = """
 
 
 class WorkspacePorts:
-    def __init__(self, workspace, text, context):
+    def __init__(self, workspace, text, context, *, priority=None):
         self.ws = workspace
+        self.priority = priority
+        self.handoff = None
+        self.unified = workspace.state.get("frontdesk_engine") == "e7"
+        if (
+            self.unified
+            and "resume_projection" not in NativeHarness.__dataclass_fields__
+        ):
+            raise ScreeningError("chat_thread_changed")
         workspace.text_draft = os.getenv(
-            "MAILHUB_TRIAL_TEXT_DRAFT"
+            "MAILHUB_TRIAL_TEXT_DRAFT", "1" if self.unified else "0"
         ) == "1" and callable(getattr(harness, "failed_no_effect", None))
         workspace.reuse_evidence = "read_key" in NativeHarness.__dataclass_fields__
         log = workspace.state.get("native_log") or {}
         workspace.verbatim = bool(
             workspace.text_draft
-            and os.getenv("MAILHUB_TRIAL_VERBATIM") == "1"
+            and (self.unified or os.getenv("MAILHUB_TRIAL_VERBATIM") == "1")
             and (not log or log.get("requires_verbatim"))
         )
-        workspace.stream_checks = (
-            workspace.verbatim and os.getenv("MAILHUB_TRIAL_E5") == "1"
+        workspace.stream_checks = workspace.verbatim and (
+            self.unified or os.getenv("MAILHUB_TRIAL_E5") == "1"
         )
         if (
             workspace.reuse_evidence
@@ -428,6 +441,8 @@ class WorkspacePorts:
         self.scope = binding(workspace)
         self.scopes = ["workspace.read"]
         if not workspace.read_only:
+            if self.unified:
+                self.scopes.append("workspace.handoff")
             if self.chat.mail and draft_request_id():
                 self.scopes.append("workspace.draft")
             if not workspace.temporary and not self.chat.personal.state()["paused"]:
@@ -812,6 +827,16 @@ class WorkspacePorts:
                 self.chat.personal.key(),
                 "核对本轮个人记忆请求",
             )
+        elif (
+            "workspace.handoff" in self.scopes
+            and req["turn_id"] == self.ws.native_request
+        ):
+            route = workspace_handoff.prepare(
+                self.ws, self.text, req["capability_id"], args, self.priority
+            )
+            if not route:
+                return None
+            mode, target, preview = "handoff", route, "核对工作台委托"
         else:
             return None
         return dict(
@@ -848,6 +873,26 @@ class WorkspacePorts:
         self.attempted = True
         ws = self.ws
         mode = req["authorization"]["policy_id"]
+        if mode == "handoff":
+            # The only artifact is a validated routing proposal. Never replay a
+            # downstream operation from model prose, a prior receipt or lookup.
+            args = req["arguments"]
+            route = workspace_handoff.prepare(
+                ws, self.text, req["capability_id"], args, self.priority
+            )
+            if not route or req["authorization"]["binding"] != cache_key(
+                self.scope, route, self.text, args, mode
+            ):
+                return dict(status="failed")
+            result = dict(
+                status="succeeded",
+                receipt=self._verification(req),
+                output=dict(prepared=route, executed=False),
+                delivery="已核对委托，实际结果由工作台提供。",
+            )
+            self._expect(req, result)
+            self.handoff = (route, args)
+            return result
         if mode == "memory":
             self.chat.progress["stage"] = "正在核对记忆与本次要求"
             if checked_items():
@@ -1010,6 +1055,8 @@ class WorkspacePorts:
 
     async def lookup(self, req):
         self.check()
+        if req["authorization"]["policy_id"] == "handoff":
+            return dict(status="unknown")
         if req["capability_id"] == "mailhub_remember" and callable(
             getattr(harness, "unchanged", None)
         ):
@@ -1301,7 +1348,9 @@ class WorkspacePorts:
         ws = self.ws
         if ws.stream_checks:
             self.chat.progress.setdefault("_stream_attempts", [])
-            self.chat.progress["_strict_stream"] = os.getenv("MAILHUB_TRIAL_E6") == "1"
+            self.chat.progress["_strict_stream"] = (
+                self.unified or os.getenv("MAILHUB_TRIAL_E6") == "1"
+            )
         options = {}
         if "review_answer" in NativeHarness.__dataclass_fields__:
             options["review_answer"] = self.review_answer
@@ -1346,13 +1395,15 @@ mailhub_draft 返回 failed 时，工作台会展示本次失败原因。本轮�
 """
         if hasattr(harness, "read_result"):
             guide += "\n覆盖增量只表示原件编号和搜索并集变化，同一封信可能出现不同摘录。没有新增原件且事实已够用时直接作答，有缺口就针对缺口补查。\n"
+        if "workspace.handoff" in self.scopes:
+            guide += workspace_handoff.GUIDE
         return NativeHarness(
             identity=HostIdentity(TENANT, ws.actor, "mailhub"),
             binding=self.scope,
             store=ConversationEvents(ws),
             check=self.check,
             catalog=lambda tenant: list(
-                tools(self.scopes, ws.reuse_evidence, ws.verbatim)
+                tools(self.scopes, ws.reuse_evidence, ws.verbatim, self.unified)
             ),
             grants=self.scopes,
             gateway=NativeGateway(ws.settings, progress=self.chat.progress),
@@ -1582,6 +1633,19 @@ mailhub_draft 返回 failed 时，工作台会展示本次失败原因。本轮�
                 host_read_calls=ws.calls,
                 stop_reason=stop,
             )
+        if self.handoff:
+            if (
+                result["status"] != "completed"
+                or result["reason"] != "host_verified"
+                or not self._matches_action(result.get("verified_actions"))
+            ):
+                return "blocked", "未能核对工作台委托，本次未执行。"
+            route, args = self.handoff
+            if route == "project_priority":
+                self.priority.update(
+                    quote=args["request_quote"], changes=args["changes"]
+                )
+            return route, ""
         if self.memory is not None:
             if checked_items() and (
                 self.expected_action
@@ -1772,9 +1836,8 @@ async def resume_project(chat, thread, turn, request_id, revision):
 
     ports = replace(base, gateway=gateway, authorize=None, execute=None, lookup=None)
     if (
-        os.getenv("MAILHUB_TRIAL_E7") == "1"
-        and "resume_projection" in NativeHarness.__dataclass_fields__
-    ):
+        driver.unified or os.getenv("MAILHUB_TRIAL_E7") == "1"
+    ) and "resume_projection" in NativeHarness.__dataclass_fields__:
         ports = replace(
             ports,
             resume_projection=resume_project_view,
